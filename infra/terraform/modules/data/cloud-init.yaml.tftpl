@@ -1,0 +1,142 @@
+#cloud-config
+# Postgres on Container-Optimized OS. /etc is stateless on COS, so cloud-init
+# runs on every boot: units are rewritten, the data disk is remounted and the
+# roles are resynced from Secret Manager (that is how a password rotates).
+# This file carries secret names only, never values.
+
+bootcmd:
+- blkid /dev/disk/by-id/google-pgdata || mkfs.ext4 -m 0 -F -E lazy_itable_init=0,lazy_journal_init=0,discard /dev/disk/by-id/google-pgdata
+- mkdir -p /mnt/disks/pgdata
+- mountpoint -q /mnt/disks/pgdata || mount -o discard,defaults,nosuid,nodev,noexec /dev/disk/by-id/google-pgdata /mnt/disks/pgdata
+
+write_files:
+- path: /var/lib/ticketmesh/lib.sh
+  permissions: "0644"
+  content: |
+    # The VM's service account token, from the metadata server.
+    token() {
+      curl -sf -H 'Metadata-Flavor: Google' \
+        'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token' \
+        | tr -d '\n' | sed -n 's/.*"access_token" *: *"\([^"]*\)".*/\1/p'
+    }
+    # The latest version of a secret, decoded.
+    secret() {
+      curl -sf -H "Authorization: Bearer $(token)" \
+        "https://secretmanager.googleapis.com/v1/projects/${project}/secrets/$1/versions/latest:access" \
+        | tr -d '\n' | sed -n 's/.*"data" *: *"\([^"]*\)".*/\1/p' | base64 -d
+    }
+
+- path: /var/lib/ticketmesh/env.sh
+  permissions: "0644"
+  content: |
+    set -eu
+    . /var/lib/ticketmesh/lib.sh
+    pw=$(secret ${admin_secret})
+    [ -n "$pw" ] || { echo "cannot read ${admin_secret}" >&2; exit 1; }
+    install -d -m 700 /run/ticketmesh
+    umask 077
+    printf 'POSTGRES_PASSWORD=%s\nPGDATA=/var/lib/postgresql/data/pgdata\n' "$pw" > /run/ticketmesh/postgres.env
+
+- path: /var/lib/ticketmesh/roles.sh
+  permissions: "0644"
+  content: |
+    set -eu
+    . /var/lib/ticketmesh/lib.sh
+    for i in $(seq 1 60); do
+      docker exec postgres pg_isready -U postgres -q && break
+      sleep 2
+    done
+    # One role and one database per service, passwords taken from the DSN
+    # secrets the services read. SQL goes through stdin, never argv.
+    for pair in ${url_secrets}; do
+      db=$${pair%%:*}
+      name=$${pair#*:}
+      pw=$(secret "$name" | sed -n 's#^postgres://[^:]*:\([A-Za-z0-9]*\)@.*#\1#p')
+      [ -n "$pw" ] || { echo "cannot read $name" >&2; exit 1; }
+      printf '%s\n' \
+        "SELECT 'CREATE ROLE $db LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '$db')\gexec" \
+        "ALTER ROLE $db WITH LOGIN PASSWORD '$pw';" \
+        "SELECT 'CREATE DATABASE $db OWNER $db' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '$db')\gexec" \
+        "REVOKE ALL ON DATABASE $db FROM PUBLIC;" \
+        | docker exec -i postgres psql -U postgres -v ON_ERROR_STOP=1 -q
+      echo "role $db in sync"
+    done
+
+- path: /var/lib/ticketmesh/backup.sh
+  permissions: "0644"
+  content: |
+    set -eu -o pipefail
+    . /var/lib/ticketmesh/lib.sh
+    f=/mnt/disks/pgdata/backup.sql.gz
+    docker exec postgres pg_dumpall -U postgres | gzip > "$f"
+    obj="postgres%2F$(date -u +%Y-%m-%dT%H%MZ).sql.gz"
+    curl -sf -X POST --data-binary @"$f" \
+      -H "Authorization: Bearer $(token)" -H 'Content-Type: application/gzip' \
+      "https://storage.googleapis.com/upload/storage/v1/b/${bucket}/o?uploadType=media&name=$obj" > /dev/null
+    rm -f "$f"
+    echo "backup uploaded: $obj"
+
+- path: /etc/systemd/system/postgres.service
+  permissions: "0644"
+  content: |
+    [Unit]
+    Description=Postgres (ticketmesh)
+    Wants=network-online.target
+    After=network-online.target
+
+    [Service]
+    Environment=HOME=/home/cloudservice
+    ExecStartPre=/usr/bin/docker-credential-gcr configure-docker --registries ${region}-docker.pkg.dev
+    ExecStartPre=/bin/bash /var/lib/ticketmesh/env.sh
+    ExecStartPre=-/usr/bin/docker rm -f postgres
+    # Sized for 1 GB of RAM.
+    ExecStart=/usr/bin/docker run --name postgres --rm -p 5432:5432 \
+      --env-file /run/ticketmesh/postgres.env \
+      -v /mnt/disks/pgdata:/var/lib/postgresql/data \
+      --shm-size=128m ${image} \
+      postgres -c shared_buffers=128MB -c effective_cache_size=384MB \
+      -c work_mem=4MB -c maintenance_work_mem=32MB -c max_connections=100
+    ExecStop=/usr/bin/docker stop -t 30 postgres
+    Restart=always
+    RestartSec=5
+
+- path: /etc/systemd/system/pg-roles.service
+  permissions: "0644"
+  content: |
+    [Unit]
+    Description=Sync Postgres roles from Secret Manager
+    Requires=postgres.service
+    After=postgres.service
+
+    [Service]
+    Type=oneshot
+    ExecStart=/bin/bash /var/lib/ticketmesh/roles.sh
+
+- path: /etc/systemd/system/pg-backup.service
+  permissions: "0644"
+  content: |
+    [Unit]
+    Description=pg_dumpall to Cloud Storage
+    Requires=postgres.service
+    After=postgres.service
+
+    [Service]
+    Type=oneshot
+    ExecStart=/bin/bash /var/lib/ticketmesh/backup.sh
+
+- path: /etc/systemd/system/pg-backup.timer
+  permissions: "0644"
+  content: |
+    [Unit]
+    Description=Nightly Postgres backup
+
+    [Timer]
+    OnCalendar=*-*-* 03:30:00 UTC
+    Persistent=true
+
+    [Install]
+    WantedBy=timers.target
+
+runcmd:
+- systemctl daemon-reload
+- systemctl start postgres.service pg-roles.service pg-backup.timer
