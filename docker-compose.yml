@@ -176,6 +176,7 @@ services:
       OTEL_SERVICE_NAME: inventory
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
       INVENTORY_ADDR: "127.0.0.1:8082" # loopback: only its sidecar reaches it
+      INVENTORY_GRPC_ADDR: "127.0.0.1:9090" # gRPC, also loopback-only
       INVENTORY_DATABASE_URL: "postgres://inventory:inventory@inventory-db:5432/inventory?sslmode=disable"
       NATS_URL: "nats://nats:4222"
       INVENTORY_DRAIN_DELAY: 1s
@@ -206,7 +207,10 @@ services:
       SIDECAR_ISSUER: "http://auth:8081"
       SIDECAR_AUDIENCE: ticketmesh
       # Longest prefix wins: /v1/inventory/holds overrides /v1/inventory.
-      SIDECAR_POLICY: "GET /v1/inventory=public;POST /v1/inventory/holds=role:buyer;GET /v1/inventory/holds=authenticated;DELETE /v1/inventory/holds=authenticated"
+      SIDECAR_POLICY: "GET /v1/inventory=public;POST /v1/inventory/holds=role:buyer;GET /v1/inventory/holds=authenticated;DELETE /v1/inventory/holds=authenticated;POST /ticketmesh.inventory.v1.InventoryService=role:service"
+      # gRPC entry for services (orders): h2c on inventory:4001, same policy.
+      SIDECAR_GRPC_ADDR: ":4001"
+      SIDECAR_GRPC_UPSTREAM: "http://127.0.0.1:9090"
       SIDECAR_DRAIN_DELAY: 1s
     depends_on:
       inventory: { condition: service_healthy }
