@@ -1,0 +1,56 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { Ajv2020 } from 'ajv/dist/2020.js';
+import addFormats from 'ajv-formats';
+import { describe, expect, it } from 'vitest';
+import { OUTCOME_SUBJECTS, PoisonMessageError, parseOutcome } from '../src/events.js';
+
+// Consumer side of the contract: the shared examples orders' contract test
+// also checks must parse here, and what we accept must match the schema.
+const contracts = fileURLToPath(new URL('../../contracts/events/', import.meta.url));
+const load = (p: string) => JSON.parse(readFileSync(`${contracts}${p}`, 'utf8')) as Record<string, unknown>;
+const ajv = new Ajv2020({ allErrors: true, strict: true });
+addFormats.default(ajv);
+
+describe('order outcome contracts', () => {
+  for (const subject of OUTCOME_SUBJECTS) {
+    it(`parses the shared ${subject} example`, () => {
+      const example = load(`examples/${subject}.v1.json`);
+      expect(ajv.validate(load(`${subject}.v1.schema.json`), example)).toBe(true);
+      const n = parseOutcome(subject, JSON.stringify(example));
+      expect(n.kind).toBe(subject.split('.')[2]);
+      expect(n.buyerId).toBe('3f6e8a1c-2b4d-4e6f-8a0b-1c2d3e4f5a6b');
+      expect(n.id).toBe(example.id);
+    });
+  }
+
+  it('keeps what each kind adds', () => {
+    expect(parseOutcome('orders.order.cancelled', JSON.stringify(load('examples/orders.order.cancelled.v1.json'))).reason).toBe('declined');
+    expect(parseOutcome('orders.order.paid', JSON.stringify(load('examples/orders.order.paid.v1.json'))).paymentId).toBeDefined();
+  });
+
+  it('ignores fields it does not know (tolerant reader)', () => {
+    const ev = load('examples/orders.order.paid.v1.json');
+    (ev.data as Record<string, unknown>).loyaltyPoints = 7;
+    expect(parseOutcome('orders.order.paid', JSON.stringify(ev)).orderId).toBeDefined();
+  });
+
+  const bad: [string, (e: Record<string, unknown>) => void][] = [
+    ['lowercase currency', (e) => ((e.data as Record<string, unknown>).currency = 'usd')],
+    ['missing buyer', (e) => delete (e.data as Record<string, unknown>).buyerId],
+    ['a v2 type', (e) => (e.type = 'ticketmesh.orders.order.paid.v2')],
+    ['a type that does not match the subject', (e) => (e.type = 'ticketmesh.orders.order.expired.v1')],
+  ];
+  for (const [name, mutate] of bad) {
+    it(`rejects ${name} as poison`, () => {
+      const ev = load('examples/orders.order.paid.v1.json');
+      mutate(ev);
+      expect(() => parseOutcome('orders.order.paid', JSON.stringify(ev))).toThrow(PoisonMessageError);
+    });
+  }
+
+  it('rejects other subjects and non-JSON', () => {
+    expect(() => parseOutcome('orders.order.placed', '{}')).toThrow(PoisonMessageError);
+    expect(() => parseOutcome('orders.order.paid', 'not json')).toThrow(PoisonMessageError);
+  });
+});
