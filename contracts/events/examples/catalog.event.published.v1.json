@@ -1,0 +1,22 @@
+{
+  "specversion": "1.0",
+  "id": "0b8f5c1e-2f4a-4d7e-9c3b-6a1d2e3f4a5b",
+  "type": "ticketmesh.catalog.event.published.v1",
+  "source": "/catalog",
+  "time": "2027-01-10T15:04:05.000Z",
+  "subject": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "datacontenttype": "application/json",
+  "data": {
+    "eventId": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+    "slug": "nebula-live-quito",
+    "startsAt": "2027-03-15T01:00:00.000Z",
+    "currency": "USD",
+    "capacity": 30,
+    "seatMap": {
+      "sections": [
+        { "id": "floor", "priceCents": 12000, "rows": [{ "label": "A", "seats": 10 }, { "label": "B", "seats": 12 }] },
+        { "id": "balcony", "priceCents": 6000, "rows": [{ "label": "A", "seats": 8 }] }
+      ]
+    }
+  }
+}

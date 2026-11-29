@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/events/catalog.event.published.v1.schema.json",
+  "title": "catalog.event.published v1",
+  "description": "Emitted once when an organizer publishes an event. Consumers materialise the seat map (inventory). Envelope follows CloudEvents 1.0 (structured JSON mode); trace context travels in the transport headers (traceparent), not in the body.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["specversion", "id", "type", "source", "time", "subject", "datacontenttype", "data"],
+  "properties": {
+    "specversion": { "const": "1.0" },
+    "id": { "type": "string", "format": "uuid", "description": "Unique per occurrence. Also the NATS Nats-Msg-Id and the consumer inbox key." },
+    "type": { "const": "ticketmesh.catalog.event.published.v1" },
+    "source": { "const": "/catalog" },
+    "time": { "type": "string", "format": "date-time" },
+    "subject": { "type": "string", "format": "uuid", "description": "The catalog event id." },
+    "datacontenttype": { "const": "application/json" },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["eventId", "slug", "startsAt", "currency", "capacity", "seatMap"],
+      "properties": {
+        "eventId": { "type": "string", "format": "uuid" },
+        "slug": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$", "maxLength": 80 },
+        "startsAt": { "type": "string", "format": "date-time" },
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+        "capacity": { "type": "integer", "minimum": 1, "description": "Must equal the sum of seats in seatMap; consumers reject a mismatch." },
+        "seatMap": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sections"],
+          "properties": {
+            "sections": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 50,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "priceCents", "rows"],
+                "properties": {
+                  "id": { "type": "string", "pattern": "^[a-z0-9-]{1,32}$" },
+                  "priceCents": { "type": "integer", "minimum": 0 },
+                  "rows": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["label", "seats"],
+                      "properties": {
+                        "label": { "type": "string", "minLength": 1, "maxLength": 8 },
+                        "seats": { "type": "integer", "minimum": 1, "maximum": 200 }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

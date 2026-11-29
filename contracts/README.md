@@ -1,0 +1,16 @@
+# Contracts
+
+The source of truth for messages between services. Producers and consumers each run contract tests against these files:
+- the producer validates what it emits;
+- the consumer decodes the shared example and validates its own fixtures.
+
+| Subject | Schema | Producer | Consumers |
+|---|---|---|---|
+| `catalog.event.published` | [`events/catalog.event.published.v1.schema.json`](events/catalog.event.published.v1.schema.json) | catalog | inventory |
+
+## Rules
+
+- **The envelope is CloudEvents 1.0 in structured JSON mode.** `id` is unique per occurrence. It is also the NATS `Nats-Msg-Id`, used for publisher dedup, and the consumer's inbox key, used for effect dedup.
+- **Trace context travels in transport headers** (`traceparent`), never in the body.
+- **Versions are immutable.** A backward-compatible change, meaning a new optional field, edits `v1`. Anything else (a removed or renamed field, a stricter rule) is a new `v2` file, and producers emit both until every consumer has moved.
+- **Consumers reject what they cannot trust.** A message that fails validation is poison: it goes to the dead-letter subject and is never retried.
