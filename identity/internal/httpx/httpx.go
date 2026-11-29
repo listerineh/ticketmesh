@@ -55,6 +55,8 @@ type ServeOptions struct {
 	DrainDelay      time.Duration
 	ShutdownTimeout time.Duration
 	Logger          *slog.Logger
+	// Protocols overrides the server's protocols, e.g. h2c-only for gRPC.
+	Protocols *http.Protocols
 }
 
 // Serve runs h on ln until ctx ends, then drains: readiness flips first, the
@@ -66,6 +68,7 @@ func (l *Lifecycle) Serve(ctx context.Context, ln net.Listener, h http.Handler, 
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		ErrorLog:          slog.NewLogLogger(o.Logger.Handler(), slog.LevelWarn),
+		Protocols:         o.Protocols,
 	}
 	errCh := make(chan error, 1)
 	go func() {

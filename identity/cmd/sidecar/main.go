@@ -11,8 +11,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -46,6 +48,13 @@ func run(logger *slog.Logger) error {
 	timeout := env.Duration("SIDECAR_UPSTREAM_TIMEOUT", 5*time.Second)
 	drain := env.Duration("SIDECAR_DRAIN_DELAY", 0)
 	shutdown := env.Duration("SIDECAR_SHUTDOWN_TIMEOUT", 15*time.Second)
+	// Optional second listener for gRPC (h2c), guarding a gRPC upstream with
+	// the same policy and token checks.
+	grpcAddr := env.String("SIDECAR_GRPC_ADDR", "")
+	var grpcUpstream *url.URL
+	if grpcAddr != "" {
+		grpcUpstream = env.URL("SIDECAR_GRPC_UPSTREAM")
+	}
 	if err := env.Err(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -85,16 +94,46 @@ func run(logger *slog.Logger) error {
 	}()
 
 	lc := &httpx.Lifecycle{}
-	handler := sidecar.New(sidecar.Config{
-		Upstream: upstream,
-		Policy:   policy,
-		Verifier: token.Verifier{Keys: jwks.Lookup, Issuer: issuer, Audience: audience, Leeway: 30 * time.Second},
-		Ready:    jwks.Ready, Lifecycle: lc, Timeout: timeout, Logger: logger,
-	})
+	verifier := token.Verifier{Keys: jwks.Lookup, Issuer: issuer, Audience: audience, Leeway: 30 * time.Second}
+	base := sidecar.Config{Policy: policy, Verifier: verifier, Ready: jwks.Ready, Lifecycle: lc, Timeout: timeout, Logger: logger}
+	opts := httpx.ServeOptions{DrainDelay: drain, ShutdownTimeout: shutdown, Logger: logger}
 
+	httpCfg := base
+	httpCfg.Upstream = upstream
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
-	return lc.Serve(ctx, ln, handler, httpx.ServeOptions{DrainDelay: drain, ShutdownTimeout: shutdown, Logger: logger})
+	if grpcAddr == "" {
+		return lc.Serve(ctx, ln, sidecar.New(httpCfg), opts)
+	}
+
+	grpcCfg := base
+	grpcCfg.Upstream, grpcCfg.GRPC = grpcUpstream, true
+	gln, err := net.Listen("tcp", grpcAddr)
+	if err != nil {
+		return err
+	}
+	grpcOpts := opts
+	grpcOpts.Protocols = sidecar.H2COnly()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, srv := range []struct {
+		ln   net.Listener
+		h    http.Handler
+		opts httpx.ServeOptions
+	}{{ln, sidecar.New(httpCfg), opts}, {gln, sidecar.New(grpcCfg), grpcOpts}} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := lc.Serve(ctx, srv.ln, srv.h, srv.opts); err != nil {
+				errs <- err
+				stop()
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	return <-errs
 }

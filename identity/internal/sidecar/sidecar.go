@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,6 +45,18 @@ type Config struct {
 	Lifecycle *httpx.Lifecycle
 	Timeout   time.Duration
 	Logger    *slog.Logger
+	// GRPC makes this a gRPC sidecar: it talks h2c (HTTP/2 without TLS) to
+	// the upstream and answers rejections with gRPC status codes, because a
+	// gRPC client cannot read an HTTP 401.
+	GRPC bool
+}
+
+// H2COnly is the protocol set for gRPC listeners and transports: HTTP/2 with
+// prior knowledge over plain TCP, which is what gRPC without TLS speaks.
+func H2COnly() *http.Protocols {
+	p := new(http.Protocols)
+	p.SetUnencryptedHTTP2(true)
+	return p
 }
 
 // New returns the sidecar handler.
@@ -53,6 +66,9 @@ func New(cfg Config) http.Handler {
 		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,
 		ResponseHeaderTimeout: cfg.Timeout,
+	}
+	if cfg.GRPC {
+		transport.Protocols = H2COnly()
 	}
 	rp := &httputil.ReverseProxy{
 		// Keep the gateway's X-Forwarded-* as they are: the sidecar is an
@@ -69,8 +85,12 @@ func New(cfg Config) http.Handler {
 		Transport: otelhttp.NewTransport(transport),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			cfg.Logger.WarnContext(r.Context(), "upstream error", "err", err)
-			httpx.WriteError(w, r, http.StatusBadGateway, "upstream_unavailable", "service unavailable")
+			deny(w, r, http.StatusBadGateway, grpcUnavailable, "upstream_unavailable", "service unavailable")
 		},
+	}
+	if cfg.GRPC {
+		// gRPC frames must not sit in a buffer: flush every write.
+		rp.FlushInterval = -1
 	}
 	s := &sidecar{cfg: cfg, proxy: rp, client: &http.Client{Timeout: time.Second}}
 
@@ -107,7 +127,7 @@ func (s *sidecar) serve(w http.ResponseWriter, r *http.Request) {
 	rule, ok := s.cfg.Policy.Match(r.Method, r.URL.Path)
 	if !ok {
 		span.SetAttributes(attribute.String("ticketmesh.authz.decision", "deny_no_rule"))
-		httpx.WriteError(w, r, http.StatusForbidden, "forbidden", "no access rule for this route")
+		deny(w, r, http.StatusForbidden, grpcPermissionDenied, "forbidden", "no access rule for this route")
 		return
 	}
 	span.SetAttributes(attribute.String("http.route", rule.Prefix))
@@ -129,7 +149,7 @@ func (s *sidecar) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if rule.Access.Role != "" && !claims.HasRole(rule.Access.Role) {
 		span.SetAttributes(attribute.String("ticketmesh.authz.decision", "deny_role"))
-		httpx.WriteError(w, r, http.StatusForbidden, "insufficient_role", "requires role "+rule.Access.Role)
+		deny(w, r, http.StatusForbidden, grpcPermissionDenied, "insufficient_role", "requires role "+rule.Access.Role)
 		return
 	}
 
@@ -148,7 +168,33 @@ func (s *sidecar) unauthorized(w http.ResponseWriter, r *http.Request, msg strin
 		s.cfg.Logger.WarnContext(r.Context(), "token rejected", "err", err, "path", r.URL.Path)
 	}
 	w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
-	httpx.WriteError(w, r, http.StatusUnauthorized, "unauthorized", msg)
+	deny(w, r, http.StatusUnauthorized, grpcUnauthenticated, "unauthorized", msg)
+}
+
+// gRPC status codes the sidecar can produce (google.golang.org/grpc/codes).
+const (
+	grpcPermissionDenied = 7
+	grpcUnavailable      = 14
+	grpcUnauthenticated  = 16
+)
+
+func isGRPC(r *http.Request) bool {
+	return strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc")
+}
+
+// deny answers a rejected request in the caller's protocol. For gRPC that
+// is a "trailers-only" response: HTTP 200 whose headers carry grpc-status
+// and grpc-message, which is how the gRPC spec reports an error that happens
+// before any response message.
+func deny(w http.ResponseWriter, r *http.Request, httpStatus, grpcCode int, code, msg string) {
+	if !isGRPC(r) {
+		httpx.WriteError(w, r, httpStatus, code, msg)
+		return
+	}
+	w.Header().Set("Content-Type", "application/grpc")
+	w.Header().Set("Grpc-Status", strconv.Itoa(grpcCode))
+	w.Header().Set("Grpc-Message", url.PathEscape(msg))
+	w.WriteHeader(http.StatusOK)
 }
 
 func bearer(r *http.Request) (string, bool) {
