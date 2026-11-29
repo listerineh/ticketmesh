@@ -8,6 +8,10 @@ The source of truth for messages between services. Producers and consumers each 
 |---|---|---|---|
 | `catalog.event.published` | [`events/catalog.event.published.v1.schema.json`](events/catalog.event.published.v1.schema.json) | catalog | inventory |
 | `orders.order.placed` | [`events/orders.order.placed.v1.schema.json`](events/orders.order.placed.v1.schema.json) | orders | payments |
+| `orders.order.paid` | [`events/orders.order.paid.v1.schema.json`](events/orders.order.paid.v1.schema.json) | orders | notifier |
+| `orders.order.cancelled` | [`events/orders.order.cancelled.v1.schema.json`](events/orders.order.cancelled.v1.schema.json) | orders | notifier |
+| `orders.order.expired` | [`events/orders.order.expired.v1.schema.json`](events/orders.order.expired.v1.schema.json) | orders | notifier |
+| `orders.order.refunded` | [`events/orders.order.refunded.v1.schema.json`](events/orders.order.refunded.v1.schema.json) | orders | notifier |
 | `orders.refund.requested` | [`events/orders.refund.requested.v1.schema.json`](events/orders.refund.requested.v1.schema.json) | orders | payments |
 | `payments.payment.succeeded` | [`events/payments.payment.succeeded.v1.schema.json`](events/payments.payment.succeeded.v1.schema.json) | payments | orders |
 | `payments.payment.failed` | [`events/payments.payment.failed.v1.schema.json`](events/payments.payment.failed.v1.schema.json) | payments | orders |
