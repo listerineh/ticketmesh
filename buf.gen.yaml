@@ -1,0 +1,17 @@
+# Code generation with pinned remote plugins from the Buf Schema Registry:
+# no protoc or local plugins to install, and CI generates byte-identical code.
+# Generated code is committed; CI fails if it is stale.
+version: v2
+managed:
+  enabled: true
+  override:
+    # Language-specific package options live here, not in the .proto files.
+    - file_option: go_package_prefix
+      value: github.com/listerineh/ticketmesh/inventory/gen
+plugins:
+  - remote: buf.build/protocolbuffers/go:v1.36.12
+    out: inventory/gen
+    opt: paths=source_relative
+  - remote: buf.build/grpc/go:v1.6.2
+    out: inventory/gen
+    opt: paths=source_relative

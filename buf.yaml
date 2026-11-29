@@ -1,0 +1,12 @@
+# Protobuf contracts. `buf lint` enforces naming and versioning rules;
+# `buf breaking` (in CI, against main) rejects changes that would break an
+# existing client: removed fields, renumbered tags, changed types.
+version: v2
+modules:
+  - path: contracts/proto
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - FILE

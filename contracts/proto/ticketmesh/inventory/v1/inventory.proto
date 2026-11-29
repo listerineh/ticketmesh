@@ -1,0 +1,93 @@
+syntax = "proto3";
+
+// Seat holds for service callers (orders). Buyers use the HTTP API; this is
+// the internal contract, reachable only through the inventory sidecar with a
+// token that has the "service" role.
+package ticketmesh.inventory.v1;
+
+import "google/protobuf/timestamp.proto";
+
+service InventoryService {
+  // Reserves every requested seat or none. Idempotent on
+  // (buyer_id, idempotency_key): a retry returns the original hold.
+  //
+  // Errors:
+  //   NOT_FOUND            the event has no inventory
+  //   FAILED_PRECONDITION  some seats are taken; details carry a
+  //                        google.rpc.PreconditionFailure with one violation
+  //                        of type "SEAT_UNAVAILABLE" per seat (subject = seat id)
+  //   ALREADY_EXISTS       the idempotency key was used for a different request
+  //   INVALID_ARGUMENT     malformed request
+  rpc HoldSeats(HoldSeatsRequest) returns (HoldSeatsResponse);
+
+  // Sells a hold's seats. Fails with FAILED_PRECONDITION if the hold lapsed
+  // and lost a seat, so a seat is never sold twice.
+  rpc ConfirmHold(ConfirmHoldRequest) returns (ConfirmHoldResponse);
+
+  // Gives an active hold's seats back.
+  rpc ReleaseHold(ReleaseHoldRequest) returns (ReleaseHoldResponse);
+
+  rpc GetHold(GetHoldRequest) returns (GetHoldResponse);
+}
+
+enum HoldStatus {
+  HOLD_STATUS_UNSPECIFIED = 0;
+  HOLD_STATUS_HELD = 1;
+  HOLD_STATUS_CONFIRMED = 2;
+  HOLD_STATUS_RELEASED = 3;
+  HOLD_STATUS_EXPIRED = 4;
+}
+
+message HeldSeat {
+  string seat_id = 1;
+  int64 price_cents = 2;
+}
+
+message Hold {
+  string hold_id = 1;
+  string event_id = 2;
+  string buyer_id = 3;
+  repeated HeldSeat seats = 4;
+  HoldStatus status = 5;
+  google.protobuf.Timestamp expires_at = 6;
+  // ISO 4217, from the event.
+  string currency = 7;
+  // Sum of the held seats' prices.
+  int64 total_cents = 8;
+}
+
+message HoldSeatsRequest {
+  string event_id = 1;
+  string buyer_id = 2;
+  repeated string seat_ids = 3;
+  string idempotency_key = 4;
+}
+
+message HoldSeatsResponse {
+  Hold hold = 1;
+  // True when this was a retry of an earlier request with the same key.
+  bool replayed = 2;
+}
+
+message ConfirmHoldRequest {
+  string hold_id = 1;
+}
+
+message ConfirmHoldResponse {}
+
+message ReleaseHoldRequest {
+  string hold_id = 1;
+  // Only the buyer who placed the hold may release it.
+  string buyer_id = 2;
+}
+
+message ReleaseHoldResponse {}
+
+message GetHoldRequest {
+  string hold_id = 1;
+  string buyer_id = 2;
+}
+
+message GetHoldResponse {
+  Hold hold = 1;
+}
