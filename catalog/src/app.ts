@@ -1,0 +1,88 @@
+import { randomUUID } from 'node:crypto';
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, type FastifyServerOptions } from 'fastify';
+import { ZodError } from 'zod';
+import { ConflictError, EventCreate, InvalidCursorError, ListQuery } from './domain.js';
+import type { EventsRepo } from './repo.js';
+
+export interface AppDeps {
+  repo: EventsRepo;
+  /** Resolves when every dependency answers; rejects otherwise. */
+  ping: () => Promise<void>;
+  logger?: FastifyServerOptions['logger'];
+  bodyLimit?: number;
+}
+
+export interface App {
+  app: FastifyInstance;
+  /** Flip readiness to failing before shutdown so traffic drains first. */
+  startDraining: () => void;
+}
+
+const validID = /^[A-Za-z0-9._-]{8,128}$/;
+
+function sendError(reply: FastifyReply, req: FastifyRequest, status: number, code: string, message: string, details?: unknown) {
+  return reply.status(status).send({ error: { code, message, request_id: req.id, ...(details ? { details } : {}) } });
+}
+
+export function buildApp(deps: AppDeps): App {
+  let draining = false;
+  const app = Fastify({
+    logger: deps.logger ?? false,
+    bodyLimit: deps.bodyLimit ?? 256 * 1024,
+    requestIdHeader: false, // we validate it ourselves below
+    genReqId: (req) => {
+      const h = req.headers['x-request-id'];
+      return typeof h === 'string' && validID.test(h) ? h : randomUUID().replaceAll('-', '');
+    },
+  });
+
+  app.addHook('onRequest', async (req, reply) => {
+    reply.header('x-request-id', req.id);
+  });
+
+  app.setNotFoundHandler((req, reply) => sendError(reply, req, 404, 'route_not_found', `no route for ${req.url}`));
+
+  app.setErrorHandler((err, req, reply) => {
+    if (err instanceof ZodError) {
+      return sendError(reply, req, 400, 'validation_failed', 'request is invalid', err.issues.map((i) => ({ path: i.path.join('.'), message: i.message })));
+    }
+    if (err instanceof ConflictError) return sendError(reply, req, 409, 'conflict', err.message);
+    if (err instanceof InvalidCursorError) return sendError(reply, req, 400, 'invalid_cursor', err.message);
+    const status = typeof (err as { statusCode?: unknown }).statusCode === 'number' ? (err as { statusCode: number }).statusCode : 500;
+    if (status >= 500) {
+      req.log.error({ err }, 'unhandled error');
+      return sendError(reply, req, 500, 'internal', 'internal error');
+    }
+    // Fastify's own 4xx (malformed JSON, body too large, bad content type).
+    return sendError(reply, req, status, (err as { code?: string }).code?.toLowerCase() ?? 'bad_request', (err as Error).message);
+  });
+
+  app.get('/healthz', async () => ({ status: 'ok' }));
+
+  app.get('/readyz', async (req, reply) => {
+    if (draining) return reply.status(503).send({ status: 'draining' });
+    try {
+      await Promise.race([deps.ping(), new Promise((_, rej) => setTimeout(() => rej(new Error('ping timeout')), 1000))]);
+      return { status: 'ok' };
+    } catch (err) {
+      req.log.warn({ err }, 'not ready');
+      return reply.status(503).send({ status: 'unavailable' });
+    }
+  });
+
+  app.post('/v1/events', async (req, reply) => {
+    const input = EventCreate.parse(req.body);
+    const ev = await deps.repo.create(input);
+    return reply.status(201).header('location', `/v1/events/${ev.id}`).send(ev);
+  });
+
+  app.get('/v1/events', async (req) => deps.repo.list(ListQuery.parse(req.query)));
+
+  app.get<{ Params: { id: string } }>('/v1/events/:id', async (req, reply) => {
+    const ev = await deps.repo.get(req.params.id);
+    if (!ev) return sendError(reply, req, 404, 'not_found', `event ${req.params.id} not found`);
+    return ev;
+  });
+
+  return { app, startDraining: () => { draining = true; } };
+}

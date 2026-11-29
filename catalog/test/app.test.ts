@@ -1,0 +1,86 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { buildApp, type App } from '../src/app.js';
+import { MemoryEventsRepo, type EventsRepo } from '../src/repo.js';
+import { eventInput } from './fixtures.js';
+
+let ctx: App;
+let ready: boolean;
+
+function setup(repo: EventsRepo = new MemoryEventsRepo()) {
+  ready = true;
+  ctx = buildApp({ repo, ping: async () => { if (!ready) throw new Error('down'); } });
+}
+
+beforeEach(() => setup());
+afterEach(async () => { await ctx.app.close(); });
+
+describe('POST /v1/events', () => {
+  it('creates a draft event with computed capacity', async () => {
+    const res = await ctx.app.inject({ method: 'POST', url: '/v1/events', payload: eventInput() });
+    expect(res.statusCode).toBe(201);
+    const body = res.json();
+    expect(body).toMatchObject({ slug: 'nebula-live-quito', status: 'draft', capacity: 30, startsAt: '2027-03-15T01:00:00.000Z' });
+    expect(res.headers.location).toBe(`/v1/events/${body.id}`);
+  });
+
+  it('returns 400 with field paths for invalid input', async () => {
+    const res = await ctx.app.inject({ method: 'POST', url: '/v1/events', payload: { ...eventInput(), currency: 'usd' } });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toMatchObject({ code: 'validation_failed', details: [{ path: 'currency' }] });
+  });
+
+  it('returns 409 on duplicate slug', async () => {
+    await ctx.app.inject({ method: 'POST', url: '/v1/events', payload: eventInput() });
+    const res = await ctx.app.inject({ method: 'POST', url: '/v1/events', payload: eventInput() });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error.code).toBe('conflict');
+  });
+
+  it('returns 400 on malformed JSON', async () => {
+    const res = await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: { 'content-type': 'application/json' }, payload: '{nope' });
+    expect(res.statusCode).toBe(400);
+  });
+});
+
+describe('GET /v1/events', () => {
+  it('paginates with a keyset cursor and no duplicates', async () => {
+    for (let d = 1; d <= 5; d++) {
+      await ctx.app.inject({ method: 'POST', url: '/v1/events', payload: eventInput({ slug: `show-${d}`, startsAt: `2027-01-0${d}T20:00:00Z` }) });
+    }
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const url: string = `/v1/events?limit=2${cursor ? `&cursor=${cursor}` : ''}`;
+      const page = (await ctx.app.inject({ method: 'GET', url })).json();
+      seen.push(...page.items.map((e: { slug: string }) => e.slug));
+      cursor = page.nextCursor;
+    } while (cursor);
+    expect(seen).toEqual(['show-1', 'show-2', 'show-3', 'show-4', 'show-5']);
+  });
+
+  it('rejects a bad cursor and an out-of-range limit', async () => {
+    expect((await ctx.app.inject({ method: 'GET', url: '/v1/events?cursor=zzz' })).statusCode).toBe(400);
+    expect((await ctx.app.inject({ method: 'GET', url: '/v1/events?limit=1000' })).statusCode).toBe(400);
+  });
+});
+
+describe('GET /v1/events/:id', () => {
+  it('returns 404 with the error envelope', async () => {
+    const res = await ctx.app.inject({ method: 'GET', url: '/v1/events/missing', headers: { 'x-request-id': 'req-abcdefgh' } });
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error).toEqual({ code: 'not_found', message: 'event missing not found', request_id: 'req-abcdefgh' });
+    expect(res.headers['x-request-id']).toBe('req-abcdefgh');
+  });
+});
+
+describe('health', () => {
+  it('readyz follows the dependency and draining', async () => {
+    expect((await ctx.app.inject({ method: 'GET', url: '/readyz' })).statusCode).toBe(200);
+    ready = false;
+    expect((await ctx.app.inject({ method: 'GET', url: '/readyz' })).statusCode).toBe(503);
+    expect((await ctx.app.inject({ method: 'GET', url: '/healthz' })).statusCode).toBe(200);
+    ready = true;
+    ctx.startDraining();
+    expect((await ctx.app.inject({ method: 'GET', url: '/readyz' })).statusCode).toBe(503);
+  });
+});
