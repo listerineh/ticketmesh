@@ -19,12 +19,26 @@ services:
       # loopback only and cannot be reached from the gateway.
       GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/inventory=http://inventory:4000,/v1/orders=http://orders:4000,/v1/notifications=http://notifier:4000,/v1/auth=http://auth:8081,/.well-known=http://auth:8081"
       GATEWAY_UPSTREAM_TIMEOUT: 5s
+      GATEWAY_REQUEST_TIMEOUT: 10s
       GATEWAY_DRAIN_DELAY: 1s
+      # Per client IP. Locally every request (the e2e suite included) comes
+      # from one address, so these are far above what a real buyer needs.
+      GATEWAY_RATELIMIT_WRITE_RPS: "100"
+      GATEWAY_RATELIMIT_WRITE_BURST: "200"
+      GATEWAY_RATELIMIT_READ_RPS: "200"
+      GATEWAY_RATELIMIT_READ_BURST: "400"
+      # Circuit breaker per upstream: >= 50% of >= 20 calls failing in 10 s
+      # opens it for 5 s (the defaults, spelled out).
+      GATEWAY_BREAKER_WINDOW: 10s
+      GATEWAY_BREAKER_MIN_REQUESTS: "20"
+      GATEWAY_BREAKER_FAILURE_RATIO: "0.5"
+      GATEWAY_BREAKER_OPEN_FOR: 5s
     ports: ["8080:8080"]
     depends_on:
       catalog-sidecar: { condition: service_healthy }
       inventory-sidecar: { condition: service_healthy }
       orders-sidecar: { condition: service_healthy }
+      notifier-sidecar: { condition: service_healthy }
       auth: { condition: service_healthy }
       otel-collector: { condition: service_started }
     healthcheck:
