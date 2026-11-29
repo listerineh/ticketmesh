@@ -62,7 +62,7 @@ jobs:
         run: docker compose up -d --build --wait --wait-timeout 180
       - name: e2e through the gateway
         working-directory: e2e
-        env: { GATEWAY_URL: "http://localhost:8080" }
+        env: { GATEWAY_URL: "http://localhost:8080", JAEGER_URL: "http://localhost:16686", PROMETHEUS_URL: "http://localhost:9090" }
         run: go test -count=1 -v ./... 2>&1 | tee test.log
       - name: e2e tests must not be skipped in CI
         run: "! grep -q -- '--- SKIP' e2e/test.log"

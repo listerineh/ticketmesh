@@ -31,7 +31,7 @@ down:
 	docker compose down -v
 
 e2e: up
-	cd e2e && GATEWAY_URL=http://localhost:8080 go test -count=1 -v ./...
+	cd e2e && GATEWAY_URL=http://localhost:8080 JAEGER_URL=http://localhost:16686 PROMETHEUS_URL=http://localhost:9090 go test -count=1 -v ./...
 
 logs:
 	docker compose logs -f gateway catalog
