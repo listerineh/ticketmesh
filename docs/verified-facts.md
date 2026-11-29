@@ -74,6 +74,16 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   - `make test-inventory-it` passed, including hold pricing (currency, total, the same total on replay).
   - `make down && make e2e` passed 16 e2e tests with the gRPC listeners running.
 
+- 2026-11-29, darwin/arm64, Python 3.12.11, `postgres:17.6-alpine`: phase 6c `make test-orders-it` passed 44 of 44 orders tests, none skipped (`-rs`). That includes the 6 wire tests against a real grpc.aio server and 7 integration tests:
+  - 50 concurrent identical requests (same buyer and key) → 1 order row and 1 outbox row; every inventory call used the same derived key `order-<id>`;
+  - an inventory outage leaves the order `pending`, and the retry with the same key resumes the same order with the same hold key;
+  - unavailable seats reject the order once; a retry returns the same rejection without calling inventory again, and no event is emitted;
+  - a key reused for a different request → `IdempotencyKeyReusedError`;
+  - two relays draining 40 rows publish each exactly once; a failed publish leaves the row for retry;
+  - `alembic upgrade head` run twice is a no-op the second time.
+
+  The gRPC client reads `PreconditionFailure` details, refreshes a rejected token once, and treats a second rejection as a configuration error. 50 concurrent token requests made 1 call to auth. `ruff` and `mypy --strict` are clean. OSV reports no known vulnerabilities in the 75 locked packages.
+
 ## Facts about the code (not performance claims)
 
 - 2026-11-28, Go 1.27.4, darwin/arm64: the gateway unit suite passes with `-race`. It covers config, routing, proxy errors, middleware, readiness, and graceful shutdown with an in-flight request.
