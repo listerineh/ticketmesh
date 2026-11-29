@@ -176,6 +176,8 @@ services:
       INVENTORY_DATABASE_URL: "postgres://inventory:inventory@inventory-db:5432/inventory?sslmode=disable"
       NATS_URL: "nats://nats:4222"
       INVENTORY_DRAIN_DELAY: 1s
+      INVENTORY_HOLD_TTL: 10m
+      INVENTORY_SWEEP_INTERVAL: 15s
     depends_on:
       inventory-db: { condition: service_healthy }
       nats: { condition: service_healthy }
@@ -200,7 +202,8 @@ services:
       SIDECAR_JWKS_URL: "http://auth:8081/.well-known/jwks.json"
       SIDECAR_ISSUER: "http://auth:8081"
       SIDECAR_AUDIENCE: ticketmesh
-      SIDECAR_POLICY: "GET /v1/inventory=public"
+      # Longest prefix wins: /v1/inventory/holds overrides /v1/inventory.
+      SIDECAR_POLICY: "GET /v1/inventory=public;POST /v1/inventory/holds=role:buyer;GET /v1/inventory/holds=authenticated;DELETE /v1/inventory/holds=authenticated"
       SIDECAR_DRAIN_DELAY: 1s
     depends_on:
       inventory: { condition: service_healthy }
