@@ -27,6 +27,34 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
+  identity:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: identity } }
+    services:
+      postgres:
+        image: postgres:17.6-alpine
+        env: { POSTGRES_USER: auth, POSTGRES_PASSWORD: auth, POSTGRES_DB: auth_test }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U auth -d auth_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      IDENTITY_TEST_DATABASE_URL: postgres://auth:auth@localhost:5432/auth_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: identity/go.mod, cache-dependency-path: identity/go.sum }
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - run: go mod verify
+      - run: go vet ./...
+      - name: tests (race detector, real Postgres)
+        run: go test -race -count=1 -v ./... 2>&1 | tee test.log
+      - name: integration tests must not be skipped in CI
+        run: "! grep -q -- '--- SKIP' test.log"
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   catalog:
     runs-on: ubuntu-latest
     defaults: { run: { working-directory: catalog } }
@@ -53,7 +81,7 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    needs: [gateway, catalog]
+    needs: [gateway, identity, catalog]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -67,7 +95,7 @@ jobs:
       - name: e2e tests must not be skipped in CI
         run: "! grep -q -- '--- SKIP' e2e/test.log"
       - name: graceful stop
-        run: docker compose stop -t 20 && docker compose logs --no-color gateway catalog | grep -E '"(draining|stopped)"'
+        run: docker compose stop -t 20 && docker compose logs --no-color gateway catalog auth catalog-sidecar | grep -E '"(draining|stopped)"'
       - name: logs on failure
         if: failure()
         run: docker compose logs --no-color
