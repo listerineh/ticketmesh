@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -215,5 +216,25 @@ func TestJWKSRefreshOnUnknownKidIsRateLimited(t *testing.T) {
 	c.Lookup("another-unknown-kid")
 	if n := fetches.Load(); n != 2 {
 		t.Fatalf("after the interval: %d fetches, want 2", n)
+	}
+}
+
+func TestTheGatewayDeadlineIsHonoured(t *testing.T) {
+	hs := newHarness(t)
+	ms := func(d time.Duration) string { return strconv.FormatInt(time.Now().Add(d).UnixMilli(), 10) }
+
+	rec := hs.do(http.MethodGet, "/v1/events", "", map[string]string{DeadlineHeader: ms(-time.Second)})
+	if rec.Code != http.StatusGatewayTimeout || errCode(rec) != "deadline_exceeded" || hs.upstream != nil {
+		t.Fatalf("past deadline: %d %q, upstream reached=%v", rec.Code, errCode(rec), hs.upstream != nil)
+	}
+
+	future := ms(5 * time.Second)
+	rec = hs.do(http.MethodGet, "/v1/events", "", map[string]string{DeadlineHeader: future})
+	if rec.Code != http.StatusTeapot || hs.upstream == nil || hs.upstream.Header.Get(DeadlineHeader) != future {
+		t.Fatalf("future deadline: %d; the service must still see the header", rec.Code)
+	}
+
+	if rec := hs.do(http.MethodGet, "/v1/events", "", map[string]string{DeadlineHeader: "soon"}); rec.Code != http.StatusTeapot {
+		t.Fatalf("a malformed deadline is ignored, not fatal: %d", rec.Code)
 	}
 }

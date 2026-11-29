@@ -122,6 +122,17 @@ func (s *sidecar) serve(w http.ResponseWriter, r *http.Request) {
 	for _, h := range IdentityHeaders {
 		r.Header.Del(h)
 	}
+	// The gateway's deadline: refuse work nobody waits for any more, and
+	// make the upstream call give up at the same instant as the client.
+	if d, ok := requestDeadline(r); ok {
+		if !time.Now().Before(d) {
+			deny(w, r, http.StatusGatewayTimeout, grpcDeadlineExceeded, "deadline_exceeded", "the request deadline has already passed")
+			return
+		}
+		ctx, cancel := context.WithDeadline(r.Context(), d)
+		defer cancel()
+		r = r.WithContext(ctx)
+	}
 	span := trace.SpanFromContext(r.Context())
 
 	rule, ok := s.cfg.Policy.Match(r.Method, r.URL.Path)
@@ -171,8 +182,28 @@ func (s *sidecar) unauthorized(w http.ResponseWriter, r *http.Request, msg strin
 	deny(w, r, http.StatusUnauthorized, grpcUnauthenticated, "unauthorized", msg)
 }
 
+// DeadlineHeader is set by the gateway: the request's absolute deadline in
+// Unix milliseconds. Only the gateway reaches a sidecar, and it always
+// overwrites a client's value.
+const DeadlineHeader = "X-Request-Deadline"
+
+// requestDeadline parses DeadlineHeader; a missing or malformed value means
+// no deadline (internal callers such as service-to-service gRPC use their own).
+func requestDeadline(r *http.Request) (time.Time, bool) {
+	v := r.Header.Get(DeadlineHeader)
+	if v == "" {
+		return time.Time{}, false
+	}
+	ms, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || ms <= 0 {
+		return time.Time{}, false
+	}
+	return time.UnixMilli(ms), true
+}
+
 // gRPC status codes the sidecar can produce (google.golang.org/grpc/codes).
 const (
+	grpcDeadlineExceeded = 4
 	grpcPermissionDenied = 7
 	grpcUnavailable      = 14
 	grpcUnauthenticated  = 16
