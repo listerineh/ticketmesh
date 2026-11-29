@@ -126,6 +126,19 @@ Only numbers produced by a command in this repo go here, with date, machine and 
 
   The first run failed before any saga logic ran: the test asked for row-C seats that the e2e seat map does not have (rows A and B only), and orders correctly answered 409 `seats_unavailable`.
 - 2026-11-29: the predicted CI failure for `cec11d6` did not happen. The Compose healthcheck probes `/healthz`, not `/readyz`, and that e2e job was cancelled when `9bd2780` was pushed. The readiness fix (`88584ac`, `9bd2780`) matters for orchestrators that use `/readyz`, not for Compose.
+- 2026-11-29, darwin/arm64, Node 22, `mongo:8.0.4`: phase 8a `make test-notifier-it` passed 32 of 32 notifier tests, none skipped. They show:
+  - **20 concurrent deliveries of one order outcome event** → exactly 1 notification (the notification `_id` is the event id: effect and dedup in one insert);
+  - **20 concurrent upgrades with one ticket** → exactly 1 redeems it (`findOneAndDelete`); an expired ticket is refused before the TTL monitor deletes it; only the SHA-256 of a ticket is stored;
+  - over real WebSockets on loopback: a valid ticket gets `ready` and then only its own buyer's notifications; a ticket works once; missing, malformed or expired tickets get 401 before the upgrade; a sixth socket for one buyer is closed with 1008; shutdown closes sockets with 1001;
+  - the shared examples of the four `orders.order.*` outcome events parse, and drifted fields are poison.
+
+  `@fastify/websocket` 11.3.7's `injectWS` sends `Sec-WebSocket-Version` as a number, and `ws` 8.23 answers 400 to that. Browsers send a string, so the tests use real sockets instead.
+- 2026-11-29, darwin/arm64, Docker Desktop: phase 8a `make e2e` brought 22 containers up (notifier and its sidecar added; 21 healthy, auth-keygen exited as designed) and passed 20 e2e tests. `TestNotificationsOverWebSocket`:
+  - the upgrade crosses gateway → notifier-sidecar → notifier: 101 with a valid `Sec-WebSocket-Accept`, checked by a hand-written RFC 6455 client (the e2e module has no dependencies);
+  - a `tok_ok` order → `paid` pushed to the buyer's socket 0.56 s after it was placed; a `tok_declined` order → `cancelled` with reason `declined` in 0.77 s;
+  - the history lists both, newest first; another buyer's history is empty;
+  - a reused ticket, an upgrade without a ticket and a ticket request without a token → 401; an organizer asking for a ticket → 403.
+- 2026-11-29: `npm audit --omit=dev` in notifier reports 2 moderate advisories (`minimatch`, through `@fastify/otel`), the same as catalog. The CI gate is `--audit-level=high`, so it passes; the only fix npm offers is a breaking downgrade of `@fastify/otel`.
 - 2026-11-29, GitHub Actions, commit `121d48f`: the new orders job failed in `pip-audit`. The cause was not a vulnerability: `--disable-pip` refuses an unhashed requirements file. Exporting the lock with hashes (`a99b536`) passes locally with no known vulnerabilities.
 
 ## Facts about the code (not performance claims)
