@@ -14,6 +14,7 @@ import (
 
 	"github.com/listerineh/ticketmesh/gateway/internal/config"
 	"github.com/listerineh/ticketmesh/gateway/internal/server"
+	"github.com/listerineh/ticketmesh/gateway/internal/telemetry"
 )
 
 func main() {
@@ -22,7 +23,7 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
 		os.Exit(healthcheck())
 	}
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil)).With("service", "gateway")
+	logger := slog.New(telemetry.WithTraceContext(slog.NewJSONHandler(os.Stdout, nil))).With("service", "gateway")
 	if err := run(logger); err != nil {
 		logger.Error("exit", "err", err)
 		os.Exit(1)
@@ -36,6 +37,19 @@ func run(logger *slog.Logger) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	shutdownTelemetry, err := telemetry.Setup(ctx)
+	if err != nil {
+		return fmt.Errorf("telemetry: %w", err)
+	}
+	defer func() {
+		// Last step: flush spans and metrics recorded during the drain.
+		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := shutdownTelemetry(flushCtx); err != nil {
+			logger.Warn("telemetry shutdown", "err", err)
+		}
+	}()
 
 	ln, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {

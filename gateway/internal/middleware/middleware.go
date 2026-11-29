@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/listerineh/ticketmesh/gateway/internal/apierr"
 )
 
@@ -38,6 +40,20 @@ func RequestID() Middleware {
 				r.Header.Set("X-Request-Id", id)
 			}
 			w.Header().Set("X-Request-Id", id)
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// TraceID returns the trace ID to the client as X-Trace-Id, so a user report
+// ("request X failed") leads straight to its trace. It runs inside the
+// OpenTelemetry handler, where the server span already exists.
+func TraceID() Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if sc := trace.SpanContextFromContext(r.Context()); sc.IsValid() {
+				w.Header().Set("X-Trace-Id", sc.TraceID().String())
+			}
 			next.ServeHTTP(w, r)
 		})
 	}
@@ -118,7 +134,7 @@ func AccessLog(logger *slog.Logger, upstream func(path string) string) Middlewar
 			if rec.status == 0 {
 				rec.status = http.StatusOK
 			}
-			logger.Info("request",
+			logger.InfoContext(r.Context(), "request",
 				"method", r.Method,
 				"path", r.URL.Path,
 				"status", rec.status,

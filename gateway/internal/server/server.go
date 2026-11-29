@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
 	"github.com/listerineh/ticketmesh/gateway/internal/config"
 	"github.com/listerineh/ticketmesh/gateway/internal/middleware"
 	"github.com/listerineh/ticketmesh/gateway/internal/proxy"
@@ -48,18 +50,35 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/", s.router)
 
 	local := func(path string) string {
-		if path == "/healthz" || path == "/readyz" {
+		if isProbe(path) {
 			return ""
 		}
 		return s.router.Match(path)
 	}
-	return middleware.Chain(mux,
-		middleware.Recover(s.logger),
+	inner := middleware.Chain(mux,
 		middleware.RequestID(),
+		middleware.TraceID(),
 		middleware.AccessLog(s.logger, local),
 		middleware.BodyLimit(s.cfg.MaxBodyBytes),
 	)
+	// The server span wraps everything below it, so the access log and the
+	// proxy see it in the request context.
+	traced := otelhttp.NewHandler(inner, "gateway",
+		// Public endpoint: a client's traceparent becomes a link, never the
+		// parent. Outsiders cannot choose our trace IDs or force sampling.
+		otelhttp.WithPublicEndpointFn(func(*http.Request) bool { return true }),
+		otelhttp.WithFilter(func(r *http.Request) bool { return !isProbe(r.URL.Path) }),
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+			if p := s.router.Prefix(r.URL.Path); p != "" {
+				return r.Method + " " + p
+			}
+			return r.Method + " unmatched"
+		}),
+	)
+	return middleware.Recover(s.logger)(traced)
 }
+
+func isProbe(path string) bool { return path == "/healthz" || path == "/readyz" }
 
 type check struct {
 	Upstream string `json:"upstream"`

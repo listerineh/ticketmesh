@@ -62,6 +62,8 @@ func TestForwardsPathQueryAndHeaders(t *testing.T) {
 	req.Header.Set("X-Request-Id", "req-12345678")
 	req.Header.Set("X-User-Id", "attacker")
 	req.Header.Set("X-Forwarded-For", "6.6.6.6")
+	req.Header.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	req.Header.Set("Baggage", "tenant=evil")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -80,6 +82,11 @@ func TestForwardsPathQueryAndHeaders(t *testing.T) {
 	}
 	if got.Header.Get("X-User-Id") != "" {
 		t.Errorf("identity header leaked to upstream: %q", got.Header.Get("X-User-Id"))
+	}
+	// No tracer provider is installed here, so nothing re-injects: whatever
+	// arrives upstream could only have come from the client.
+	if got.Header.Get("Traceparent") != "" || got.Header.Get("Baggage") != "" {
+		t.Errorf("client trace context leaked upstream: traceparent=%q baggage=%q", got.Header.Get("Traceparent"), got.Header.Get("Baggage"))
 	}
 	if xff := got.Header.Get("X-Forwarded-For"); xff != "127.0.0.1" {
 		t.Errorf("X-Forwarded-For = %q, want only the real client address", xff)
