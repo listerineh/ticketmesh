@@ -84,6 +84,15 @@ Only numbers produced by a command in this repo go here, with date, machine and 
 
   The gRPC client reads `PreconditionFailure` details, refreshes a rejected token once, and treats a second rejection as a configuration error. 50 concurrent token requests made 1 call to auth. `ruff` and `mypy --strict` are clean. OSV reports no known vulnerabilities in the 75 locked packages.
 
+- 2026-11-29, GitHub Actions, commit `e47c049`: CI passed all 6 jobs, including the new `contracts` job. `buf generate` in CI produced byte-identical Go stubs to the ones generated on the developer machine.
+- 2026-11-29, darwin/arm64, Docker Desktop: phase 6 `make down && make e2e` brought 21 services to healthy and passed 18 e2e tests through the gateway. New in this phase:
+  - a buyer's order → `awaiting_payment` with total 10000 USD, and the hold is visible in inventory;
+  - a retry → 200 with the same order and the same hold;
+  - only the buyer can read the order;
+  - a taken seat → 409 `rejected` with `unavailableSeats`; an organizer → 403;
+  - **one trace** includes spans from gateway, orders-sidecar, orders, inventory-sidecar and inventory: the gRPC `ticketmesh.inventory.v1.InventoryService/HoldSeats` server span and the `orders.order.placed publish` relay span;
+  - **20 concurrent identical checkouts** through the whole stack → exactly one 201 and nineteen 200s, one order, one held seat.
+
 ## Facts about the code (not performance claims)
 
 - 2026-11-28, Go 1.27.4, darwin/arm64: the gateway unit suite passes with `-race`. It covers config, routing, proxy errors, middleware, readiness, and graceful shutdown with an in-flight request.

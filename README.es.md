@@ -4,6 +4,8 @@
 [![commitlint](https://github.com/listerineh/ticketmesh/actions/workflows/commitlint.yml/badge.svg)](https://github.com/listerineh/ticketmesh/actions/workflows/commitlint.yml)
 ![Go](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)
 ![Node](https://img.shields.io/badge/Node-22-339933?logo=nodedotjs&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![gRPC](https://img.shields.io/badge/gRPC-buf-244c5a?logo=grpc&logoColor=white)
 ![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-OTLP-425CC7?logo=opentelemetry&logoColor=white)
 
 [English](README.md) · **Español**
@@ -12,7 +14,7 @@ Backend distribuido de venta de entradas para **flash sales**: miles de comprado
 
 Es un proyecto de aprendizaje y portfolio, construido desde cero en slices verticales delgados. El gateway, el servicio de auth y su sidecar, los eventos y las sagas y el pipeline de observabilidad se construyen aquí, sin frameworks que escondan cómo funcionan. Cada fase corre de punta a punta en Docker Compose y trae tests contra dependencias reales.
 
-> **Estado:** fases 0 a 5 de 10 listas: gateway, catálogo, observabilidad, auth, el primer flujo asíncrono sobre NATS JetStream y holds de asientos con la no sobreventa probada por tests. Ver el [roadmap](#roadmap).
+> **Estado:** fases 0 a 6 de 10 listas: gateway, catálogo, observabilidad, auth, el primer flujo asíncrono sobre NATS JetStream, holds de asientos con la no sobreventa probada por tests y órdenes idempotentes por gRPC con identidad de servicio. Ver el [roadmap](#roadmap).
 
 ## Arquitectura
 
@@ -38,18 +40,25 @@ flowchart LR
     mongo[(API de MongoDB<br/><sub>events + outbox</sub>)]
     cat --- mongo
 
+    subgraph orderspod[orders · mismo namespace de red]
+        osc[sidecar<br/><sub>Go · :4000</sub>]
+        ord[orders<br/><sub>Python · FastAPI · 127.0.0.1:8083</sub>]
+        osc -->|loopback| ord
+    end
+    orddb[(Postgres<br/><sub>orders + outbox</sub>)]
+    ord --- orddb
+
     nats{{NATS JetStream}}
 
     subgraph inventorypod[inventario · mismo namespace de red]
-        isc[sidecar<br/><sub>Go · :4000</sub>]
-        inv[inventory<br/><sub>Go · 127.0.0.1:8082</sub>]
+        isc[sidecar<br/><sub>Go · :4000 HTTP · :4001 h2c</sub>]
+        inv[inventory<br/><sub>Go · 127.0.0.1:8082 · gRPC :9090</sub>]
         isc -->|loopback| inv
     end
     invdb[(Postgres<br/><sub>seats, holds, inbox</sub>)]
     inv --- invdb
 
     subgraph planned[Planificado]
-        ord[orders<br/><sub>Python · Postgres</sub>]
         pay[payments<br/><sub>Python · Postgres</sub>]
         notif[notifier<br/><sub>Node/TS · WebSocket</sub>]
     end
@@ -66,20 +75,22 @@ flowchart LR
     client -->|HTTPS| gw
     gw -->|/v1/events| sc
     gw -->|/v1/inventory| isc
+    gw -->|/v1/orders| osc
     gw -->|/v1/auth, /.well-known| auth
-    sc -.->|JWKS, en caché| auth
-    isc -.->|JWKS, en caché| auth
+    sc & isc & osc -.->|JWKS, en caché| auth
+    ord -.->|client_credentials| auth
 
+    ord ==>|gRPC sobre h2c · token de servicio| isc
     cat ==>|relay del outbox| nats
     nats ==>|catalog.event.published| inv
-    ord -.->|gRPC| inv
-    ord -.-> nats
-    nats -.-> pay & notif
+    ord ==>|relay del outbox| nats
+    nats -.->|orders.order.placed| pay
+    nats -.-> notif
 
-    gw & sc & cat & auth & inv -.->|OTLP| otel
+    gw & sc & cat & auth & inv & ord -.->|OTLP| otel
 
     classDef plannedNode stroke-dasharray: 5 5,opacity:0.7
-    class ord,pay,notif plannedNode
+    class pay,notif plannedNode
 ```
 
 Las flechas gruesas son el flujo asíncrono; las cajas y flechas punteadas son fases planificadas. [docs/architecture.md](docs/architecture.md) explica cada componente, y los ADRs explican por qué.
@@ -165,6 +176,37 @@ stateDiagram-v2
     sold --> [*]
 ```
 
+### Colocar una orden: idempotente a través de una llamada gRPC
+
+Orders e inventory no pueden compartir una transacción, así que cada paso es seguro de repetir. La clave del hold en inventory se deriva de la orden, por lo que cualquier reintento pide el **mismo** hold. El [ADR 0006](docs/adr/0006-orders-grpc-and-service-identity.md) tiene los detalles.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor B as Comprador
+    participant O as orders (FastAPI)
+    participant A as auth
+    participant S as sidecar de inventory (h2c)
+    participant I as inventory (gRPC)
+    participant N as NATS
+
+    B->>O: POST /v1/orders + Idempotency-Key (vía gateway + sidecar de orders)
+    O->>O: tx1: INSERT order(pending) ON CONFLICT (buyer, key) DO NOTHING
+    O->>A: client_credentials (en caché, un solo refresco por ráfaga)
+    O->>S: HoldSeats(idempotency_key = order-<id>), deadline 2 s
+    Note over S: role:service, si no grpc-status 16 / 7
+    S->>I: x-user-id = svc:orders
+    alt asientos ocupados
+        I-->>O: FAILED_PRECONDITION + PreconditionFailure
+        O-->>B: 409 orden rechazada, unavailableSeats
+    else retenidos
+        I-->>O: Hold (asientos, precios, total)
+        O->>O: tx2: UPDATE … WHERE status='pending' + fila en outbox
+        O-->>B: 201 awaiting_payment (un reintento recibe 200, la misma orden)
+        O-)N: el relay publica orders.order.placed
+    end
+```
+
 ## Qué contiene
 
 | Componente | Lenguaje | Store | Responsabilidades | Estado |
@@ -174,7 +216,7 @@ stateDiagram-v2
 | [`identity`](identity/) · sidecar | Go | caché de JWKS | Política por ruta que niega por defecto, verificación de token y rol, headers de identidad confiables | listo |
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | API de MongoDB | Eventos y layout del mapa de asientos, paginación por cursor. Publicar escribe en un outbox transaccional, y un relay lo envía a NATS. | listo |
 | [`inventory`](inventory/) | Go | Postgres | Crea los asientos a partir de `catalog.event.published` (inbox, DLQ). API de disponibilidad. Holds de asientos: atómicos, idempotentes, con TTL y barrido. gRPC llega en la fase 6. | listo |
-| orders | Python · FastAPI | Postgres | Órdenes con `Idempotency-Key`, orquestador de la saga | fase 6–7 |
+| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Colocación idempotente de órdenes (`Idempotency-Key`) sobre holds por gRPC, token de servicio, outbox → NATS. La saga llega en la fase 7. | listo (saga: fase 7) |
 | payments | Python · FastAPI | Postgres | Proveedor simulado con inyección de fallos | fase 7 |
 | notifier | Node · TypeScript | API de MongoDB | Notificaciones de tickets en tiempo real por WebSocket | fase 8 |
 
@@ -195,6 +237,10 @@ stateDiagram-v2
   - 200 compradores simultáneos por un asiento → exactamente 1 hold.
   - 50 compradores con sets de asientos que se solapan → ningún asiento en dos holds y sin deadlocks, verificado con una consulta invariante.
   - 20 compradores reales a través del gateway → un 201 y diecinueve 409.
+- **Idempotencia de punta a punta, entre servicios.**
+  - 50 checkouts idénticos simultáneos → una orden y un evento (integración).
+  - 20 a través de todo el stack → una orden y un asiento retenido (e2e).
+  - Una caída entre la base de datos y la llamada gRPC reanuda la misma orden con el mismo hold.
 - **Entrega al menos una vez, efectos una sola vez.**
   - Outbox transaccional en el productor.
   - Dos capas de deduplicación: el `Nats-Msg-Id` de JetStream, y un inbox en el consumidor escrito en la misma transacción que el efecto.
@@ -257,6 +303,8 @@ Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus*
 | `make test` | Tests unitarios de todos los servicios |
 | `make test-identity-it` | Integración de identity con un Postgres desechable |
 | `make test-inventory-it` | Integración de inventario con Postgres y NATS JetStream desechables |
+| `make test-orders-it` | Tests de orders (unitarios, integración, gRPC real) con un Postgres desechable |
+| `make gen-python` | Regenera los stubs gRPC de Python (Go: `buf generate`) |
 | `make test-catalog-it` | Integración del catálogo con un MongoDB desechable |
 | `make rotate-keys` | Agrega una llave de firma nueva; los tokens firmados con la anterior siguen siendo válidos |
 | `make logs` | Sigue los logs de la aplicación |
@@ -267,7 +315,8 @@ Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus*
 gateway/      proxy de borde en Go
 identity/     servicio auth + sidecar en Go (un módulo, dos binarios)
 catalog/      servicio de eventos en Node/TS + relay del outbox
-inventory/    inventario de asientos en Go: consumidor NATS con inbox, API de asientos
+inventory/    inventario de asientos en Go: consumidor NATS con inbox, holds por HTTP y gRPC
+orders/       servicio de órdenes en Python (FastAPI, uv): colocación idempotente, outbox
 contracts/    schemas de eventos versionados, compartidos por productores y consumidores
 e2e/          suite e2e en Go, habla solo con el gateway
 observability/  configuración del collector, Prometheus y Grafana
@@ -284,8 +333,8 @@ docs/         spec, arquitectura, plan, ADRs, hechos verificados
 | 3 | Servicio de auth + sidecar: JWT RS256, JWKS, rotación de llaves | ✅ |
 | 4 | NATS JetStream, outbox del catálogo, consumidor idempotente en inventario | ✅ |
 | 5 | Holds de asientos en Postgres, prueba de no sobreventa | ✅ |
-| 6 | Órdenes (FastAPI) con claves de idempotencia, holds por gRPC, tokens de servicio | 🚧 siguiente |
-| 7 | Pagos + saga con compensaciones | ⏳ |
+| 6 | Órdenes (FastAPI) con claves de idempotencia, holds por gRPC, tokens de servicio | ✅ |
+| 7 | Pagos + saga con compensaciones | 🚧 siguiente |
 | 8 | Notifier (WebSocket), rate limiting, circuit breaker, pruebas de carga | ⏳ |
 | 9 | Terraform para GCP, solo plan en CI | ⏳ |
 
@@ -301,7 +350,8 @@ Plan completo: [docs/plan.md](docs/plan.md).
   - [0003](docs/adr/0003-observability-backends-at-zero-cost.md) observabilidad a costo cero;
   - [0002](docs/adr/0002-message-broker-nats-jetstream.md) NATS JetStream y dónde corre en GCP;
   - [0004](docs/adr/0004-auth-tokens-and-sidecar.md) access tokens y el sidecar;
-  - [0005](docs/adr/0005-seat-holds-in-postgres.md) holds de asientos en Postgres, Redis solo si el test de carga lo justifica.
+  - [0005](docs/adr/0005-seat-holds-in-postgres.md) holds de asientos en Postgres, Redis solo si el test de carga lo justifica;
+  - [0006](docs/adr/0006-orders-grpc-and-service-identity.md) orders: idempotencia a través de gRPC, identidad de servicio, gRPC por el sidecar.
 - [Hechos verificados](docs/verified-facts.md): solo resultados medidos
 
 ## Licencia

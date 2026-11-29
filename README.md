@@ -4,6 +4,8 @@
 [![commitlint](https://github.com/listerineh/ticketmesh/actions/workflows/commitlint.yml/badge.svg)](https://github.com/listerineh/ticketmesh/actions/workflows/commitlint.yml)
 ![Go](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)
 ![Node](https://img.shields.io/badge/Node-22-339933?logo=nodedotjs&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![gRPC](https://img.shields.io/badge/gRPC-buf-244c5a?logo=grpc&logoColor=white)
 ![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-OTLP-425CC7?logo=opentelemetry&logoColor=white)
 
 **English** · [Español](README.es.md)
@@ -12,7 +14,7 @@ A distributed ticketing backend for **flash sales**: thousands of buyers compete
 
 It is a learning and portfolio project, built from scratch one thin vertical slice at a time. The gateway, the auth service and sidecar, events and sagas, and the observability pipeline are all built here, without frameworks that hide how they work. Every phase runs end to end in Docker Compose and ships with tests against real dependencies.
 
-> **Status:** phases 0–5 of 10 are done: gateway, catalog, observability, auth, the first asynchronous flow over NATS JetStream, and seat holds with a tested no-oversell guarantee. See the [roadmap](#roadmap).
+> **Status:** phases 0–6 of 10 are done: gateway, catalog, observability, auth, the first asynchronous flow over NATS JetStream, seat holds with a tested no-oversell guarantee, and idempotent orders over gRPC with service identity. See the [roadmap](#roadmap).
 
 ## Architecture
 
@@ -38,18 +40,25 @@ flowchart LR
     mongo[(MongoDB API<br/><sub>events + outbox</sub>)]
     cat --- mongo
 
+    subgraph orderspod[orders · shared network namespace]
+        osc[sidecar<br/><sub>Go · :4000</sub>]
+        ord[orders<br/><sub>Python · FastAPI · 127.0.0.1:8083</sub>]
+        osc -->|loopback| ord
+    end
+    orddb[(Postgres<br/><sub>orders + outbox</sub>)]
+    ord --- orddb
+
     nats{{NATS JetStream}}
 
     subgraph inventorypod[inventory · shared network namespace]
-        isc[sidecar<br/><sub>Go · :4000</sub>]
-        inv[inventory<br/><sub>Go · 127.0.0.1:8082</sub>]
+        isc[sidecar<br/><sub>Go · :4000 HTTP · :4001 h2c</sub>]
+        inv[inventory<br/><sub>Go · 127.0.0.1:8082 · gRPC :9090</sub>]
         isc -->|loopback| inv
     end
     invdb[(Postgres<br/><sub>seats, holds, inbox</sub>)]
     inv --- invdb
 
     subgraph planned[Planned]
-        ord[orders<br/><sub>Python · Postgres</sub>]
         pay[payments<br/><sub>Python · Postgres</sub>]
         notif[notifier<br/><sub>Node/TS · WebSocket</sub>]
     end
@@ -66,20 +75,22 @@ flowchart LR
     client -->|HTTPS| gw
     gw -->|/v1/events| sc
     gw -->|/v1/inventory| isc
+    gw -->|/v1/orders| osc
     gw -->|/v1/auth, /.well-known| auth
-    sc -.->|JWKS, cached| auth
-    isc -.->|JWKS, cached| auth
+    sc & isc & osc -.->|JWKS, cached| auth
+    ord -.->|client_credentials| auth
 
+    ord ==>|gRPC over h2c · service token| isc
     cat ==>|outbox relay| nats
     nats ==>|catalog.event.published| inv
-    ord -.->|gRPC| inv
-    ord -.-> nats
-    nats -.-> pay & notif
+    ord ==>|outbox relay| nats
+    nats -.->|orders.order.placed| pay
+    nats -.-> notif
 
-    gw & sc & cat & auth & inv -.->|OTLP| otel
+    gw & sc & cat & auth & inv & ord -.->|OTLP| otel
 
     classDef plannedNode stroke-dasharray: 5 5,opacity:0.7
-    class ord,pay,notif plannedNode
+    class pay,notif plannedNode
 ```
 
 Thick arrows are the asynchronous flow; dashed boxes and arrows are planned phases. [docs/architecture.md](docs/architecture.md) explains each component, and the ADRs record why.
@@ -165,6 +176,37 @@ stateDiagram-v2
     sold --> [*]
 ```
 
+### Placing an order: idempotent across a gRPC call
+
+Orders and inventory cannot share a transaction, so every step is made safe to repeat. The inventory hold key is derived from the order, so any retry asks for the **same** hold. [ADR 0006](docs/adr/0006-orders-grpc-and-service-identity.md) covers the details.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor B as Buyer
+    participant O as orders (FastAPI)
+    participant A as auth
+    participant S as inventory sidecar (h2c)
+    participant I as inventory (gRPC)
+    participant N as NATS
+
+    B->>O: POST /v1/orders + Idempotency-Key (via gateway + orders sidecar)
+    O->>O: tx1: INSERT order(pending) ON CONFLICT (buyer, key) DO NOTHING
+    O->>A: client_credentials (cached, one refresh per burst)
+    O->>S: HoldSeats(idempotency_key = order-<id>), deadline 2 s
+    Note over S: role:service, else grpc-status 16 / 7
+    S->>I: x-user-id = svc:orders
+    alt seats taken
+        I-->>O: FAILED_PRECONDITION + PreconditionFailure
+        O-->>B: 409 order rejected, unavailableSeats
+    else held
+        I-->>O: Hold (seats, prices, total)
+        O->>O: tx2: UPDATE … WHERE status='pending' + outbox row
+        O-->>B: 201 awaiting_payment (a retry gets 200, same order)
+        O-)N: relay publishes orders.order.placed
+    end
+```
+
 ## What is in it
 
 | Component | Language | Store | Responsibilities | Status |
@@ -174,7 +216,7 @@ stateDiagram-v2
 | [`identity`](identity/) · sidecar | Go | JWKS cache | Default-deny route policy, token and role checks, trusted identity headers | done |
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | MongoDB API | Events and seat-map layouts, keyset pagination. Publish writes to a transactional outbox, and a relay sends it to NATS. | done |
 | [`inventory`](inventory/) | Go | Postgres | Materialises seats from `catalog.event.published` (inbox, DLQ). Availability API. Seat holds: atomic, idempotent, TTL, swept. gRPC comes in phase 6. | done |
-| orders | Python · FastAPI | Postgres | Orders with `Idempotency-Key`, saga orchestrator | phase 6–7 |
+| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Idempotent order placement (`Idempotency-Key`) over gRPC seat holds, service token, outbox → NATS. The saga comes in phase 7. | done (saga: phase 7) |
 | payments | Python · FastAPI | Postgres | Simulated provider with failure injection | phase 7 |
 | notifier | Node · TypeScript | MongoDB API | Real-time ticket notifications over WebSocket | phase 8 |
 
@@ -195,6 +237,10 @@ stateDiagram-v2
   - 200 concurrent buyers on one seat → exactly 1 hold.
   - 50 buyers on overlapping seat sets → no seat in two holds and no deadlock, checked by an invariant query.
   - 20 real buyers through the gateway → one 201, nineteen 409s.
+- **Idempotency end to end, across services.**
+  - 50 concurrent identical checkouts → one order and one event (integration).
+  - 20 through the whole stack → one order and one held seat (e2e).
+  - A crash or outage between the database and the gRPC call resumes the same order with the same hold.
 - **At-least-once delivery, exactly-once effects.**
   - Transactional outbox in the producer.
   - Two dedup layers: JetStream `Nats-Msg-Id`, and a consumer inbox written in the same transaction as the effect.
@@ -257,6 +303,8 @@ Then open the trace in **Jaeger** at <http://localhost:16686>. **Prometheus** is
 | `make test` | Unit tests for every service |
 | `make test-identity-it` | Identity integration tests on a throwaway Postgres |
 | `make test-inventory-it` | Inventory integration tests on a throwaway Postgres and NATS JetStream |
+| `make test-orders-it` | Orders tests (unit, integration, gRPC wire) on a throwaway Postgres |
+| `make gen-python` | Regenerate the Python gRPC stubs (Go: `buf generate`) |
 | `make test-catalog-it` | Catalog integration tests on a throwaway MongoDB |
 | `make rotate-keys` | Add a new signing key; tokens signed with the old key stay valid |
 | `make logs` | Follow the application logs |
@@ -267,7 +315,8 @@ Then open the trace in **Jaeger** at <http://localhost:16686>. **Prometheus** is
 gateway/      Go edge proxy
 identity/     Go auth service + sidecar (one module, two binaries)
 catalog/      Node/TS events service + outbox relay
-inventory/    Go seat inventory: NATS consumer with inbox, seats API
+inventory/    Go seat inventory: NATS consumer with inbox, holds over HTTP and gRPC
+orders/       Python orders service (FastAPI, uv): idempotent placement, outbox
 contracts/    versioned event schemas shared by producers and consumers
 e2e/          Go e2e suite, talks only to the gateway
 observability/  collector, Prometheus and Grafana provisioning
@@ -284,8 +333,8 @@ docs/         spec, architecture, plan, ADRs, verified facts
 | 3 | Auth service + sidecar: RS256 JWT, JWKS, key rotation | ✅ |
 | 4 | NATS JetStream, catalog outbox, idempotent inventory consumer | ✅ |
 | 5 | Seat holds in Postgres, oversell proof | ✅ |
-| 6 | Orders (FastAPI) with idempotency keys, gRPC holds, service tokens | 🚧 next |
-| 7 | Payments + saga with compensations | ⏳ |
+| 6 | Orders (FastAPI) with idempotency keys, gRPC holds, service tokens | ✅ |
+| 7 | Payments + saga with compensations | 🚧 next |
 | 8 | Notifier (WebSocket), rate limiting, circuit breaker, load tests | ⏳ |
 | 9 | Terraform for GCP, plan-only in CI | ⏳ |
 
@@ -301,7 +350,8 @@ Full plan: [docs/plan.md](docs/plan.md).
   - [0003](docs/adr/0003-observability-backends-at-zero-cost.md) observability at zero cost;
   - [0002](docs/adr/0002-message-broker-nats-jetstream.md) NATS JetStream, and where it runs on GCP;
   - [0004](docs/adr/0004-auth-tokens-and-sidecar.md) access tokens and the sidecar;
-  - [0005](docs/adr/0005-seat-holds-in-postgres.md) seat holds in Postgres, Redis only if load tests justify it.
+  - [0005](docs/adr/0005-seat-holds-in-postgres.md) seat holds in Postgres, Redis only if load tests justify it;
+  - [0006](docs/adr/0006-orders-grpc-and-service-identity.md) orders: idempotency across gRPC, service identity, gRPC through the sidecar.
 - [Verified facts](docs/verified-facts.md): measured results only
 
 ## License
