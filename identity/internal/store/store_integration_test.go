@@ -1,0 +1,139 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"os"
+	"sync"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Runs against a real Postgres. CI sets IDENTITY_TEST_DATABASE_URL and fails
+// the job if these tests skip.
+func testPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	url := os.Getenv("IDENTITY_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("IDENTITY_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS users, schema_migrations`); err != nil {
+		t.Fatal(err)
+	}
+	return pool
+}
+
+func TestMigrateIsIdempotentAndConcurrent(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	results := make([]int, 5)
+	errs := make([]error, 5)
+	for i := range 5 {
+		wg.Add(1)
+		go func() { defer wg.Done(); results[i], errs[i] = Migrate(ctx, pool) }()
+	}
+	wg.Wait()
+	total := 0
+	for i := range 5 {
+		if errs[i] != nil {
+			t.Fatalf("migrator %d: %v", i, errs[i])
+		}
+		total += results[i]
+	}
+	if total != 1 {
+		t.Fatalf("5 concurrent migrators applied %d migrations in total, want exactly 1", total)
+	}
+}
+
+func TestCreateAndLookup(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	if _, err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	s := New(pool)
+
+	id, err := s.Create(ctx, "Ana@Example.com", "hash", []string{"buyer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := s.ByEmail(ctx, "ana@example.COM")
+	if err != nil || u.ID != id || len(u.Roles) != 1 || u.Roles[0] != "buyer" {
+		t.Fatalf("lookup: %+v %v", u, err)
+	}
+	if _, err := s.Create(ctx, "ANA@example.com", "hash", []string{"buyer"}); !errors.Is(err, ErrEmailTaken) {
+		t.Fatalf("case-insensitive duplicate: %v", err)
+	}
+	if _, err := s.ByEmail(ctx, "nobody@example.com"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing user: %v", err)
+	}
+}
+
+func TestConcurrentRegistrationOfOneEmail(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	if _, err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	s := New(pool)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 20)
+	for i := range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Same address, alternating case: the index must still see one email.
+			email := "race@example.com"
+			if i%2 == 1 {
+				email = "RACE@example.com"
+			}
+			_, err := s.Create(ctx, email, "h", []string{"buyer"})
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	ok, taken := 0, 0
+	for err := range errs {
+		switch {
+		case err == nil:
+			ok++
+		case errors.Is(err, ErrEmailTaken):
+			taken++
+		default:
+			t.Fatalf("unexpected: %v", err)
+		}
+	}
+	if ok != 1 || taken != 19 {
+		t.Fatalf("ok=%d taken=%d, want 1 and 19", ok, taken)
+	}
+}
+
+func TestUpsertResetsRoles(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	if _, err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	s := New(pool)
+	if err := s.Upsert(ctx, "org@example.com", "h1", []string{"organizer"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Upsert(ctx, "ORG@example.com", "h2", []string{"organizer", "buyer"}); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := s.ByEmail(ctx, "org@example.com")
+	if u.PasswordHash != "h2" || len(u.Roles) != 2 {
+		t.Fatalf("after upsert: %+v", u)
+	}
+}

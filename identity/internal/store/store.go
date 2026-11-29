@@ -1,0 +1,141 @@
+// Package store keeps auth users in Postgres.
+package store
+
+import (
+	"context"
+	"embed"
+	"errors"
+	"fmt"
+	"io/fs"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+//go:embed migrations/*.sql
+var migrationFiles embed.FS
+
+var (
+	ErrEmailTaken = errors.New("store: email already registered")
+	ErrNotFound   = errors.New("store: user not found")
+)
+
+// User is an account. PasswordHash is a PHC argon2id string.
+type User struct {
+	ID           string
+	Email        string
+	PasswordHash string
+	Roles        []string
+}
+
+// Store is the Postgres-backed user store.
+type Store struct{ pool *pgxpool.Pool }
+
+func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
+
+// Ping checks the database is reachable.
+func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
+
+// Migrate applies pending migrations in order, each once. A transaction-level
+// advisory lock serialises replicas that start at the same time.
+func Migrate(ctx context.Context, pool *pgxpool.Pool) (applied int, err error) {
+	entries, err := fs.ReadDir(migrationFiles, "migrations")
+	if err != nil {
+		return 0, err
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	slices.Sort(names)
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('identity.migrations'))`); err != nil {
+		return 0, fmt.Errorf("lock: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+		return 0, err
+	}
+	for _, name := range names {
+		v, err := strconv.Atoi(strings.SplitN(name, "_", 2)[0])
+		if err != nil {
+			return applied, fmt.Errorf("migration %s: bad version prefix", name)
+		}
+		var done bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, v).Scan(&done); err != nil {
+			return applied, err
+		}
+		if done {
+			continue
+		}
+		sql, err := migrationFiles.ReadFile("migrations/" + name)
+		if err != nil {
+			return applied, err
+		}
+		if _, err := tx.Exec(ctx, string(sql)); err != nil {
+			return applied, fmt.Errorf("migration %s: %w", name, err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, v); err != nil {
+			return applied, err
+		}
+		applied++
+	}
+	return applied, tx.Commit(ctx)
+}
+
+// Create inserts a user and returns its ID.
+func (s *Store) Create(ctx context.Context, email, hash string, roles []string) (string, error) {
+	var id string
+	err := s.pool.QueryRow(ctx,
+		`INSERT INTO users (email, password_hash, roles) VALUES ($1, $2, $3) RETURNING id::text`,
+		email, hash, roles).Scan(&id)
+	if isUniqueViolation(err) {
+		return "", ErrEmailTaken
+	}
+	return id, err
+}
+
+// ByEmail finds a user by email, case-insensitively.
+func (s *Store) ByEmail(ctx context.Context, email string) (User, error) {
+	var u User
+	err := s.pool.QueryRow(ctx,
+		`SELECT id::text, email, password_hash, roles FROM users WHERE lower(email) = lower($1)`, email).
+		Scan(&u.ID, &u.Email, &u.PasswordHash, &u.Roles)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return User{}, ErrNotFound
+	}
+	return u, err
+}
+
+// Upsert creates the user or resets its password and roles. Used only by the
+// dev seed; never exposed over HTTP.
+func (s *Store) Upsert(ctx context.Context, email, hash string, roles []string) error {
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE users SET password_hash = $2, roles = $3 WHERE lower(email) = lower($1)`, email, hash, roles)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() > 0 {
+		return nil
+	}
+	_, err = s.Create(ctx, email, hash, roles)
+	if errors.Is(err, ErrEmailTaken) {
+		return nil // a concurrent seed won the race
+	}
+	return err
+}
+
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
