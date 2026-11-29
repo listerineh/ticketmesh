@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it test-payments test-payments-it test-notifier test-notifier-it gen-python up down e2e load logs rotate-keys
+.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it test-payments test-payments-it test-notifier test-notifier-it gen-python up down e2e load logs rotate-keys tf-init tf-check
 
 MONGO_IT_IMAGE := mongo:8.0.4
 K6_IMAGE       := grafana/k6:1.8.2
@@ -135,6 +135,22 @@ load:
 	  status=$${PIPESTATUS[0]}; \
 	  docker compose logs --no-color --no-log-prefix gateway inventory inventory-sidecar > load/results/services.log 2>&1; \
 	  docker compose -f docker-compose.yml up -d --wait >/dev/null; exit $$status
+
+TF_DIRS    := infra/terraform/bootstrap infra/terraform/prod infra/terraform/modules/network infra/terraform/modules/data
+TF_TESTED  := infra/terraform/modules/network infra/terraform/modules/data
+
+# Downloads providers (and tflint's bundled ruleset); no backend, no credentials.
+tf-init:
+	@for d in $(TF_DIRS); do terraform -chdir=$$d init -backend=false -input=false || exit 1; done
+	tflint --init --config=$(CURDIR)/infra/terraform/.tflint.hcl
+
+# Static checks plus terraform test on mock providers: nothing reaches GCP.
+tf-check:
+	terraform fmt -recursive -check infra/terraform
+	@for d in $(TF_DIRS); do terraform -chdir=$$d validate || exit 1; done
+	@for d in $(TF_DIRS); do tflint --chdir=$$d --config=$(CURDIR)/infra/terraform/.tflint.hcl || exit 1; done
+	trivy config --exit-code 1 --quiet infra/terraform
+	@for d in $(TF_TESTED); do terraform -chdir=$$d test || exit 1; done
 
 up:
 	docker compose up -d --build --wait
