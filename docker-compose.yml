@@ -17,13 +17,14 @@ services:
       GATEWAY_ADDR: ":8080"
       # catalog:4000 is the catalog's sidecar; the catalog itself listens on
       # loopback only and cannot be reached from the gateway.
-      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/inventory=http://inventory:4000,/v1/auth=http://auth:8081,/.well-known=http://auth:8081"
+      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/inventory=http://inventory:4000,/v1/orders=http://orders:4000,/v1/auth=http://auth:8081,/.well-known=http://auth:8081"
       GATEWAY_UPSTREAM_TIMEOUT: 5s
       GATEWAY_DRAIN_DELAY: 1s
     ports: ["8080:8080"]
     depends_on:
       catalog-sidecar: { condition: service_healthy }
       inventory-sidecar: { condition: service_healthy }
+      orders-sidecar: { condition: service_healthy }
       auth: { condition: service_healthy }
       otel-collector: { condition: service_started }
     healthcheck:
@@ -84,6 +85,76 @@ services:
       timeout: 3s
       retries: 10
     stop_grace_period: 20s
+
+  # --- orders ---------------------------------------------------------------
+
+  orders:
+    build: ./orders
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: orders
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+      ORDERS_HOST: 127.0.0.1 # loopback: only its sidecar reaches it
+      ORDERS_PORT: "8083"
+      ORDERS_DATABASE_URL: "postgresql+asyncpg://orders:orders@orders-db:5432/orders"
+      ORDERS_NATS_URL: "nats://nats:4222"
+      ORDERS_INVENTORY_GRPC_TARGET: "inventory:4001"
+      ORDERS_AUTH_TOKEN_URL: "http://auth:8081/v1/auth/token"
+      ORDERS_CLIENT_ID: orders
+      # Dev/e2e only: matches AUTH_DEV_SEED_CLIENTS.
+      ORDERS_CLIENT_SECRET: local-orders-client-secret-0001
+      ORDERS_DRAIN_DELAY_S: "1"
+    depends_on:
+      orders-db: { condition: service_healthy }
+      nats: { condition: service_healthy }
+      auth: { condition: service_healthy }
+      inventory-sidecar: { condition: service_healthy }
+      otel-collector: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8083/healthz', timeout=2).status == 200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    stop_grace_period: 20s
+
+  orders-sidecar:
+    build: ./identity
+    entrypoint: ["/sidecar"]
+    network_mode: "service:orders"
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: orders-sidecar
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
+      SIDECAR_ADDR: ":4000"
+      SIDECAR_UPSTREAM: "http://127.0.0.1:8083"
+      SIDECAR_JWKS_URL: "http://auth:8081/.well-known/jwks.json"
+      SIDECAR_ISSUER: "http://auth:8081"
+      SIDECAR_AUDIENCE: ticketmesh
+      SIDECAR_POLICY: "POST /v1/orders=role:buyer;GET /v1/orders=authenticated"
+      SIDECAR_DRAIN_DELAY: 1s
+    depends_on:
+      orders: { condition: service_healthy }
+      auth: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "/sidecar", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 20s
+
+  orders-db:
+    image: postgres:17.6-alpine
+    environment:
+      POSTGRES_USER: orders
+      POSTGRES_PASSWORD: orders
+      POSTGRES_DB: orders
+    volumes: ["orders-db-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orders -d orders"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
   # --- identity -------------------------------------------------------------
 
@@ -270,3 +341,4 @@ volumes:
   auth-keys:
   auth-db-data:
   inventory-db-data:
+  orders-db-data:
