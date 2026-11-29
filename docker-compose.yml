@@ -15,12 +15,15 @@ services:
       OTEL_SERVICE_NAME: gateway
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
       GATEWAY_ADDR: ":8080"
-      GATEWAY_ROUTES: "/v1/events=http://catalog:3000"
+      # catalog:4000 is the catalog's sidecar; the catalog itself listens on
+      # loopback only and cannot be reached from the gateway.
+      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/auth=http://auth:8081,/.well-known=http://auth:8081"
       GATEWAY_UPSTREAM_TIMEOUT: 5s
       GATEWAY_DRAIN_DELAY: 1s
     ports: ["8080:8080"]
     depends_on:
-      catalog: { condition: service_healthy }
+      catalog-sidecar: { condition: service_healthy }
+      auth: { condition: service_healthy }
       otel-collector: { condition: service_started }
     healthcheck:
       test: ["CMD", "/gateway", "healthcheck"]
@@ -38,6 +41,7 @@ services:
       OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
       MONGO_URL: "mongodb://mongo:27017/?retryWrites=false"
       MONGO_DB: catalog
+      CATALOG_HOST: 127.0.0.1 # only the sidecar, in the same network namespace, can reach it
       CATALOG_DRAIN_DELAY_MS: "1000"
     depends_on:
       mongo: { condition: service_healthy }
@@ -48,6 +52,84 @@ services:
       timeout: 3s
       retries: 10
     stop_grace_period: 20s
+
+  catalog-sidecar:
+    build: ./identity
+    entrypoint: ["/sidecar"]
+    # Shares the catalog's network namespace: 127.0.0.1:3000 is the catalog,
+    # and this sidecar's :4000 is what other containers see as catalog:4000.
+    network_mode: "service:catalog"
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: catalog-sidecar
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
+      SIDECAR_ADDR: ":4000"
+      SIDECAR_UPSTREAM: "http://127.0.0.1:3000"
+      SIDECAR_JWKS_URL: "http://auth:8081/.well-known/jwks.json"
+      SIDECAR_ISSUER: "http://auth:8081"
+      SIDECAR_AUDIENCE: ticketmesh
+      SIDECAR_POLICY: "GET /v1/events=public;POST /v1/events=role:organizer"
+      SIDECAR_DRAIN_DELAY: 1s
+    depends_on:
+      catalog: { condition: service_healthy }
+      auth: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "/sidecar", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 20s
+
+  # --- identity -------------------------------------------------------------
+
+  auth-keygen:
+    build: ./identity
+    # Runs once per `up`: creates a signing key only if the volume has none.
+    # Keys live in a volume, never in the repo. Rotate by running
+    # `docker compose run --rm auth-keygen keygen -dir /keys` (no -if-empty).
+    command: ["keygen", "-dir", "/keys", "-if-empty"]
+    volumes: ["auth-keys:/keys"]
+
+  auth:
+    build: ./identity
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: auth
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
+      AUTH_ADDR: ":8081"
+      AUTH_DATABASE_URL: "postgres://auth:auth@auth-db:5432/auth?sslmode=disable"
+      AUTH_KEYS_DIR: /keys
+      AUTH_ISSUER: "http://auth:8081"
+      AUTH_AUDIENCE: ticketmesh
+      AUTH_TOKEN_TTL: 15m
+      AUTH_DRAIN_DELAY: 1s
+      # Dev/e2e only: test credentials, also used by e2e/. Never set in a real deployment.
+      AUTH_DEV_SEED_ORGANIZER: "organizer@ticketmesh.test:local-organizer-pass"
+    volumes: ["auth-keys:/keys:ro"]
+    depends_on:
+      auth-keygen: { condition: service_completed_successfully }
+      auth-db: { condition: service_healthy }
+      otel-collector: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "/auth", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 20s
+
+  auth-db:
+    image: postgres:17.6-alpine
+    # Dev only: local credentials, not published to the host.
+    environment:
+      POSTGRES_USER: auth
+      POSTGRES_PASSWORD: auth
+      POSTGRES_DB: auth
+    volumes: ["auth-db-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auth -d auth"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
   mongo:
     image: mongo:8.0.4
@@ -91,3 +173,5 @@ services:
 
 volumes:
   mongo-data:
+  auth-keys:
+  auth-db-data:
