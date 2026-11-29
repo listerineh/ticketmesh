@@ -18,19 +18,19 @@
 
 | Service | Language | Store | Responsibility |
 |---|---|---|---|
-| `gateway` | Go (`net/http`, `httputil.ReverseProxy`) | Redis (rate limit, phase 8) | Single entry point: route table from config, request ID, timeouts, body limits, per-upstream circuit breaker, WebSocket pass-through, aggregated health |
+| `gateway` | Go (`net/http`, `httputil.ReverseProxy`) | none (rate-limit buckets and breakers in memory, ADR 0008) | Single entry point: route table from config, request ID, body limits, per-IP rate limit, per-upstream circuit breaker, request deadline (`X-Request-Deadline`), WebSocket pass-through, aggregated health |
 | `auth` | Go | Postgres | Users and roles, login, access and refresh tokens (RS256), `/.well-known/openid-configuration`, `/.well-known/jwks.json`, key rotation |
 | `auth-sidecar` | Go | none (JWKS cache) | Runs next to each service. Validates `iss`, `aud`, `exp`, signature and required scopes per route. Injects `X-User-Id` and `X-User-Roles`. Strips spoofed identity headers |
 | `catalog` | Node 22 + TypeScript (Fastify) | MongoDB API | Venues, events, seat maps (document-shaped, variable layout). Emits `catalog.event.published` |
 | `inventory` | Go | Postgres (seats, holds; Redis only if load tests justify it, ADR 0005) | Seat state machine `available → held → sold`, atomic holds, expiry sweeper, gRPC `Hold/Confirm/Release/Get` |
 | `orders` | Python 3.12, FastAPI, SQLAlchemy 2, Alembic | Postgres | Orders with `Idempotency-Key`. Owns the order state machine of the payment saga (choreography, ADR 0007): confirm, release, refund request, expiry |
 | `payments` | Python 3.12, FastAPI (health only) | Postgres | Charges on `orders.order.placed`, refunds on `orders.refund.requested`. Simulated provider chosen by the client's `paymentToken`. Idempotent per `order_id` and per payment |
-| `notifier` | Node 22 + TypeScript | MongoDB API | Consumes saga events, stores the notification log, pushes to buyers over WebSocket |
+| `notifier` | Node 22 + TypeScript (Fastify) | MongoDB API | Consumes `orders.order.{paid,cancelled,expired,refunded}`, stores each notification once (its `_id` is the event id), fans out on core NATS to every replica, pushes over WebSocket after a single-use ticket handshake (ADR 0008) |
 
 ## Why each store
 
 - **Postgres:** money and seats. These need strong consistency, row locks, uniqueness constraints (`UNIQUE(event_id, seat_id)` on sales), and the outbox written in the same transaction as the state change.
-- **Redis:** short-lived, very hot state: holds (`SET NX PX`), rate-limit buckets, the waiting-room sorted set. Losing it costs availability, not correctness, because Postgres is the source of truth for sales.
+- **Redis: not used.** It was planned for holds, rate-limit buckets and a waiting room. Holds stayed in Postgres after the phase 8 load test (ADR 0005), rate limiting is in memory per gateway replica (ADR 0008), and the waiting room was dropped from scope. Add it only when a measurement asks for it.
 - **MongoDB API:** catalog and notifications. Read-heavy, document-shaped data whose schema changes per venue. Locally this is MongoDB 8. On GCP it is Firestore with MongoDB compatibility (see [ADR 0001](adr/0001-document-store-mongodb-api-on-firestore.md)).
 
 ## Communication
@@ -72,7 +72,7 @@ How the sidecar sits next to its service:
 |---|---|---|
 | Unit | Pure logic: routing, state machines, validation | Each service, no I/O |
 | Contract | Event JSON Schemas (producer output and consumer input both validated against `contracts/`), `buf breaking` on the proto | Each service plus CI |
-| Integration | Service against real Postgres / Mongo / Redis / NATS, found through `*_TEST_URL` env vars (CI service containers locally or in CI). Skipped when unset; the CI job fails if any is skipped | Each service |
+| Integration | Service against real Postgres / Mongo / NATS, found through `*_TEST_URL` env vars (CI service containers locally or in CI). Skipped when unset; the CI job fails if any is skipped | Each service |
 | E2E | The whole stack in Compose, driven through the gateway only | `e2e/` (Go test module) |
 | Load | k6 against the hold path. Results only in `verified-facts.md` | `load/` |
 
@@ -89,7 +89,7 @@ docker-compose.yml   commitlint.config.mjs   .github/workflows/
 - **Compute:** Cloud Run services (one per service, with its sidecar as a second container); gateway is the only public service.
 - **Data:**
   - Cloud SQL for PostgreSQL (one instance, one database per service, private IP);
-  - Memorystore for Redis;
+  - no Memorystore (see Redis above);
   - Firestore Enterprise with MongoDB compatibility.
 - **Platform:**
   - Artifact Registry;

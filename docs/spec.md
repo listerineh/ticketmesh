@@ -15,7 +15,7 @@ A distributed ticketing backend for flash sales: many buyers compete for the sam
 1. An organizer creates an event with a seat map and publishes it. The catalog emits `catalog.event.published`.
 2. Inventory materialises one row per seat for that event (an async, idempotent consumer).
 3. A buyer browses the catalog, a read-heavy path through the gateway.
-4. A buyer holds N seats. Inventory takes the hold atomically with a TTL (Redis), backed by Postgres.
+4. A buyer holds N seats. Inventory takes the hold atomically with a TTL, in Postgres (ADR 0005: the load test kept Redis out).
 5. The buyer places an order (`Idempotency-Key`). The orders saga then runs:
    1. Confirm the hold (gRPC to inventory).
    2. Authorize payment (async).
