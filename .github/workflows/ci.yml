@@ -170,7 +170,8 @@ jobs:
         run: "! grep -q SKIPPED test.log"
       - name: known vulnerabilities in locked dependencies
         run: |
-          uv export --frozen --no-dev --no-hashes --no-emit-project > requirements.lock.txt
+          # Hashed export: --disable-pip needs hashes (or --no-deps) to trust the list is complete.
+          uv export --frozen --no-dev --no-emit-project > requirements.lock.txt
           uvx --from pip-audit==2.10.1 pip-audit --strict --disable-pip --requirement requirements.lock.txt
 
   e2e:
