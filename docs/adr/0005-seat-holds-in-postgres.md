@@ -36,6 +36,28 @@ The time is passed in by the application (`now`), not read from `now()` in SQL. 
 - **Cost.** Memorystore has no free tier. Adding it should be justified by a measurement, not a guess.
 - **Measure first.** Phase 8's k6 load test on the hold path records Postgres throughput and p99 under contention in `verified-facts.md`. Redis comes in, with its own cost note in this ADR, only if those numbers show Postgres as the bottleneck.
 
+## Measured: the decision stands (phase 8c, 2026-11-29)
+
+`make load` (k6 1.8.2, `load/holds.js`) through the real path, gateway → inventory sidecar (JWT check) → inventory → Postgres, with only the per-IP rate limit turned off. Docker Desktop on one laptop (darwin/arm64), every service in it at once:
+
+| Scenario | Result |
+|---|---|
+| Flash sale: 500 buyers, 100 hot seats, 5 per seat, all at once | exactly **100 holds and 400 conflicts**, nothing else |
+| 200 holds/s for 60 s (the rule below) | hold **p99 3.59 ms** (p95 2.04 ms, max 44 ms), **0 errors** in 24,002 requests |
+| Ramp 200 → 600 holds/s, then 600/s for 30 s | sustained; whole run p99 21.2 ms, 0 failed requests out of 109,497 |
+
+At about 400 holds/s, CPU per container: inventory sidecar 26%, **Postgres 21%**, inventory 20%, gateway 16%. Nothing saturated, and Postgres was not the busiest piece: verifying the JWT in the sidecar costs more than taking the row locks.
+
+The rule agreed before measuring was: no Redis in front of the holds while, at 200 holds/s sustained, the hold p99 stays under 300 ms and 5xx under 0.1%. It holds with two orders of magnitude to spare, so **Redis stays out**. Memorystore's cost (no free tier) is not justified.
+
+Caveats, so the number is not over-read:
+
+- this is a laptop, not Cloud SQL; phase 9 sizes the instance, and the test should be rerun there before a real sale;
+- one event, 5,100 seats; the slo and ramp scenarios hold and release random floor seats, so contention there is low by design (the flash scenario is the contention test);
+- the k6 client ran on the same machine and used about 11% CPU.
+
+Revisit when a measurement on the target infrastructure misses the same rule.
+
 ## Consequences
 
 - The oversell proof is a set of tests, not an argument:

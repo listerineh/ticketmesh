@@ -146,6 +146,15 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   - **deadline:** an upstream that would take 2 s gets 504 at the 100 ms deadline; a client-supplied `X-Request-Deadline` is replaced; WebSocket upgrades get none; the sidecar answers 504 without calling the service when the deadline has passed and forwards the header otherwise.
 - 2026-11-29, `postgres:17.6-alpine`: `make test-orders-it` passed 92 of 92. The gRPC timeout to inventory is the smaller of 2 s and the request's remaining time; with the deadline already passed, inventory is not called at all.
 - 2026-11-29, darwin/arm64, Docker Desktop: phase 8b `make e2e` passed 21 tests. `TestRateLimitThroughTheGateway`: **400 writes in one burst from one client → 190 passed, 210 got 429** with a usable `Retry-After` (Compose: 100 writes/s, burst 200; earlier tests had spent part of the bucket). Reads still passed right after. The breaker and the deadline have no e2e: they need a failing or slow service mid-test.
+- 2026-11-29, darwin/arm64, Docker Desktop, k6 1.8.2: phase 8c `make load` (gateway → inventory sidecar → inventory → Postgres; per-IP rate limit off, everything else as deployed). All thresholds passed:
+  - **flash sale**, 500 buyers at once on 100 hot seats (5 per seat): exactly **100 holds created, 400 conflicts (409), 0 other answers**;
+  - **200 holds/s for 60 s:** hold p50 1.23 ms, p95 2.04 ms, **p99 3.59 ms**, max 44.15 ms; 0 failed out of 24,002 requests;
+  - **ramp 200 → 600 holds/s** (each iteration holds a random seat among 5,000 and releases it): sustained, 0 failed requests out of 109,497 in the whole run; whole-run p50 0.98 ms, p99 21.21 ms, max 106 ms; 558 requests/s on average;
+  - `docker stats` at ~400 holds/s: inventory-sidecar 26%, inventory-db 21%, inventory 20%, gateway 16%, k6 11% CPU. No container saturated.
+
+  ADR 0005's rule (Redis only if p99 ≥ 300 ms or 5xx ≥ 0.1% at 200 holds/s) is met with a wide margin: **no Redis**. These are laptop numbers, not Cloud SQL ones.
+
+  Two earlier runs reported 4 "other" answers in the flash scenario. They were **401s caused by the test, not the system**: k6 numbers VUs across all scenarios, so 4 flash VUs had ids above 500 and no token (`Bearer undefined`, rejected by the sidecar as malformed). The script now picks the buyer by the scenario's iteration number.
 - 2026-11-29, GitHub Actions, commit `121d48f`: the new orders job failed in `pip-audit`. The cause was not a vulnerability: `--disable-pip` refuses an unhashed requirements file. Exporting the lock with hashes (`a99b536`) passes locally with no known vulnerabilities.
 
 ## Facts about the code (not performance claims)
@@ -179,4 +188,4 @@ Only numbers produced by a command in this repo go here, with date, machine and 
 
 | Metric | Command | Phase |
 |---|---|---|
-| Hold path p50/p99 and throughput | `k6 run load/hold.js` | 8 |
+| (none: every metric listed in the plan has been measured) | | |
