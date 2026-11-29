@@ -1,0 +1,34 @@
+# ticketmesh — phased plan
+
+Each phase is a thin vertical slice: it runs end to end in `docker compose`, has tests at every level that applies, and ends with a green CI. We stop at each phase boundary to review before starting the next.
+
+| # | Slice | Builds | Tests that prove it | Done when |
+|---|---|---|---|---|
+| 0 | Foundations | Repo layout, Conventional Commits (commitlint hook + CI job), CI skeleton, spec/architecture/plan, ADR 0001 | commitlint rejects a bad message | docs reviewed, CI green |
+| 1 | **Gateway + catalog** | **Gateway (Go):**<br>• route table from env<br>• reverse proxy<br>• request ID<br>• timeouts, body limit<br>• JSON logs, `/healthz` `/readyz`<br>• graceful shutdown<br><br>**Catalog (Node/TS, Fastify, Mongo):** create/list/get events with seat-map layout; Compose; multi-stage non-root images | **Unit:**<br>• gateway routing<br>• catalog validation<br><br>**Integration:** catalog ↔ real Mongo (Testcontainers)<br><br>**E2E:** create and read an event through the gateway in Compose | `make e2e` green locally and in CI |
+| 2 | Observability baseline | OTel SDK in gateway + catalog; Collector, Jaeger, Prometheus, Grafana in Compose; `trace_id` in logs; RED metrics | E2E asserts one trace spans gateway → catalog (Jaeger API) | trace visible, metrics scraped |
+| 3 | Auth + sidecar | Auth service (Go, Postgres): users, login, RS256 JWT, JWKS, OIDC discovery, key rotation. Sidecar in front of catalog; `POST /events` needs `organizer` | **Unit:** token validation table (expired, wrong aud/iss, unknown kid, alg=none)<br><br>**Integration:** auth ↔ Postgres<br><br>**E2E:** 401 / 403 / 201 | catalog reachable only via sidecar |
+| 4 | First async flow | NATS JetStream in Compose; catalog outbox (Mongo) + relay; inventory (Go, Postgres) consumes `catalog.event.published` with an inbox and materialises seats; `contracts/events` JSON Schemas | **Contract:** producer and consumer validate against the schemas<br><br>**Integration:** a duplicate delivery produces a single effect<br><br>**E2E:** publish → seats exist | redelivery is harmless |
+| 5 | Seat holds | Inventory holds: Redis `SET NX PX` + Postgres state, expiry sweeper, gRPC `Hold/Confirm/Release` (`contracts/proto`, `buf lint` + `buf breaking`) | **Concurrency:** N buyers on one seat → exactly 1 hold<br><br>**Expiry:** hold TTL returns the seat | the oversell test is recorded in verified-facts |
+| 6 | Orders | Orders (FastAPI, SQLAlchemy 2, Alembic, Postgres): `POST /orders` with `Idempotency-Key`, gRPC to inventory, outbox → `orders.order.placed` | **Unit:** state machine<br><br>**Integration:** idempotent replay against Postgres<br><br>**E2E:** hold → order | 50 concurrent identical keys → 1 order |
+| 7 | Payments + saga | Payments (FastAPI, Postgres), simulated provider with failure injection; saga orchestration in orders; compensations; retries with backoff; dead-letter subject | **E2E:**<br>• happy path<br>• payment fails → seats released<br>• consumer crash mid-saga → resumes | saga invariants hold under injected failures |
+| 8 | Notifier + resilience | Notifier (Node/TS, Mongo) with WebSocket through the gateway; gateway rate limit (Redis), per-upstream circuit breaker, deadline propagation; waiting room for flash sales; k6 load test | **E2E:** WS receives `ticket.issued`<br><br>**Load:** k6 on the hold path | latency/throughput in verified-facts |
+| 9 | Terraform on GCP | `infra/terraform`:<br>• modules `network`, `data`, `service`, `observability`<br>• Cloud Run with sidecars, Cloud SQL, Memorystore, Firestore Enterprise (Mongo compat), Artifact Registry, Secret Manager, per-service SAs<br>• GCS remote state<br>• NATS per ADR 0002 | **CI:** `terraform fmt -check`, `validate`, `tflint`, `trivy config`, `terraform test` for modules | clean `plan -out=tfplan`; no apply without review |
+
+## Phase 1 in detail (the next one to build)
+
+1. `gateway/`, Go 1.27, stdlib only, packages:
+   - `config`: env parsing and validation, e.g. `ROUTES=/v1/events=http://catalog:3000`;
+   - `proxy`: longest-prefix match, `httputil.ReverseProxy` with a per-upstream transport and timeouts, `X-Request-Id` generate-or-propagate, `X-Forwarded-*`;
+   - `server`: `/healthz`, `/readyz` (pings every upstream's `/readyz`), SIGTERM drain.
+2. `catalog/`, Node 22, TypeScript strict, Fastify 5, official `mongodb` driver, `zod` validation, `pino` logs:
+   - `POST /v1/events` creates `draft` events;
+   - `GET /v1/events?status=` lists them, with cursor pagination;
+   - `GET /v1/events/:id` fetches one;
+   - a unique index on `slug`.
+3. `docker-compose.yml`: gateway, catalog and mongo with healthchecks. Only the gateway publishes a port.
+4. Tests:
+   - gateway unit tests (`httptest` upstreams);
+   - catalog unit tests (vitest) and integration tests (`@testcontainers/mongodb`);
+   - `e2e/` Go tests against `GATEWAY_URL`.
+5. CI: per-service jobs, plus an e2e job that runs `docker compose up --wait` and then the e2e tests.
