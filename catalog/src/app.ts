@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, type FastifyServerOptions } from 'fastify';
+import { context, propagation } from '@opentelemetry/api';
 import { ZodError } from 'zod';
-import { ConflictError, EventCreate, InvalidCursorError, ListQuery } from './domain.js';
+import { ConflictError, EventCreate, ForbiddenError, InvalidCursorError, ListQuery, NotFoundError } from './domain.js';
 import type { EventsRepo } from './repo.js';
 
 export interface AppDeps {
@@ -10,6 +11,8 @@ export interface AppDeps {
   ping: () => Promise<void>;
   logger?: FastifyServerOptions['logger'];
   bodyLimit?: number;
+  /** Called after a publish commits, to wake the outbox relay right away. */
+  onPublished?: () => void;
 }
 
 export interface App {
@@ -47,6 +50,8 @@ export function buildApp(deps: AppDeps): App {
       return sendError(reply, req, 400, 'validation_failed', 'request is invalid', err.issues.map((i) => ({ path: i.path.join('.'), message: i.message })));
     }
     if (err instanceof ConflictError) return sendError(reply, req, 409, 'conflict', err.message);
+    if (err instanceof NotFoundError) return sendError(reply, req, 404, 'not_found', err.message);
+    if (err instanceof ForbiddenError) return sendError(reply, req, 403, 'forbidden', err.message);
     if (err instanceof InvalidCursorError) return sendError(reply, req, 400, 'invalid_cursor', err.message);
     const status = typeof (err as { statusCode?: unknown }).statusCode === 'number' ? (err as { statusCode: number }).statusCode : 500;
     if (status >= 500) {
@@ -80,6 +85,20 @@ export function buildApp(deps: AppDeps): App {
     const input = EventCreate.parse(req.body);
     const ev = await deps.repo.create(input, userId);
     return reply.status(201).header('location', `/v1/events/${ev.id}`).send(ev);
+  });
+
+  app.post<{ Params: { id: string } }>('/v1/events/:id/publish', async (req, reply) => {
+    const userId = req.headers['x-user-id'];
+    if (typeof userId !== 'string' || userId === '') {
+      return sendError(reply, req, 401, 'unauthorized', 'missing caller identity');
+    }
+    // Capture this request's trace context so the event, published later by
+    // the relay, continues the same trace on the consumer side.
+    const carrier: Record<string, string> = {};
+    propagation.inject(context.active(), carrier);
+    const ev = await deps.repo.publish(req.params.id, userId, carrier.traceparent);
+    deps.onPublished?.();
+    return ev;
   });
 
   app.get('/v1/events', async (req) => deps.repo.list(ListQuery.parse(req.query)));

@@ -6,6 +6,7 @@ const Env = z.object({
   // retryWrites=false keeps us within Firestore's MongoDB compatibility (ADR 0001).
   MONGO_URL: z.url({ protocol: /^mongodb(\+srv)?$/ }),
   MONGO_DB: z.string().min(1).default('catalog'),
+  NATS_URL: z.url({ protocol: /^nats$/ }),
   CATALOG_SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().min(0).default(15_000),
   CATALOG_DRAIN_DELAY_MS: z.coerce.number().int().min(0).default(0),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),

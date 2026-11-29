@@ -73,4 +73,6 @@ export const ListQuery = z
 export type ListQuery = z.infer<typeof ListQuery>;
 
 export class ConflictError extends Error {}
+export class NotFoundError extends Error {}
+export class ForbiddenError extends Error {}
 export class InvalidCursorError extends Error {}

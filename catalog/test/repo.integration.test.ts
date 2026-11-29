@@ -18,7 +18,7 @@ describe.skipIf(!url)('MongoEventsRepo (integration)', () => {
     client = new MongoClient(url!, { retryWrites: false, serverSelectionTimeoutMS: 5_000 });
     await client.connect();
     db = client.db(`catalog_it_${randomUUID().slice(0, 8)}`);
-    repo = new MongoEventsRepo(db);
+    repo = new MongoEventsRepo(db, client);
     await repo.ensureIndexes();
   });
 

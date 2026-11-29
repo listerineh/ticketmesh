@@ -1,13 +1,17 @@
 import { randomUUID } from 'node:crypto';
-import { MongoServerError, type Collection, type Db, type Filter } from 'mongodb';
+import { MongoServerError, type Collection, type Db, type Filter, type MongoClient } from 'mongodb';
 import {
   type CatalogEvent,
   type EventCreate,
   type ListQuery,
   ConflictError,
+  ForbiddenError,
   InvalidCursorError,
+  NotFoundError,
   capacityOf,
 } from './domain.js';
+import { EVENT_PUBLISHED_SUBJECT, buildPublishedEnvelope } from './events.js';
+import { type OutboxDoc, newOutboxDoc } from './outbox.js';
 
 export interface Page {
   items: CatalogEvent[];
@@ -18,6 +22,11 @@ export interface EventsRepo {
   create(input: EventCreate, createdBy: string): Promise<CatalogEvent>;
   get(id: string): Promise<CatalogEvent | null>;
   list(q: ListQuery): Promise<Page>;
+  /**
+   * draft -> published, by its creator only, and queues the integration
+   * event in the outbox in the same transaction.
+   */
+  publish(id: string, userId: string, traceparent?: string): Promise<CatalogEvent>;
 }
 
 // Keyset cursor over (startsAt, id): stable under concurrent inserts and
@@ -74,9 +83,14 @@ function fromDoc({ _id, startsAt, createdAt, updatedAt, ...rest }: EventDoc): Ca
 
 export class MongoEventsRepo implements EventsRepo {
   private readonly events: Collection<EventDoc>;
+  private readonly outbox: Collection<OutboxDoc>;
 
-  constructor(private readonly db: Db) {
+  constructor(
+    private readonly db: Db,
+    private readonly client: MongoClient,
+  ) {
     this.events = db.collection<EventDoc>('events');
+    this.outbox = db.collection<OutboxDoc>('outbox');
   }
 
   async ensureIndexes(): Promise<void> {
@@ -123,11 +137,45 @@ export class MongoEventsRepo implements EventsRepo {
     const last = items.at(-1);
     return { items, nextCursor: docs.length > q.limit && last ? encodeCursor(last) : null };
   }
+
+  async publish(id: string, userId: string, traceparent?: string): Promise<CatalogEvent> {
+    const session = this.client.startSession();
+    try {
+      let published: CatalogEvent | undefined;
+      // withTransaction retries the callback on transient errors such as a
+      // write conflict with a concurrent publish; the retry then sees the
+      // event already published and throws ConflictError.
+      await session.withTransaction(async () => {
+        const doc = await this.events.findOne({ _id: id }, { session });
+        if (!doc) throw new NotFoundError(`event ${id} not found`);
+        if (doc.createdBy !== userId) throw new ForbiddenError('only the organizer who created the event can publish it');
+        if (doc.status !== 'draft') throw new ConflictError(`event is ${doc.status}, not draft`);
+
+        const now = new Date();
+        const updated = await this.events.findOneAndUpdate(
+          { _id: id, status: 'draft' },
+          { $set: { status: 'published', updatedAt: now } },
+          { session, returnDocument: 'after' },
+        );
+        if (!updated) throw new ConflictError('event is no longer draft');
+        const ev = fromDoc(updated);
+        const envelope = buildPublishedEnvelope(ev, now);
+        await this.outbox.insertOne(newOutboxDoc(EVENT_PUBLISHED_SUBJECT, envelope.id, envelope, traceparent, now), { session });
+        published = ev;
+      });
+      if (!published) throw new Error('publish transaction committed without a result');
+      return published;
+    } finally {
+      await session.endSession();
+    }
+  }
 }
 
 /** In-memory implementation with the same semantics, for unit tests. */
 export class MemoryEventsRepo implements EventsRepo {
   private readonly byId = new Map<string, CatalogEvent>();
+  /** Messages "written to the outbox", for assertions. */
+  readonly outbox: Array<{ subject: string; payload: unknown; traceparent?: string | undefined }> = [];
 
   async create(input: EventCreate, createdBy: string): Promise<CatalogEvent> {
     if ([...this.byId.values()].some((e) => e.slug === input.slug)) {
@@ -151,5 +199,17 @@ export class MemoryEventsRepo implements EventsRepo {
     const items = sorted.slice(0, q.limit);
     const last = items.at(-1);
     return { items, nextCursor: sorted.length > q.limit && last ? encodeCursor(last) : null };
+  }
+
+  async publish(id: string, userId: string, traceparent?: string): Promise<CatalogEvent> {
+    const ev = this.byId.get(id);
+    if (!ev) throw new NotFoundError(`event ${id} not found`);
+    if (ev.createdBy !== userId) throw new ForbiddenError('only the organizer who created the event can publish it');
+    if (ev.status !== 'draft') throw new ConflictError(`event is ${ev.status}, not draft`);
+    const now = new Date();
+    const published: CatalogEvent = { ...ev, status: 'published', updatedAt: now.toISOString() };
+    this.byId.set(id, published);
+    this.outbox.push({ subject: EVENT_PUBLISHED_SUBJECT, payload: buildPublishedEnvelope(published, now), traceparent });
+    return published;
   }
 }
