@@ -1,0 +1,49 @@
+# Local development stack. Only the gateway is published to the host.
+name: ticketmesh
+
+services:
+  gateway:
+    build: ./gateway
+    environment:
+      GATEWAY_ADDR: ":8080"
+      GATEWAY_ROUTES: "/v1/events=http://catalog:3000"
+      GATEWAY_UPSTREAM_TIMEOUT: 5s
+      GATEWAY_DRAIN_DELAY: 1s
+    ports: ["8080:8080"]
+    depends_on:
+      catalog: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "/gateway", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 20s
+
+  catalog:
+    build: ./catalog
+    environment:
+      MONGO_URL: "mongodb://mongo:27017/?retryWrites=false"
+      MONGO_DB: catalog
+      CATALOG_DRAIN_DELAY_MS: "1000"
+    depends_on:
+      mongo: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:3000/readyz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 20s
+
+  mongo:
+    image: mongo:8.0.4
+    # Dev only: no auth, not published to the host. Cloud uses Firestore with
+    # MongoDB compatibility and IAM (ADR 0001).
+    volumes: ["mongo-data:/data/db"]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  mongo-data:
