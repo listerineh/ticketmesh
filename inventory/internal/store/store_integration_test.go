@@ -28,7 +28,7 @@ func testStore(t *testing.T) (*Store, *pgxpool.Pool) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS seats, event_inventory, inbox, schema_migrations`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS seats, holds, event_inventory, inbox, schema_migrations`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Migrate(ctx, pool); err != nil {
@@ -120,13 +120,13 @@ func TestSameEventUnderAnotherMessageIDStaysIdempotent(t *testing.T) {
 func TestSummary(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
-	if _, err := s.Summary(ctx, evID); !errors.Is(err, ErrNotFound) {
+	if _, err := s.Summary(ctx, evID, time.Now()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("before materialisation: %v", err)
 	}
 	if _, err := s.Materialize(ctx, "inventory", "msg-1", event(evID)); err != nil {
 		t.Fatal(err)
 	}
-	sum, err := s.Summary(ctx, evID)
+	sum, err := s.Summary(ctx, evID, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

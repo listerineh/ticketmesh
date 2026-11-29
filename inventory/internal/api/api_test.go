@@ -8,59 +8,158 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/listerineh/ticketmesh/inventory/internal/store"
 )
 
-type fakeReader struct {
-	sum     store.Summary
-	err     error
-	pingErr error
+type fakeStore struct {
+	sum      store.Summary
+	sumErr   error
+	pingErr  error
+	holdErr  error
+	replayed bool
+	got      store.HoldRequest
+	hold     store.Hold
+	getErr   error
+	relErr   error
 }
 
-func (f fakeReader) Summary(context.Context, string) (store.Summary, error) { return f.sum, f.err }
-func (f fakeReader) Ping(context.Context) error                             { return f.pingErr }
+func (f *fakeStore) Summary(context.Context, string, time.Time) (store.Summary, error) {
+	return f.sum, f.sumErr
+}
+func (f *fakeStore) Ping(context.Context) error { return f.pingErr }
+func (f *fakeStore) PlaceHold(_ context.Context, r store.HoldRequest, now time.Time) (store.Hold, bool, error) {
+	f.got = r
+	if f.holdErr != nil {
+		return store.Hold{}, false, f.holdErr
+	}
+	return store.Hold{ID: holdID, EventID: r.EventID, SeatIDs: r.SeatIDs, Status: "held", ExpiresAt: now.Add(r.TTL)}, f.replayed, nil
+}
+func (f *fakeStore) GetHold(context.Context, string, string, time.Time) (store.Hold, error) {
+	return f.hold, f.getErr
+}
+func (f *fakeStore) ReleaseHold(context.Context, string, string, time.Time) error { return f.relErr }
 
-const id = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+const (
+	eventID = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+	holdID  = "0b8f5c1e-2f4a-4d7e-9c3b-6a1d2e3f4a5b"
+)
 
-func get(h http.Handler, path string) *httptest.ResponseRecorder {
+func handler(f *fakeStore) http.Handler {
+	return New(f, Config{Logger: slog.New(slog.DiscardHandler), HoldTTL: 10 * time.Minute, Now: func() time.Time { return time.Unix(1_800_000_000, 0) }})
+}
+
+func do(h http.Handler, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	h.ServeHTTP(rec, req)
 	return rec
 }
 
+var buyer = map[string]string{"X-User-Id": "buyer-1", "Idempotency-Key": "checkout-123"}
+
+const body = `{"eventId":"` + eventID + `","seatIds":["main-A-1","main-A-2"]}`
+
 func TestSeats(t *testing.T) {
-	quiet := slog.New(slog.DiscardHandler)
-	ok := New(fakeReader{sum: store.Summary{EventID: id, Capacity: 30, Total: 30, Available: 30}}, Config{Logger: quiet})
-	if rec := get(ok, "/v1/inventory/events/"+id+"/seats"); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"available":30`) {
+	ok := handler(&fakeStore{sum: store.Summary{EventID: eventID, Capacity: 30, Total: 30, Available: 30}})
+	if rec := do(ok, "GET", "/v1/inventory/events/"+eventID+"/seats", "", nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"available":30`) {
 		t.Fatalf("got %d %s", rec.Code, rec.Body)
 	}
-	if rec := get(ok, "/v1/inventory/events/not-a-uuid/seats"); rec.Code != 404 {
+	if rec := do(ok, "GET", "/v1/inventory/events/not-a-uuid/seats", "", nil); rec.Code != 404 {
 		t.Fatalf("bad id: %d", rec.Code)
 	}
-	missing := New(fakeReader{err: store.ErrNotFound}, Config{Logger: quiet})
-	if rec := get(missing, "/v1/inventory/events/"+id+"/seats"); rec.Code != 404 {
+	if rec := do(handler(&fakeStore{sumErr: store.ErrNotFound}), "GET", "/v1/inventory/events/"+eventID+"/seats", "", nil); rec.Code != 404 {
 		t.Fatalf("not materialised: %d", rec.Code)
 	}
-	broken := New(fakeReader{err: errors.New("boom")}, Config{Logger: quiet})
-	if rec := get(broken, "/v1/inventory/events/"+id+"/seats"); rec.Code != 500 {
+	if rec := do(handler(&fakeStore{sumErr: errors.New("boom")}), "GET", "/v1/inventory/events/"+eventID+"/seats", "", nil); rec.Code != 500 {
 		t.Fatalf("store error: %d", rec.Code)
 	}
 }
 
+func TestPlaceHold(t *testing.T) {
+	f := &fakeStore{}
+	rec := do(handler(f), "POST", "/v1/inventory/holds", body, buyer)
+	if rec.Code != http.StatusCreated || rec.Header().Get("Location") != "/v1/inventory/holds/"+holdID {
+		t.Fatalf("got %d %s", rec.Code, rec.Body)
+	}
+	if f.got.BuyerID != "buyer-1" || f.got.IdempotencyKey != "checkout-123" || f.got.TTL != 10*time.Minute || len(f.got.SeatIDs) != 2 {
+		t.Fatalf("store got %+v", f.got)
+	}
+
+	replay := do(handler(&fakeStore{replayed: true}), "POST", "/v1/inventory/holds", body, buyer)
+	if replay.Code != http.StatusOK || replay.Header().Get("Idempotent-Replayed") != "true" {
+		t.Fatalf("replay: %d %v", replay.Code, replay.Header())
+	}
+}
+
+func TestPlaceHoldErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		store   *fakeStore
+		body    string
+		headers map[string]string
+		status  int
+		code    string
+	}{
+		{"no identity", &fakeStore{}, body, map[string]string{"Idempotency-Key": "checkout-123"}, 401, "unauthorized"},
+		{"no idempotency key", &fakeStore{}, body, map[string]string{"X-User-Id": "b"}, 400, "idempotency_key_required"},
+		{"too many seats", &fakeStore{}, `{"eventId":"` + eventID + `","seatIds":["1","2","3","4","5","6","7","8","9","10","11"]}`, buyer, 400, "validation_failed"},
+		{"duplicate seats", &fakeStore{}, `{"eventId":"` + eventID + `","seatIds":["a","a"]}`, buyer, 400, "validation_failed"},
+		{"bad event id", &fakeStore{}, `{"eventId":"x","seatIds":["a"]}`, buyer, 400, "validation_failed"},
+		{"unknown field", &fakeStore{}, `{"eventId":"` + eventID + `","seatIds":["a"],"price":0}`, buyer, 400, "bad_request"},
+		{"seats taken", &fakeStore{holdErr: &store.UnavailableError{Seats: []string{"main-A-2"}}}, body, buyer, 409, "seats_unavailable"},
+		{"unknown event", &fakeStore{holdErr: store.ErrNotFound}, body, buyer, 404, "not_found"},
+		{"key reused", &fakeStore{holdErr: store.ErrIdempotencyReuse}, body, buyer, 422, "idempotency_key_reused"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := do(handler(tc.store), "POST", "/v1/inventory/holds", tc.body, tc.headers)
+			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), `"code":"`+tc.code+`"`) {
+				t.Fatalf("got %d %s", rec.Code, rec.Body)
+			}
+		})
+	}
+	rec := do(handler(&fakeStore{holdErr: &store.UnavailableError{Seats: []string{"main-A-2"}}}), "POST", "/v1/inventory/holds", body, buyer)
+	if !strings.Contains(rec.Body.String(), `"unavailable":["main-A-2"]`) {
+		t.Fatalf("409 does not list the unavailable seats: %s", rec.Body)
+	}
+}
+
+func TestGetAndReleaseHold(t *testing.T) {
+	who := map[string]string{"X-User-Id": "buyer-1"}
+	if rec := do(handler(&fakeStore{hold: store.Hold{ID: holdID, Status: "held"}}), "GET", "/v1/inventory/holds/"+holdID, "", who); rec.Code != 200 {
+		t.Fatalf("get: %d", rec.Code)
+	}
+	if rec := do(handler(&fakeStore{getErr: store.ErrHoldNotFound}), "GET", "/v1/inventory/holds/"+holdID, "", who); rec.Code != 404 {
+		t.Fatalf("someone else's hold must look missing: %d", rec.Code)
+	}
+	if rec := do(handler(&fakeStore{}), "DELETE", "/v1/inventory/holds/"+holdID, "", who); rec.Code != 204 {
+		t.Fatalf("release: %d", rec.Code)
+	}
+	if rec := do(handler(&fakeStore{relErr: store.ErrHoldNotActive}), "DELETE", "/v1/inventory/holds/"+holdID, "", who); rec.Code != 409 {
+		t.Fatalf("release twice: %d", rec.Code)
+	}
+	if rec := do(handler(&fakeStore{}), "DELETE", "/v1/inventory/holds/"+holdID, "", nil); rec.Code != 401 {
+		t.Fatalf("release without identity: %d", rec.Code)
+	}
+}
+
 func TestReadyzRequiresConsumerAndDatabase(t *testing.T) {
-	quiet := slog.New(slog.DiscardHandler)
 	consuming := false
-	h := New(fakeReader{}, Config{Logger: quiet, Consuming: func() bool { return consuming }})
-	if rec := get(h, "/readyz"); rec.Code != 503 {
+	h := New(&fakeStore{}, Config{Logger: slog.New(slog.DiscardHandler), Consuming: func() bool { return consuming }})
+	if rec := do(h, "GET", "/readyz", "", nil); rec.Code != 503 {
 		t.Fatalf("consumer detached: %d", rec.Code)
 	}
 	consuming = true
-	if rec := get(h, "/readyz"); rec.Code != 200 {
+	if rec := do(h, "GET", "/readyz", "", nil); rec.Code != 200 {
 		t.Fatalf("all good: %d", rec.Code)
 	}
-	dbDown := New(fakeReader{pingErr: errors.New("down")}, Config{Logger: quiet, Consuming: func() bool { return true }})
-	if rec := get(dbDown, "/readyz"); rec.Code != 503 {
+	dbDown := New(&fakeStore{pingErr: errors.New("down")}, Config{Logger: slog.New(slog.DiscardHandler), Consuming: func() bool { return true }})
+	if rec := do(dbDown, "GET", "/readyz", "", nil); rec.Code != 503 {
 		t.Fatalf("database down: %d", rec.Code)
 	}
 }

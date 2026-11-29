@@ -1,0 +1,294 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// Hold errors. The API maps them to status codes.
+var (
+	ErrSeatsUnavailable = errors.New("store: seats unavailable")
+	ErrIdempotencyReuse = errors.New("store: idempotency key reused for a different request")
+	ErrHoldNotFound     = errors.New("store: hold not found")
+	ErrHoldNotActive    = errors.New("store: hold is not active")
+	ErrHoldExpired      = errors.New("store: hold expired")
+)
+
+// UnavailableError lists the seats that could not be held.
+type UnavailableError struct{ Seats []string }
+
+func (e *UnavailableError) Error() string {
+	return fmt.Sprintf("seats unavailable: %s", strings.Join(e.Seats, ", "))
+}
+
+func (e *UnavailableError) Unwrap() error { return ErrSeatsUnavailable }
+
+// HoldRequest asks for a set of seats on one event.
+type HoldRequest struct {
+	EventID        string
+	BuyerID        string
+	SeatIDs        []string
+	IdempotencyKey string
+	TTL            time.Duration
+}
+
+// Hold is a reservation. Status is computed at read time: a "held" hold past
+// its expiry is reported as "expired" even before the sweeper runs.
+type Hold struct {
+	ID        string    `json:"holdId"`
+	EventID   string    `json:"eventId"`
+	BuyerID   string    `json:"-"`
+	SeatIDs   []string  `json:"seatIds"`
+	Status    string    `json:"status"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+func requestHash(r HoldRequest) string {
+	ids := slices.Clone(r.SeatIDs)
+	slices.Sort(ids)
+	sum := sha256.Sum256([]byte(r.EventID + "|" + strings.Join(ids, ",")))
+	return hex.EncodeToString(sum[:])
+}
+
+func newUUID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122 variant
+	h := hex.EncodeToString(b[:])
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
+
+// PlaceHold reserves every requested seat or none. replayed is true when the
+// same buyer already made this request with this idempotency key: the
+// original hold is returned and no seat changes.
+func (s *Store) PlaceHold(ctx context.Context, r HoldRequest, now time.Time) (h Hold, replayed bool, err error) {
+	hash := requestHash(r)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Hold{}, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM event_inventory WHERE event_id = $1)`, r.EventID).Scan(&exists); err != nil {
+		return Hold{}, false, err
+	}
+	if !exists {
+		return Hold{}, false, ErrNotFound
+	}
+
+	h = Hold{ID: newUUID(), EventID: r.EventID, BuyerID: r.BuyerID, SeatIDs: r.SeatIDs, Status: "held", ExpiresAt: now.Add(r.TTL)}
+	// Claim the idempotency key first. A concurrent retry with the same key
+	// blocks here until we commit or roll back.
+	tag, err := tx.Exec(ctx,
+		`INSERT INTO holds (id, event_id, buyer_id, seat_ids, status, expires_at, created_at, idempotency_key, request_hash)
+		 VALUES ($1, $2, $3, $4, 'held', $5, $6, $7, $8)
+		 ON CONFLICT (buyer_id, idempotency_key) DO NOTHING`,
+		h.ID, h.EventID, h.BuyerID, h.SeatIDs, h.ExpiresAt, now, r.IdempotencyKey, hash)
+	if err != nil {
+		return Hold{}, false, err
+	}
+	if tag.RowsAffected() == 0 {
+		prev, prevHash, err := s.holdByKey(ctx, tx, r.BuyerID, r.IdempotencyKey, now)
+		if err != nil {
+			return Hold{}, false, err
+		}
+		if prevHash != hash {
+			return Hold{}, false, ErrIdempotencyReuse
+		}
+		return prev, true, tx.Commit(ctx)
+	}
+
+	// Lock the requested seats in one global order (seat_id). Two buyers
+	// asking for {1,2} and {2,1} would otherwise lock rows in opposite
+	// orders and deadlock; with a fixed order the second one simply waits.
+	if _, err := tx.Exec(ctx,
+		`SELECT 1 FROM seats WHERE event_id = $1 AND seat_id = ANY($2) ORDER BY seat_id FOR UPDATE`,
+		r.EventID, r.SeatIDs); err != nil {
+		return Hold{}, false, err
+	}
+
+	// The guarantee is this statement: only seats that are available (or
+	// whose hold has lapsed) are taken. Rows are already locked by us, so
+	// what it sees cannot change before commit.
+	rows, err := tx.Query(ctx,
+		`UPDATE seats SET status = 'held', hold_id = $1, held_until = $2
+		 WHERE event_id = $3 AND seat_id = ANY($4)
+		   AND (status = 'available' OR (status = 'held' AND held_until < $5))
+		 RETURNING seat_id`,
+		h.ID, h.ExpiresAt, r.EventID, r.SeatIDs, now)
+	if err != nil {
+		return Hold{}, false, err
+	}
+	got, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return Hold{}, false, err
+	}
+	if len(got) != len(r.SeatIDs) {
+		var missing []string
+		for _, id := range r.SeatIDs {
+			if !slices.Contains(got, id) {
+				missing = append(missing, id)
+			}
+		}
+		// Rollback (deferred) undoes the partial UPDATE and the key claim,
+		// so the buyer may retry the same key once seats free up.
+		return Hold{}, false, &UnavailableError{Seats: missing}
+	}
+	return h, false, tx.Commit(ctx)
+}
+
+func (s *Store) holdByKey(ctx context.Context, q pgx.Tx, buyerID, key string, now time.Time) (Hold, string, error) {
+	var h Hold
+	var hash string
+	err := q.QueryRow(ctx,
+		`SELECT id::text, event_id::text, buyer_id, seat_ids, status, expires_at, request_hash
+		 FROM holds WHERE buyer_id = $1 AND idempotency_key = $2`, buyerID, key).
+		Scan(&h.ID, &h.EventID, &h.BuyerID, &h.SeatIDs, &h.Status, &h.ExpiresAt, &hash)
+	if err != nil {
+		return Hold{}, "", err
+	}
+	h.Status = effectiveStatus(h.Status, h.ExpiresAt, now)
+	return h, hash, nil
+}
+
+func effectiveStatus(status string, expiresAt, now time.Time) string {
+	if status == "held" && !now.Before(expiresAt) {
+		return "expired"
+	}
+	return status
+}
+
+// GetHold returns a hold owned by buyerID. Someone else's hold is reported
+// as not found, so hold ids cannot be probed.
+func (s *Store) GetHold(ctx context.Context, id, buyerID string, now time.Time) (Hold, error) {
+	var h Hold
+	err := s.pool.QueryRow(ctx,
+		`SELECT id::text, event_id::text, buyer_id, seat_ids, status, expires_at FROM holds WHERE id = $1 AND buyer_id = $2`, id, buyerID).
+		Scan(&h.ID, &h.EventID, &h.BuyerID, &h.SeatIDs, &h.Status, &h.ExpiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Hold{}, ErrHoldNotFound
+	}
+	h.Status = effectiveStatus(h.Status, h.ExpiresAt, now)
+	return h, err
+}
+
+// ReleaseHold gives an active hold's seats back. Releasing twice, or after
+// expiry, returns ErrHoldNotActive.
+func (s *Store) ReleaseHold(ctx context.Context, id, buyerID string, now time.Time) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx,
+		`UPDATE holds SET status = 'released' WHERE id = $1 AND buyer_id = $2 AND status = 'held' AND expires_at > $3`, id, buyerID, now)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return s.notActive(ctx, tx, id, buyerID)
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE seats SET status = 'available', hold_id = NULL, held_until = NULL WHERE hold_id = $1 AND status = 'held'`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// ConfirmHold sells a hold's seats. It succeeds only while the hold is
+// active AND still owns every seat: an expired hold may have lost seats to
+// another buyer, and then it must fail rather than sell them twice.
+func (s *Store) ConfirmHold(ctx context.Context, id string, now time.Time) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var seatIDs []string
+	err = tx.QueryRow(ctx, `SELECT seat_ids FROM holds WHERE id = $1 AND status = 'held' FOR UPDATE`, id).Scan(&seatIDs)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return s.notActive(ctx, tx, id, "")
+	}
+	if err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx,
+		`UPDATE seats SET status = 'sold' WHERE hold_id = $1 AND status = 'held' AND held_until > $2`, id, now)
+	if err != nil {
+		return err
+	}
+	if int(tag.RowsAffected()) != len(seatIDs) {
+		// Roll back the partial sale, then record the expiry on its own.
+		_ = tx.Rollback(ctx)
+		if _, err := s.pool.Exec(ctx, `UPDATE holds SET status = 'expired' WHERE id = $1 AND status = 'held'`, id); err != nil {
+			return err
+		}
+		return ErrHoldExpired
+	}
+	if _, err := tx.Exec(ctx, `UPDATE holds SET status = 'confirmed' WHERE id = $1`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) notActive(ctx context.Context, tx pgx.Tx, id, buyerID string) error {
+	q := `SELECT EXISTS (SELECT 1 FROM holds WHERE id = $1)`
+	args := []any{id}
+	if buyerID != "" {
+		q = `SELECT EXISTS (SELECT 1 FROM holds WHERE id = $1 AND buyer_id = $2)`
+		args = append(args, buyerID)
+	}
+	var exists bool
+	if err := tx.QueryRow(ctx, q, args...).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return ErrHoldNotFound
+	}
+	return ErrHoldNotActive
+}
+
+// SweepExpired marks up to limit expired holds as expired and frees their
+// seats. SKIP LOCKED lets several replicas sweep at once without blocking
+// each other or a buyer confirming at the last second.
+func (s *Store) SweepExpired(ctx context.Context, now time.Time, limit int) (int, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx,
+		`UPDATE holds SET status = 'expired'
+		 WHERE id IN (SELECT id FROM holds WHERE status = 'held' AND expires_at <= $1
+		              ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED)
+		 RETURNING id`, now, limit)
+	if err != nil {
+		return 0, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, err
+	}
+	if len(ids) > 0 {
+		// A seat already re-held by someone else has a different hold_id
+		// and is left alone.
+		if _, err := tx.Exec(ctx,
+			`UPDATE seats SET status = 'available', hold_id = NULL, held_until = NULL
+			 WHERE hold_id = ANY($1::uuid[]) AND status = 'held'`, ids); err != nil {
+			return 0, err
+		}
+	}
+	return len(ids), tx.Commit(ctx)
+}

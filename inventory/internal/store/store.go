@@ -139,6 +139,8 @@ type SectionSummary struct {
 	Section   string `json:"section"`
 	Total     int    `json:"total"`
 	Available int    `json:"available"`
+	Held      int    `json:"held"`
+	Sold      int    `json:"sold"`
 }
 
 // Summary is an event's seat availability.
@@ -147,11 +149,14 @@ type Summary struct {
 	Capacity  int              `json:"capacity"`
 	Total     int              `json:"total"`
 	Available int              `json:"available"`
+	Held      int              `json:"held"`
+	Sold      int              `json:"sold"`
 	Sections  []SectionSummary `json:"sections"`
 }
 
-// Summary returns seat counts for an event, or ErrNotFound.
-func (s *Store) Summary(ctx context.Context, eventID string) (Summary, error) {
+// Summary returns seat counts for an event, or ErrNotFound. A seat whose
+// hold lapsed counts as available even if the sweeper has not run yet.
+func (s *Store) Summary(ctx context.Context, eventID string, now time.Time) (Summary, error) {
 	out := Summary{EventID: eventID, Sections: []SectionSummary{}}
 	err := s.pool.QueryRow(ctx, `SELECT capacity FROM event_inventory WHERE event_id = $1`, eventID).Scan(&out.Capacity)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -161,19 +166,24 @@ func (s *Store) Summary(ctx context.Context, eventID string) (Summary, error) {
 		return out, err
 	}
 	rows, err := s.pool.Query(ctx,
-		`SELECT section_id, count(*), count(*) FILTER (WHERE status = 'available')
-		 FROM seats WHERE event_id = $1 GROUP BY section_id ORDER BY section_id`, eventID)
+		`SELECT section_id, count(*),
+		        count(*) FILTER (WHERE status = 'available' OR (status = 'held' AND held_until <= $2)),
+		        count(*) FILTER (WHERE status = 'held' AND held_until > $2),
+		        count(*) FILTER (WHERE status = 'sold')
+		 FROM seats WHERE event_id = $1 GROUP BY section_id ORDER BY section_id`, eventID, now)
 	if err != nil {
 		return out, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var ss SectionSummary
-		if err := rows.Scan(&ss.Section, &ss.Total, &ss.Available); err != nil {
+		if err := rows.Scan(&ss.Section, &ss.Total, &ss.Available, &ss.Held, &ss.Sold); err != nil {
 			return out, err
 		}
 		out.Total += ss.Total
 		out.Available += ss.Available
+		out.Held += ss.Held
+		out.Sold += ss.Sold
 		out.Sections = append(out.Sections, ss)
 	}
 	return out, rows.Err()

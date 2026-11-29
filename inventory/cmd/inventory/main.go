@@ -48,6 +48,8 @@ func run(logger *slog.Logger) error {
 	natsURL := env.Required("NATS_URL")
 	drain := env.Duration("INVENTORY_DRAIN_DELAY", 0)
 	shutdown := env.Duration("INVENTORY_SHUTDOWN_TIMEOUT", 15*time.Second)
+	holdTTL := env.Duration("INVENTORY_HOLD_TTL", 10*time.Minute)
+	sweepEvery := env.Duration("INVENTORY_SWEEP_INTERVAL", 15*time.Second)
 	if err := env.Err(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -92,6 +94,7 @@ func run(logger *slog.Logger) error {
 	handler := otelhttp.NewHandler(api.New(st, api.Config{
 		Lifecycle: lc,
 		Consuming: func() bool { return runner.Running() && nc.IsConnected() },
+		HoldTTL:   holdTTL,
 		Logger:    logger,
 	}), "inventory",
 		otelhttp.WithFilter(func(r *http.Request) bool { return r.URL.Path != "/healthz" && r.URL.Path != "/readyz" }),
@@ -104,8 +107,12 @@ func run(logger *slog.Logger) error {
 	}
 
 	var wg sync.WaitGroup
-	errs := make(chan error, 2)
-	wg.Add(2)
+	errs := make(chan error, 3)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		sweep(ctx, st, sweepEvery, logger)
+	}()
 	go func() {
 		defer wg.Done()
 		if err := runner.Run(ctx); err != nil {
@@ -122,4 +129,34 @@ func run(logger *slog.Logger) error {
 	wg.Wait()
 	close(errs)
 	return <-errs // nil when the channel is empty
+}
+
+// sweep frees the seats of expired holds every interval. Correctness does not
+// depend on it (a lapsed hold's seats are reclaimable at once); it keeps the
+// holds table and the availability counts tidy.
+func sweep(ctx context.Context, st *store.Store, every time.Duration, logger *slog.Logger) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			for {
+				n, err := st.SweepExpired(ctx, time.Now(), 500)
+				if err != nil {
+					if ctx.Err() == nil {
+						logger.Warn("hold sweep failed", "err", err)
+					}
+					break
+				}
+				if n > 0 {
+					logger.Info("expired holds swept", "count", n)
+				}
+				if n < 500 {
+					break
+				}
+			}
+		}
+	}
 }
