@@ -1,10 +1,19 @@
-# Local development stack. Only the gateway is published to the host.
+# Local development stack. The gateway is the only application port on the
+# host; the observability UIs are bound to 127.0.0.1 for local use only.
 name: ticketmesh
+
+x-otel: &otel
+  # Standard OpenTelemetry env vars: every SDK reads them, no custom config.
+  OTEL_RESOURCE_ATTRIBUTES: "deployment.environment.name=local"
+  OTEL_METRIC_EXPORT_INTERVAL: "5000"
 
 services:
   gateway:
     build: ./gateway
     environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: gateway
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
       GATEWAY_ADDR: ":8080"
       GATEWAY_ROUTES: "/v1/events=http://catalog:3000"
       GATEWAY_UPSTREAM_TIMEOUT: 5s
@@ -12,6 +21,7 @@ services:
     ports: ["8080:8080"]
     depends_on:
       catalog: { condition: service_healthy }
+      otel-collector: { condition: service_started }
     healthcheck:
       test: ["CMD", "/gateway", "healthcheck"]
       interval: 5s
@@ -22,11 +32,16 @@ services:
   catalog:
     build: ./catalog
     environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: catalog
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
       MONGO_URL: "mongodb://mongo:27017/?retryWrites=false"
       MONGO_DB: catalog
       CATALOG_DRAIN_DELAY_MS: "1000"
     depends_on:
       mongo: { condition: service_healthy }
+      otel-collector: { condition: service_started }
     healthcheck:
       test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:3000/readyz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
       interval: 5s
@@ -44,6 +59,35 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+
+  # --- observability -------------------------------------------------------
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.165.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes: ["./observability/otel-collector/config.yaml:/etc/otelcol/config.yaml:ro"]
+    depends_on: [jaeger]
+
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    ports: ["127.0.0.1:16686:16686"] # UI + query API
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--web.enable-lifecycle"]
+    volumes: ["./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["127.0.0.1:9090:9090"]
+    depends_on: [otel-collector]
+
+  grafana:
+    image: grafana/grafana:13.3.0
+    environment:
+      # Dev only: anonymous read access, no login screen.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes: ["./observability/grafana/provisioning:/etc/grafana/provisioning:ro"]
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on: [prometheus, jaeger]
 
 volumes:
   mongo-data:
