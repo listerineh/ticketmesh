@@ -104,6 +104,17 @@ Only numbers produced by a command in this repo go here, with date, machine and 
 
   The consumer dead-letters poison and the fifth failed delivery to `dlq.<durable>.<subject>` without `Nats-Msg-Id`, and naks instead of losing the message when the DLQ publish fails. `ruff` and `mypy --strict` are clean. `pip-audit` 2.10.1 reports no known vulnerabilities in the locked dependencies.
 - 2026-11-29, `postgres:17.6-alpine`: `make test-orders-it` failed once on "50 concurrent identical requests": one order, but no response reported `created`. Cause: when a retry with the same key finished before the request that inserted the order, both returned `created=False`. After the fix, `make test-orders-it` passed 49 of 49, including a deterministic test that forces that order (creator's inventory call 200 ms, retry's 0 ms). The failing run before the fix was the intermittent one; the deterministic test was not observed failing.
+- 2026-11-29, darwin/arm64, Python 3.12.11, `postgres:17.6-alpine`: phase 7b `make test-orders-it` passed 81 of 81 orders tests, none skipped (`-rs`). The 9 saga integration tests show:
+  - `payments.payment.succeeded` → ConfirmHold → `paid`; a redelivery is a duplicate and does not reach inventory;
+  - **20 concurrent deliveries of one succeeded event** → 1 ConfirmHold call, 1 non-duplicate result, order `paid`;
+  - a lapsed hold (ConfirmHold says the seats are gone) → `refunding` with exactly one `orders.refund.requested` (amount 5000, reason `hold_lapsed`); then `payments.payment.refunded` → `refunded`, and its redelivery is a duplicate;
+  - `payments.payment.failed` → ReleaseHold → `cancelled` with the reason, and no confirm;
+  - inventory down → `RETRY` with nothing written (no inbox row, order still `awaiting_payment`); the redelivery then pays;
+  - unknown order, wrong amount, and "failed" for a paid order are poison; the paid order is unchanged;
+  - the sweeper expires only orders past `hold_expires_at` + grace and releases their holds; a late success on an expired order → `refunding` without trying to confirm; a late failure is a no-op;
+  - **while ConfirmHold is in flight (row locked), the sweeper skips that order** (0 expired); the payment then completes as `paid` and nothing is released.
+
+  Unit tests cover ConfirmHold's non-idempotency: FAILED_PRECONDITION followed by GetHold `CONFIRMED` is success; `EXPIRED` or `RELEASED` means the hold lapsed.
 - 2026-11-29, GitHub Actions, commit `121d48f`: the new orders job failed in `pip-audit`. The cause was not a vulnerability: `--disable-pip` refuses an unhashed requirements file. Exporting the lock with hashes (`a99b536`) passes locally with no known vulnerabilities.
 
 ## Facts about the code (not performance claims)

@@ -4,7 +4,8 @@ Shutdown order on SIGTERM, same as every ticketmesh service:
   1. readiness fails, so the load balancer stops sending traffic;
   2. keep serving for drain_delay_s;
   3. stop accepting, let in-flight requests finish (uvicorn);
-  4. stop the outbox relay, close NATS, the database and telemetry.
+  4. stop the payments consumer (it finishes the batch in hand), the expiry
+     sweeper and the outbox relay; close NATS, gRPC, the database, telemetry.
 """
 
 import asyncio
@@ -27,8 +28,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from orders import db
 from orders.api import install_error_handlers, router
 from orders.config import Settings, settings
+from orders.consumer import Runner
 from orders.inventory import GrpcInventory
 from orders.outbox import JetStreamPublisher, Relay, ensure_stream
+from orders.saga import ExpirySweeper, PaymentSaga
 from orders.service import OrderService
 from orders.telemetry import setup_logging, setup_tracing
 from orders.tokens import ServiceTokenProvider
@@ -53,6 +56,8 @@ class State:
     service: OrderService | None = None
     engine: AsyncEngine | None = None
     relay: Relay | None = None
+    runner: Runner | None = None
+    sweeper: ExpirySweeper | None = None
     nc: Any = None
 
 
@@ -66,18 +71,26 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
         http = httpx.AsyncClient()
         tokens = ServiceTokenProvider(http, cfg.auth_token_url, cfg.client_id, cfg.client_secret.get_secret_value())
         channel = grpc.aio.insecure_channel(cfg.inventory_grpc_target)
-        st.service = OrderService(sessions, GrpcInventory(channel, tokens, cfg.inventory_deadline_s))
+        inventory = GrpcInventory(channel, tokens, cfg.inventory_deadline_s)
+        st.service = OrderService(sessions, inventory)
 
         st.nc = await nats.connect(cfg.nats_url, name="orders", max_reconnect_attempts=-1)
         js = st.nc.jetstream()
         await ensure_stream(js)
         st.relay = Relay(sessions, JetStreamPublisher(js), idle_s=cfg.relay_interval_s)
         st.tasks.append(asyncio.create_task(st.relay.run(), name="outbox-relay"))
+        # The payment saga: payments.payment.* -> paid / cancelled / refunding / refunded.
+        st.runner = Runner(js, PaymentSaga(sessions, inventory))
+        st.tasks.append(asyncio.create_task(st.runner.run(), name="payments-consumer"))
+        st.sweeper = ExpirySweeper(sessions, inventory, interval_s=cfg.sweep_interval_s, grace_s=cfg.expiry_grace_s)
+        st.tasks.append(asyncio.create_task(st.sweeper.run(), name="expiry-sweeper"))
         log.info("started", inventory=cfg.inventory_grpc_target)
         try:
             yield
         finally:
             # In-flight requests are done by now; drain the background work.
+            st.runner.stop()
+            st.sweeper.stop()
             st.relay.stop()
             await asyncio.gather(*st.tasks, return_exceptions=True)
             await st.nc.drain()
@@ -114,6 +127,10 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
             problems.append("nats")
         if st.relay is None or not st.relay.running:
             problems.append("outbox relay")
+        if st.runner is None or not st.runner.running:
+            problems.append("payments consumer")
+        if st.sweeper is None or not st.sweeper.running:
+            problems.append("expiry sweeper")
         if problems:
             return JSONResponse({"status": "unavailable", "errors": problems}, status_code=503)
         return JSONResponse({"status": "ok"})

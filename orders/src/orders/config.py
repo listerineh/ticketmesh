@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     client_secret: SecretStr
 
     relay_interval_s: float = Field(default=0.25, gt=0)
+    # Expiry sweeper: how often it looks, and how long after hold_expires_at it
+    # waits before giving up on an order (absorbs clock skew with inventory).
+    sweep_interval_s: float = Field(default=5, gt=0)
+    expiry_grace_s: float = Field(default=5, ge=0)
     drain_delay_s: float = Field(default=0, ge=0)
     log_level: str = "info"
 

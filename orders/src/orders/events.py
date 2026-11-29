@@ -3,7 +3,9 @@ contract test validates what we build against those schemas."""
 
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from orders.models import Order
 
@@ -39,4 +41,75 @@ def order_placed(order: Order, now: datetime, event_id: uuid.UUID | None = None)
         "subject": str(order.id),
         "datacontenttype": "application/json",
         "data": data,
+    }
+
+
+# --- payments -> orders ------------------------------------------------------
+# Tolerant readers: unknown fields are ignored; what we read is strict. A
+# message that fails parsing is poison (retrying cannot fix it).
+
+PAYMENT_SUCCEEDED_SUBJECT = "payments.payment.succeeded"
+PAYMENT_FAILED_SUBJECT = "payments.payment.failed"
+PAYMENT_REFUNDED_SUBJECT = "payments.payment.refunded"
+REFUND_REQUESTED_SUBJECT = "orders.refund.requested"
+REFUND_REQUESTED_TYPE = "ticketmesh.orders.refund.requested.v1"
+
+Currency = Annotated[str, Field(pattern=r"^[A-Z]{3}$")]
+Cents = Annotated[int, Field(ge=0, strict=True)]
+
+
+class _In(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True, populate_by_name=True)
+
+
+class PaymentData(_In):
+    payment_id: uuid.UUID = Field(alias="paymentId")
+    order_id: uuid.UUID = Field(alias="orderId")
+    amount_cents: Cents = Field(alias="amountCents")
+    currency: Currency
+
+
+class PaymentFailedData(PaymentData):
+    reason: Literal["declined", "invalid_token"]
+
+
+class PaymentSucceeded(_In):
+    specversion: Literal["1.0"]
+    id: uuid.UUID
+    type: Literal["ticketmesh.payments.payment.succeeded.v1"]
+    data: PaymentData
+
+
+class PaymentFailed(_In):
+    specversion: Literal["1.0"]
+    id: uuid.UUID
+    type: Literal["ticketmesh.payments.payment.failed.v1"]
+    data: PaymentFailedData
+
+
+class PaymentRefunded(_In):
+    specversion: Literal["1.0"]
+    id: uuid.UUID
+    type: Literal["ticketmesh.payments.payment.refunded.v1"]
+    data: PaymentData
+
+
+def refund_requested(order: Order, payment_id: uuid.UUID, now: datetime) -> dict[str, Any]:
+    """The seats were lost after the money was taken: ask payments to give it back."""
+    assert order.total_cents is not None and order.currency
+    return {
+        "specversion": "1.0",
+        "id": str(uuid.uuid4()),
+        "type": REFUND_REQUESTED_TYPE,
+        "source": "/orders",
+        "time": _iso(now),
+        "subject": str(order.id),
+        "datacontenttype": "application/json",
+        "data": {
+            "orderId": str(order.id),
+            "paymentId": str(payment_id),
+            "amountCents": order.total_cents,
+            "currency": order.currency,
+            "reason": "hold_lapsed",
+        },
     }

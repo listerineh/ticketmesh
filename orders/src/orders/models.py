@@ -19,10 +19,21 @@ class OrderStatus(StrEnum):
     # Created, seats not yet held. A crash here is recovered by the client
     # retrying with the same Idempotency-Key.
     PENDING = "pending"
-    # Seats held in inventory; waiting for payment (phase 7).
+    # Seats held in inventory; waiting for payments to report.
     AWAITING_PAYMENT = "awaiting_payment"
     # Seats unavailable or event not on sale. Terminal.
     REJECTED = "rejected"
+    # Payment succeeded and inventory sold the seats. Terminal.
+    PAID = "paid"
+    # Payment failed; the hold was released. Terminal.
+    CANCELLED = "cancelled"
+    # Nobody paid before the hold lapsed; the hold was released. Terminal,
+    # unless a late payment succeeds: then the order goes to REFUNDING.
+    EXPIRED = "expired"
+    # Money was taken but the seats are gone: waiting for payments' refund.
+    REFUNDING = "refunding"
+    # The money went back. Terminal.
+    REFUNDED = "refunded"
 
 
 class Order(Base):
@@ -45,10 +56,24 @@ class Order(Base):
     # Client-side provider token (never a card number). Optional: without one
     # the payment is refused as invalid_token.
     payment_token: Mapped[str | None] = mapped_column(Text)
+    # Set once payments reports on this order (paid, refunding, refunded).
+    payment_id: Mapped[uuid.UUID | None]
+    # Why a payment failed (declined, invalid_token) for CANCELLED orders.
+    cancellation_reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class InboxMessage(Base):
+    """Every consumed message id, so a redelivery has no second effect."""
+
+    __tablename__ = "inbox"
+
+    message_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)  # CloudEvents id
+    subject: Mapped[str] = mapped_column(Text)
+    processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class OutboxMessage(Base):

@@ -6,17 +6,12 @@ fails the job if these tests skip."""
 import asyncio
 import os
 import uuid
-from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
-from alembic import command
-from alembic.config import Config
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from orders import db
 from orders.errors import DependencyUnavailableError, IdempotencyKeyReusedError, SeatsUnavailableError
 from orders.inventory import HeldSeats
 from orders.models import Order, OrderStatus, OutboxMessage
@@ -27,7 +22,6 @@ URL = os.environ.get("ORDERS_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not URL, reason="ORDERS_TEST_DATABASE_URL not set")
 
 EVENT = uuid.UUID("7c9e6679-7425-40de-944b-e07fc1f90ae7")
-ROOT = Path(__file__).resolve().parents[1]
 
 
 class FakeInventory:
@@ -59,22 +53,6 @@ class FakeInventory:
             expires_at=datetime.now(UTC) + timedelta(minutes=10),
             replayed=len(self.calls) > 1,
         )
-
-
-@pytest.fixture
-async def sessions() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
-    assert URL
-    engine = db.engine(URL)
-    async with engine.begin() as conn:
-        await conn.execute(text("DROP TABLE IF EXISTS orders, outbox, alembic_version CASCADE"))
-    cfg = Config(str(ROOT / "alembic.ini"))
-    cfg.set_main_option("script_location", str(ROOT / "migrations"))
-    cfg.attributes["url"] = URL
-    # Alembic's env.py runs its own event loop; keep it off ours.
-    await asyncio.to_thread(command.upgrade, cfg, "head")
-    await asyncio.to_thread(command.upgrade, cfg, "head")  # idempotent: second run is a no-op
-    yield db.sessions(engine)
-    await engine.dispose()
 
 
 def req(key: str = "checkout-0001", seats: list[str] | None = None) -> PlaceOrder:

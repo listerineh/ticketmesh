@@ -55,6 +55,8 @@ class OrderOut(CamelModel):
     hold_expires_at: datetime | None
     rejection_reason: str | None
     unavailable_seats: list[str] | None
+    payment_id: uuid.UUID | None
+    cancellation_reason: str | None
     created_at: datetime
 
 
