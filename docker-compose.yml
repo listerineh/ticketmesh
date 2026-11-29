@@ -17,12 +17,13 @@ services:
       GATEWAY_ADDR: ":8080"
       # catalog:4000 is the catalog's sidecar; the catalog itself listens on
       # loopback only and cannot be reached from the gateway.
-      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/auth=http://auth:8081,/.well-known=http://auth:8081"
+      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/inventory=http://inventory:4000,/v1/auth=http://auth:8081,/.well-known=http://auth:8081"
       GATEWAY_UPSTREAM_TIMEOUT: 5s
       GATEWAY_DRAIN_DELAY: 1s
     ports: ["8080:8080"]
     depends_on:
       catalog-sidecar: { condition: service_healthy }
+      inventory-sidecar: { condition: service_healthy }
       auth: { condition: service_healthy }
       otel-collector: { condition: service_started }
     healthcheck:
@@ -39,12 +40,15 @@ services:
       OTEL_SERVICE_NAME: catalog
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
       OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
-      MONGO_URL: "mongodb://mongo:27017/?retryWrites=false"
+      # directConnection: talk to the one node, skip replica-set discovery.
+      MONGO_URL: "mongodb://mongo:27017/?retryWrites=false&directConnection=true"
       MONGO_DB: catalog
+      NATS_URL: "nats://nats:4222"
       CATALOG_HOST: 127.0.0.1 # only the sidecar, in the same network namespace, can reach it
       CATALOG_DRAIN_DELAY_MS: "1000"
     depends_on:
       mongo: { condition: service_healthy }
+      nats: { condition: service_healthy }
       otel-collector: { condition: service_started }
     healthcheck:
       test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:3000/readyz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
@@ -68,6 +72,7 @@ services:
       SIDECAR_JWKS_URL: "http://auth:8081/.well-known/jwks.json"
       SIDECAR_ISSUER: "http://auth:8081"
       SIDECAR_AUDIENCE: ticketmesh
+      # POST /v1/events also covers /v1/events/{id}/publish.
       SIDECAR_POLICY: "GET /v1/events=public;POST /v1/events=role:organizer"
       SIDECAR_DRAIN_DELAY: 1s
     depends_on:
@@ -135,9 +140,87 @@ services:
     image: mongo:8.0.4
     # Dev only: no auth, not published to the host. Cloud uses Firestore with
     # MongoDB compatibility and IAM (ADR 0001).
+    # A single-node replica set: multi-document transactions (the outbox)
+    # need one. The healthcheck initiates it on first start.
+    command: ["--replSet", "rs0", "--bind_ip_all"]
     volumes: ["mongo-data:/data/db"]
     healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      test: ["CMD", "mongosh", "--quiet", "--eval",
+        "try { rs.status().ok } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'mongo:27017'}]}).ok }"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  # --- messaging ------------------------------------------------------------
+
+  nats:
+    image: nats:2.15.2-alpine
+    # JetStream with file storage. Dev only: no auth; not published to the host.
+    command: ["--jetstream", "--store_dir", "/data", "--http_port", "8222", "--server_name", "ticketmesh-local"]
+    volumes: ["nats-data:/data"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # --- inventory ------------------------------------------------------------
+
+  inventory:
+    build: ./inventory
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: inventory
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
+      INVENTORY_ADDR: "127.0.0.1:8082" # loopback: only its sidecar reaches it
+      INVENTORY_DATABASE_URL: "postgres://inventory:inventory@inventory-db:5432/inventory?sslmode=disable"
+      NATS_URL: "nats://nats:4222"
+      INVENTORY_DRAIN_DELAY: 1s
+    depends_on:
+      inventory-db: { condition: service_healthy }
+      nats: { condition: service_healthy }
+      otel-collector: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "/inventory", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 20s
+
+  inventory-sidecar:
+    build: ./identity
+    entrypoint: ["/sidecar"]
+    network_mode: "service:inventory"
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: inventory-sidecar
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
+      SIDECAR_ADDR: ":4000"
+      SIDECAR_UPSTREAM: "http://127.0.0.1:8082"
+      SIDECAR_JWKS_URL: "http://auth:8081/.well-known/jwks.json"
+      SIDECAR_ISSUER: "http://auth:8081"
+      SIDECAR_AUDIENCE: ticketmesh
+      SIDECAR_POLICY: "GET /v1/inventory=public"
+      SIDECAR_DRAIN_DELAY: 1s
+    depends_on:
+      inventory: { condition: service_healthy }
+      auth: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "/sidecar", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 20s
+
+  inventory-db:
+    image: postgres:17.6-alpine
+    environment:
+      POSTGRES_USER: inventory
+      POSTGRES_PASSWORD: inventory
+      POSTGRES_DB: inventory
+    volumes: ["inventory-db-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U inventory -d inventory"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -173,5 +256,7 @@ services:
 
 volumes:
   mongo-data:
+  nats-data:
   auth-keys:
   auth-db-data:
+  inventory-db-data:

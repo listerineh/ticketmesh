@@ -1,4 +1,4 @@
-.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it up down e2e logs rotate-keys
+.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it up down e2e logs rotate-keys
 
 MONGO_IT_IMAGE := mongo:8.0.4
 MONGO_IT_NAME  := ticketmesh-mongo-it
@@ -6,8 +6,13 @@ MONGO_IT_PORT  := 27018
 PG_IT_IMAGE    := postgres:17.6-alpine
 PG_IT_NAME     := ticketmesh-pg-it
 PG_IT_PORT     := 5433
+INV_PG_NAME    := ticketmesh-inventory-pg-it
+INV_PG_PORT    := 5434
+NATS_IT_IMAGE  := nats:2.15.2-alpine
+NATS_IT_NAME   := ticketmesh-nats-it
+NATS_IT_PORT   := 4223
 
-test: test-gateway test-identity test-catalog
+test: test-gateway test-identity test-catalog test-inventory
 
 test-gateway:
 	cd gateway && go vet ./... && go test -race -count=1 ./...
@@ -34,16 +39,34 @@ rotate-keys:
 test-catalog:
 	cd catalog && npm run typecheck && npx vitest run
 
-# Integration tests against a throwaway MongoDB on the host (port 27018, so it
-# never collides with a local mongod). The container is removed even on failure.
+# Integration tests against a throwaway single-node MongoDB replica set
+# (the outbox uses transactions, which need one) on 127.0.0.1:27018.
+# The container is removed even on failure.
 test-catalog-it:
 	@docker rm -f $(MONGO_IT_NAME) >/dev/null 2>&1 || true
-	docker run -d --rm --name $(MONGO_IT_NAME) -p 127.0.0.1:$(MONGO_IT_PORT):27017 $(MONGO_IT_IMAGE) >/dev/null
+	docker run -d --rm --name $(MONGO_IT_NAME) -p 127.0.0.1:$(MONGO_IT_PORT):27017 $(MONGO_IT_IMAGE) --replSet rs0 --bind_ip_all >/dev/null
 	@for i in $$(seq 1 30); do \
-	  docker exec $(MONGO_IT_NAME) mongosh --quiet --eval 'db.adminCommand("ping").ok' >/dev/null 2>&1 && break; sleep 1; \
+	  docker exec $(MONGO_IT_NAME) mongosh --quiet --eval \
+	    'try { rs.status().ok } catch (e) { rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]}).ok }' 2>/dev/null | grep -q 1 && break; sleep 1; \
 	done
-	cd catalog && MONGO_TEST_URL='mongodb://127.0.0.1:$(MONGO_IT_PORT)/?retryWrites=false' npx vitest run; \
+	@for i in $$(seq 1 30); do docker exec $(MONGO_IT_NAME) mongosh --quiet --eval 'db.hello().isWritablePrimary' 2>/dev/null | grep -q true && break; sleep 1; done
+	cd catalog && MONGO_TEST_URL='mongodb://127.0.0.1:$(MONGO_IT_PORT)/?retryWrites=false&directConnection=true' npx vitest run; \
 	  status=$$?; docker rm -f $(MONGO_IT_NAME) >/dev/null; exit $$status
+
+# Unit tests only, unless the INVENTORY_TEST_* URLs point at real services.
+test-inventory:
+	cd inventory && go vet ./... && go test -race -count=1 ./...
+
+# Integration tests against a throwaway Postgres (5434) and NATS JetStream (4223).
+test-inventory-it:
+	@docker rm -f $(INV_PG_NAME) $(NATS_IT_NAME) >/dev/null 2>&1 || true
+	docker run -d --rm --name $(INV_PG_NAME) -e POSTGRES_USER=inventory -e POSTGRES_PASSWORD=inventory -e POSTGRES_DB=inventory_test \
+	  -p 127.0.0.1:$(INV_PG_PORT):5432 $(PG_IT_IMAGE) >/dev/null
+	docker run -d --rm --name $(NATS_IT_NAME) -p 127.0.0.1:$(NATS_IT_PORT):4222 $(NATS_IT_IMAGE) --jetstream >/dev/null
+	@for i in $$(seq 1 30); do docker exec $(INV_PG_NAME) pg_isready -U inventory -d inventory_test >/dev/null 2>&1 && break; sleep 1; done
+	cd inventory && INVENTORY_TEST_DATABASE_URL='postgres://inventory:inventory@127.0.0.1:$(INV_PG_PORT)/inventory_test?sslmode=disable' \
+	  INVENTORY_TEST_NATS_URL='nats://127.0.0.1:$(NATS_IT_PORT)' go test -race -count=1 ./...; \
+	  status=$$?; docker rm -f $(INV_PG_NAME) $(NATS_IT_NAME) >/dev/null; exit $$status
 
 up:
 	docker compose up -d --build --wait
@@ -55,4 +78,4 @@ e2e: up
 	cd e2e && GATEWAY_URL=http://localhost:8080 JAEGER_URL=http://localhost:16686 PROMETHEUS_URL=http://localhost:9090 go test -count=1 -v ./...
 
 logs:
-	docker compose logs -f gateway auth catalog-sidecar catalog
+	docker compose logs -f gateway auth catalog-sidecar catalog inventory-sidecar inventory
