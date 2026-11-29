@@ -39,9 +39,12 @@ class PlaceOrder:
     idempotency_key: str
     event_id: uuid.UUID
     seat_ids: list[str]
+    payment_token: str | None = None
 
     def request_hash(self) -> str:
-        canonical = f"{self.event_id}|{','.join(sorted(self.seat_ids))}"
+        # The token is part of the request: the same key with another payment
+        # method is a different order attempt.
+        canonical = f"{self.event_id}|{','.join(sorted(self.seat_ids))}|{self.payment_token or ''}"
         return hashlib.sha256(canonical.encode()).hexdigest()
 
 
@@ -146,6 +149,7 @@ class OrderService:
                     event_id=req.event_id,
                     seat_ids=req.seat_ids,
                     status=OrderStatus.PENDING,
+                    payment_token=req.payment_token,
                 )
                 .on_conflict_do_nothing(constraint="orders_buyer_idempotency_key")
                 .returning(Order.id)

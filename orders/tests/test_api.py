@@ -77,6 +77,14 @@ async def test_new_order_is_201_with_location_and_camel_case() -> None:
     assert svc.got == PlaceOrder("buyer-1", "checkout-0001", EVENT, ["main-A-1", "main-A-2"])
 
 
+async def test_payment_token_reaches_the_service() -> None:
+    svc = FakeService(Placed(order(), created=True))
+    async with client(svc) as c:
+        r = await c.post("/v1/orders", json={**BODY, "paymentToken": "tok_declined"}, headers=BUYER)
+    assert r.status_code == 201
+    assert svc.got is not None and svc.got.payment_token == "tok_declined"
+
+
 async def test_replay_is_200_with_header() -> None:
     async with client(FakeService(Placed(order(), created=False))) as c:
         r = await c.post("/v1/orders", json=BODY, headers=BUYER)
@@ -102,6 +110,7 @@ async def test_rejected_orders(reason: str, status: int) -> None:
         (BUYER, {**BODY, "seatIds": [str(i) for i in range(11)]}, 400, "validation_failed"),
         (BUYER, {**BODY, "eventId": "not-a-uuid"}, 400, "validation_failed"),
         (BUYER, {**BODY, "price": 0}, 400, "validation_failed"),
+        (BUYER, {**BODY, "paymentToken": "4111111111111111"}, 400, "validation_failed"),
     ],
 )
 async def test_rejects_bad_requests_with_the_envelope(

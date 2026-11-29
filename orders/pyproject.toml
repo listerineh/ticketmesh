@@ -66,6 +66,12 @@ extend-exclude = ["gen"]
 select = ["E", "F", "I", "B", "UP", "ASYNC", "S", "RUF"]
 ignore = ["S101"]  # assert is how pytest works
 
+[tool.ruff.lint.per-file-ignores]
+# Provider test tokens (tok_ok, tok_declined) look like secrets to S105/S106; they are not.
+"tests/**" = ["S105", "S106"]
+# Applied migrations are immutable: never reflow them to satisfy the formatter.
+"migrations/versions/**" = ["E501"]
+
 [tool.mypy]
 python_version = "3.12"
 strict = true

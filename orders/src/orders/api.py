@@ -28,6 +28,8 @@ class CamelModel(BaseModel):
 class PlaceOrderBody(CamelModel):
     event_id: uuid.UUID
     seat_ids: list[str] = Field(min_length=1, max_length=10)
+    # A provider token from client-side tokenisation; never card data.
+    payment_token: str | None = Field(default=None, pattern=r"^tok_[a-z0-9_]{1,32}$")
 
     @field_validator("seat_ids")
     @classmethod
@@ -95,7 +97,11 @@ def router(get_service: Callable[[], OrderService]) -> APIRouter:
         try:
             placed = await get_service().place(
                 PlaceOrder(
-                    buyer_id=buyer, idempotency_key=idempotency_key, event_id=body.event_id, seat_ids=body.seat_ids
+                    buyer_id=buyer,
+                    idempotency_key=idempotency_key,
+                    event_id=body.event_id,
+                    seat_ids=body.seat_ids,
+                    payment_token=body.payment_token,
                 )
             )
         except IdempotencyKeyReusedError:

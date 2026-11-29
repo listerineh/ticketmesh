@@ -66,7 +66,7 @@ async def sessions() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
     assert URL
     engine = db.engine(URL)
     async with engine.begin() as conn:
-        await conn.execute(text("DROP TABLE IF EXISTS orders, outbox, alembic_version"))
+        await conn.execute(text("DROP TABLE IF EXISTS orders, outbox, alembic_version CASCADE"))
     cfg = Config(str(ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(ROOT / "migrations"))
     cfg.attributes["url"] = URL
@@ -146,6 +146,21 @@ async def test_same_key_different_request_is_rejected(sessions: async_sessionmak
     await svc.place(req("reused-key-1"))
     with pytest.raises(IdempotencyKeyReusedError):
         await svc.place(req("reused-key-1", seats=["main-B-9"]))
+
+
+async def test_same_key_with_another_payment_token_is_another_request(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    svc = OrderService(sessions, FakeInventory())
+    first = PlaceOrder(
+        buyer_id="buyer-1", idempotency_key="token-key-1", event_id=EVENT, seat_ids=["main-A-1"], payment_token="tok_ok"
+    )
+    await svc.place(first)
+    with pytest.raises(IdempotencyKeyReusedError):
+        await svc.place(PlaceOrder(**{**first.__dict__, "payment_token": "tok_declined"}))
+    async with sessions() as s:
+        stored = (await s.execute(select(Order))).scalar_one()
+    assert stored.payment_token == "tok_ok"
 
 
 async def test_unavailable_seats_reject_the_order_once(sessions: async_sessionmaker[AsyncSession]) -> None:

@@ -42,6 +42,9 @@ class Order(Base):
     hold_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     rejection_reason: Mapped[str | None] = mapped_column(Text)
     unavailable_seats: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
+    # Client-side provider token (never a card number). Optional: without one
+    # the payment is refused as invalid_token.
+    payment_token: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

@@ -33,6 +33,17 @@ def awaiting_payment() -> Order:
     )
 
 
+def test_payment_token_is_optional_and_validated() -> None:
+    order = awaiting_payment()
+    order.payment_token = "tok_ok"
+    with_token = order_placed(order, datetime.now(UTC))
+    assert with_token["data"]["paymentToken"] == "tok_ok"
+    assert VALIDATOR.is_valid(with_token)
+    assert "paymentToken" not in order_placed(awaiting_payment(), datetime.now(UTC))["data"]
+    with_token["data"]["paymentToken"] = "4111111111111111"  # a card number must never fit
+    assert not VALIDATOR.is_valid(with_token)
+
+
 def test_envelope_validates() -> None:
     env = order_placed(awaiting_payment(), datetime(2027, 1, 1, 12, 0, tzinfo=UTC))
     errors = [e.message for e in VALIDATOR.iter_errors(env)]
