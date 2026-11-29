@@ -3,6 +3,7 @@ import { buildApp, type App } from '../src/app.js';
 import { MemoryEventsRepo, type EventsRepo } from '../src/repo.js';
 import { eventInput } from './fixtures.js';
 
+const org = { 'x-user-id': 'org-1' };
 let ctx: App;
 let ready: boolean;
 
@@ -16,28 +17,34 @@ afterEach(async () => { await ctx.app.close(); });
 
 describe('POST /v1/events', () => {
   it('creates a draft event with computed capacity', async () => {
-    const res = await ctx.app.inject({ method: 'POST', url: '/v1/events', payload: eventInput() });
+    const res = await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: eventInput() });
     expect(res.statusCode).toBe(201);
     const body = res.json();
-    expect(body).toMatchObject({ slug: 'nebula-live-quito', status: 'draft', capacity: 30, startsAt: '2027-03-15T01:00:00.000Z' });
+    expect(body).toMatchObject({ slug: 'nebula-live-quito', status: 'draft', capacity: 30, createdBy: 'org-1', startsAt: '2027-03-15T01:00:00.000Z' });
     expect(res.headers.location).toBe(`/v1/events/${body.id}`);
   });
 
+  it('returns 401 without the identity the sidecar sets', async () => {
+    const res = await ctx.app.inject({ method: 'POST', url: '/v1/events', payload: eventInput() });
+    expect(res.statusCode).toBe(401);
+    expect(res.json().error.code).toBe('unauthorized');
+  });
+
   it('returns 400 with field paths for invalid input', async () => {
-    const res = await ctx.app.inject({ method: 'POST', url: '/v1/events', payload: { ...eventInput(), currency: 'usd' } });
+    const res = await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: { ...eventInput(), currency: 'usd' } });
     expect(res.statusCode).toBe(400);
     expect(res.json().error).toMatchObject({ code: 'validation_failed', details: [{ path: 'currency' }] });
   });
 
   it('returns 409 on duplicate slug', async () => {
-    await ctx.app.inject({ method: 'POST', url: '/v1/events', payload: eventInput() });
-    const res = await ctx.app.inject({ method: 'POST', url: '/v1/events', payload: eventInput() });
+    await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: eventInput() });
+    const res = await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: eventInput() });
     expect(res.statusCode).toBe(409);
     expect(res.json().error.code).toBe('conflict');
   });
 
   it('returns 400 on malformed JSON', async () => {
-    const res = await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: { 'content-type': 'application/json' }, payload: '{nope' });
+    const res = await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: { ...org, 'content-type': 'application/json' }, payload: '{nope' });
     expect(res.statusCode).toBe(400);
   });
 });
@@ -45,7 +52,7 @@ describe('POST /v1/events', () => {
 describe('GET /v1/events', () => {
   it('paginates with a keyset cursor and no duplicates', async () => {
     for (let d = 1; d <= 5; d++) {
-      await ctx.app.inject({ method: 'POST', url: '/v1/events', payload: eventInput({ slug: `show-${d}`, startsAt: `2027-01-0${d}T20:00:00Z` }) });
+      await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: eventInput({ slug: `show-${d}`, startsAt: `2027-01-0${d}T20:00:00Z` }) });
     }
     const seen: string[] = [];
     let cursor: string | null = null;

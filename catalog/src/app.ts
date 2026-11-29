@@ -71,8 +71,14 @@ export function buildApp(deps: AppDeps): App {
   });
 
   app.post('/v1/events', async (req, reply) => {
+    // Set only by the auth sidecar after it verified the token and the role.
+    // Refusing writes without it is defense in depth, not the access check.
+    const userId = req.headers['x-user-id'];
+    if (typeof userId !== 'string' || userId === '') {
+      return sendError(reply, req, 401, 'unauthorized', 'missing caller identity');
+    }
     const input = EventCreate.parse(req.body);
-    const ev = await deps.repo.create(input);
+    const ev = await deps.repo.create(input, userId);
     return reply.status(201).header('location', `/v1/events/${ev.id}`).send(ev);
   });
 

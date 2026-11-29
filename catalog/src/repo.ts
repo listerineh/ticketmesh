@@ -15,7 +15,7 @@ export interface Page {
 }
 
 export interface EventsRepo {
-  create(input: EventCreate): Promise<CatalogEvent>;
+  create(input: EventCreate, createdBy: string): Promise<CatalogEvent>;
   get(id: string): Promise<CatalogEvent | null>;
   list(q: ListQuery): Promise<Page>;
 }
@@ -47,7 +47,7 @@ export function decodeCursor(raw: string): Cursor {
   throw new InvalidCursorError('invalid cursor');
 }
 
-function build(input: EventCreate, now: Date): CatalogEvent {
+function build(input: EventCreate, createdBy: string, now: Date): CatalogEvent {
   return {
     ...input,
     // Normalise to UTC so the same instant always sorts the same way.
@@ -55,6 +55,7 @@ function build(input: EventCreate, now: Date): CatalogEvent {
     id: randomUUID(),
     status: 'draft',
     capacity: capacityOf(input.seatMap),
+    createdBy,
     createdAt: now.toISOString(),
     updatedAt: now.toISOString(),
   };
@@ -90,8 +91,8 @@ export class MongoEventsRepo implements EventsRepo {
     await this.db.command({ ping: 1 });
   }
 
-  async create(input: EventCreate): Promise<CatalogEvent> {
-    const ev = build(input, new Date());
+  async create(input: EventCreate, createdBy: string): Promise<CatalogEvent> {
+    const ev = build(input, createdBy, new Date());
     const { id, startsAt, createdAt, updatedAt, ...rest } = ev;
     try {
       await this.events.insertOne({ ...rest, _id: id, startsAt: new Date(startsAt), createdAt: new Date(createdAt), updatedAt: new Date(updatedAt) });
@@ -128,11 +129,11 @@ export class MongoEventsRepo implements EventsRepo {
 export class MemoryEventsRepo implements EventsRepo {
   private readonly byId = new Map<string, CatalogEvent>();
 
-  async create(input: EventCreate): Promise<CatalogEvent> {
+  async create(input: EventCreate, createdBy: string): Promise<CatalogEvent> {
     if ([...this.byId.values()].some((e) => e.slug === input.slug)) {
       throw new ConflictError(`slug "${input.slug}" already exists`);
     }
-    const ev = build(input, new Date());
+    const ev = build(input, createdBy, new Date());
     this.byId.set(ev.id, ev);
     return ev;
   }

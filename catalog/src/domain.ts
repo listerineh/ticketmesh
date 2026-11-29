@@ -53,6 +53,8 @@ export interface CatalogEvent extends EventCreate {
   id: string;
   status: EventStatus;
   capacity: number;
+  /** Organizer who created the event: X-User-Id set by the auth sidecar. */
+  createdBy: string;
   createdAt: string;
   updatedAt: string;
 }

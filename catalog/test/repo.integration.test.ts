@@ -28,14 +28,14 @@ describe.skipIf(!url)('MongoEventsRepo (integration)', () => {
   });
 
   it('round-trips an event with dates as BSON dates', async () => {
-    const created = await repo.create(eventInput({ slug: 'round-trip' }));
+    const created = await repo.create(eventInput({ slug: 'round-trip' }), 'org-1');
     expect(await repo.get(created.id)).toEqual(created);
     const raw = await db.collection('events').findOne({ _id: created.id as never });
     expect(raw?.startsAt).toBeInstanceOf(Date);
   });
 
   it('enforces unique slugs with the index, even under concurrency', async () => {
-    const results = await Promise.allSettled(Array.from({ length: 10 }, () => repo.create(eventInput({ slug: 'race' }))));
+    const results = await Promise.allSettled(Array.from({ length: 10 }, () => repo.create(eventInput({ slug: 'race' }), 'org-1')));
     expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
     const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
     expect(rejected).toHaveLength(9);
@@ -44,7 +44,7 @@ describe.skipIf(!url)('MongoEventsRepo (integration)', () => {
 
   it('pages by (startsAt, id) including ties on startsAt', async () => {
     const tie = '2030-01-01T00:00:00Z';
-    for (let i = 0; i < 5; i++) await repo.create(eventInput({ slug: `tie-${i}`, startsAt: tie }));
+    for (let i = 0; i < 5; i++) await repo.create(eventInput({ slug: `tie-${i}`, startsAt: tie }), 'org-1');
     const seen: string[] = [];
     let cursor: string | undefined;
     for (;;) {
