@@ -66,6 +66,11 @@ export function buildApp(deps: AppDeps): App {
   app.setNotFoundHandler((req, reply) => sendError(reply, req, 404, 'route_not_found', `no route for ${req.url.split('?')[0]}`));
   app.setErrorHandler((err, req, reply) => {
     if (err instanceof z.ZodError) return sendError(reply, req, 400, 'validation_failed', 'request is invalid');
+    // Fastify's own 4xx (body too large, malformed JSON, bad content type).
+    const status = (err as { statusCode?: unknown }).statusCode;
+    if (typeof status === 'number' && status >= 400 && status < 500) {
+      return sendError(reply, req, status, (err as { code?: string }).code?.toLowerCase() ?? 'bad_request', (err as Error).message);
+    }
     req.log.error({ err }, 'unhandled error');
     return sendError(reply, req, 500, 'internal', 'internal error');
   });

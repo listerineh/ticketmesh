@@ -153,3 +153,13 @@ describe('notifier WebSocket', () => {
     expect((await app.inject('/readyz')).statusCode).toBe(503);
   });
 });
+
+describe('error envelope', () => {
+  it("keeps Fastify's own 4xx instead of turning them into 500", async () => {
+    const { app } = setup();
+    open.push(app);
+    const r = await app.inject({ method: 'POST', url: '/v1/notifications/ws-ticket', headers: { 'x-user-id': 'b', 'content-type': 'application/json' }, payload: 'x'.repeat(4096) });
+    expect(r.statusCode).toBe(413);
+    expect(r.json()).toMatchObject({ error: { code: 'fst_err_ctp_body_too_large' } });
+  });
+});
