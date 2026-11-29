@@ -37,12 +37,15 @@ class FakeInventory:
         self.mode = "ok"
         self.calls: list[str] = []
         self.holds: dict[str, uuid.UUID] = {}
+        self.delays: list[float] = []  # per-call latency, in call order; default 10 ms
+        self.called = asyncio.Event()
 
     async def hold_seats(
         self, *, event_id: uuid.UUID, buyer_id: str, seat_ids: list[str], idempotency_key: str
     ) -> HeldSeats:
         self.calls.append(idempotency_key)
-        await asyncio.sleep(0.01)  # let concurrent callers interleave
+        self.called.set()
+        await asyncio.sleep(self.delays.pop(0) if self.delays else 0.01)  # let concurrent callers interleave
         if self.mode == "down":
             raise DependencyUnavailableError("inventory: UNAVAILABLE")
         if self.mode == "taken":
@@ -117,6 +120,25 @@ async def test_fifty_concurrent_identical_requests_make_one_order(sessions: asyn
     assert await count(sessions, OutboxMessage) == 1, "the event must be emitted exactly once"
     # Every inventory call, however many raced, used the same derived key.
     assert set(inv.calls) == {f"order-{ids.pop()}"}
+
+
+async def test_the_creator_reports_created_even_when_a_retry_finishes_first(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    # A inserts the order and calls inventory slowly; B (same key) arrives
+    # later, gets a fast inventory answer and moves the order out of pending.
+    inv = FakeInventory()
+    inv.delays = [0.2, 0.0]
+    svc = OrderService(sessions, inv)
+    a = asyncio.create_task(svc.place(req("race-key-1")))
+    await inv.called.wait()  # A has claimed the order and is inside inventory
+    b = await svc.place(req("race-key-1"))
+    assert b.order.status == OrderStatus.AWAITING_PAYMENT and not b.created
+
+    first = await a
+    assert first.order.id == b.order.id
+    assert first.created, "the request that inserted the order is the one that created it (201)"
+    assert await count(sessions, OutboxMessage) == 1
 
 
 async def test_same_key_different_request_is_rejected(sessions: async_sessionmaker[AsyncSession]) -> None:

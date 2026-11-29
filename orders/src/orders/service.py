@@ -124,8 +124,10 @@ class OrderService:
                     )
                 )
                 return Placed(updated, created=inserted)
-        # A concurrent request finished the order first: return its result.
-        return Placed(await self._get(order.id), created=False)
+        # A concurrent request (a retry with the same key) finished the order
+        # first: return its result. "created" still means "this request
+        # inserted the order", so exactly one response is a 201 whoever wins.
+        return Placed(await self._get(order.id), created=inserted)
 
     async def _claim(self, req: PlaceOrder) -> tuple[Order, bool]:
         """Returns the order for (buyer, key), creating it if needed."""
