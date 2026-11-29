@@ -139,6 +139,13 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   - the history lists both, newest first; another buyer's history is empty;
   - a reused ticket, an upgrade without a ticket and a ticket request without a token → 401; an organizer asking for a ticket → 403.
 - 2026-11-29: `npm audit --omit=dev` in notifier reports 2 moderate advisories (`minimatch`, through `@fastify/otel`), the same as catalog. The CI gate is `--audit-level=high`, so it passes; the only fix npm offers is a breaking downgrade of `@fastify/otel`.
+- 2026-11-29, darwin/arm64, Go 1.27.4, `go test -race`: phase 8b gateway resilience, unit and integration (real upstreams via httptest):
+  - **rate limit:** 200 concurrent requests against a bucket of 50 → exactly 50 allowed; refill is exact with an injected clock (a refused request is told 500 ms at 2 tokens/s); writes and reads have separate buckets; probes are never limited; past 100k tracked IPs the table fails open;
+  - **client IP:** an untrusted peer cannot claim another address through `X-Forwarded-For`; behind a trusted load balancer the right-most untrusted hop is used and a forged left part is ignored;
+  - **circuit breaker:** 5 upstream 500s trip it (MinRequests 5, ratio 0.5); then 20 more requests reach the upstream **0 times** (503 `upstream_circuit_open`, `Retry-After: 1`); after OpenFor one probe passes and closes it. 20 upstream 409s never trip it; 50 ignored results (client hung up) do not count;
+  - **deadline:** an upstream that would take 2 s gets 504 at the 100 ms deadline; a client-supplied `X-Request-Deadline` is replaced; WebSocket upgrades get none; the sidecar answers 504 without calling the service when the deadline has passed and forwards the header otherwise.
+- 2026-11-29, `postgres:17.6-alpine`: `make test-orders-it` passed 92 of 92. The gRPC timeout to inventory is the smaller of 2 s and the request's remaining time; with the deadline already passed, inventory is not called at all.
+- 2026-11-29, darwin/arm64, Docker Desktop: phase 8b `make e2e` passed 21 tests. `TestRateLimitThroughTheGateway`: **400 writes in one burst from one client → 190 passed, 210 got 429** with a usable `Retry-After` (Compose: 100 writes/s, burst 200; earlier tests had spent part of the bucket). Reads still passed right after. The breaker and the deadline have no e2e: they need a failing or slow service mid-test.
 - 2026-11-29, GitHub Actions, commit `121d48f`: the new orders job failed in `pip-audit`. The cause was not a vulnerability: `--disable-pip` refuses an unhashed requirements file. Exporting the lock with hashes (`a99b536`) passes locally with no known vulnerabilities.
 
 ## Facts about the code (not performance claims)
