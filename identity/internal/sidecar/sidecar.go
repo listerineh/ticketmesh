@@ -1,0 +1,188 @@
+// Package sidecar is the auth sidecar that runs next to every service.
+//
+// It is the only way into the service it guards (the service binds to
+// loopback). For each request it:
+//  1. removes any identity headers the caller sent;
+//  2. finds the route's rule (no rule = deny);
+//  3. verifies the bearer token and the required role;
+//  4. forwards with X-User-Id and X-User-Roles set from the verified claims.
+package sidecar
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strings"
+	"time"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/listerineh/ticketmesh/identity/internal/httpx"
+	"github.com/listerineh/ticketmesh/identity/internal/token"
+)
+
+// IdentityHeaders are trusted by services only because the sidecar sets them.
+var IdentityHeaders = []string{"X-User-Id", "X-User-Roles", "X-User-Scopes"}
+
+// Verifier is what the sidecar needs from token.Verifier.
+type Verifier interface {
+	Verify(raw string) (token.Claims, error)
+}
+
+// Config of the sidecar.
+type Config struct {
+	Upstream  *url.URL
+	Policy    Policy
+	Verifier  Verifier
+	Ready     func() bool // JWKS loaded
+	Lifecycle *httpx.Lifecycle
+	Timeout   time.Duration
+	Logger    *slog.Logger
+}
+
+// New returns the sidecar handler.
+func New(cfg Config) http.Handler {
+	transport := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: time.Second}).DialContext,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: cfg.Timeout,
+	}
+	rp := &httputil.ReverseProxy{
+		// Keep the gateway's X-Forwarded-* as they are: the sidecar is an
+		// internal hop and must not overwrite the client's address.
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(cfg.Upstream)
+			// Rewrite strips X-Forwarded-* by default; restore the gateway's.
+			for _, h := range []string{"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"} {
+				if v := pr.In.Header.Values(h); len(v) > 0 {
+					pr.Out.Header[h] = v
+				}
+			}
+		},
+		Transport: otelhttp.NewTransport(transport),
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			cfg.Logger.WarnContext(r.Context(), "upstream error", "err", err)
+			httpx.WriteError(w, r, http.StatusBadGateway, "upstream_unavailable", "service unavailable")
+		},
+	}
+	s := &sidecar{cfg: cfg, proxy: rp, client: &http.Client{Timeout: time.Second}}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /readyz", s.readyz)
+	mux.HandleFunc("/", s.serve)
+
+	return otelhttp.NewHandler(mux, "sidecar",
+		otelhttp.WithFilter(func(r *http.Request) bool { return r.URL.Path != "/healthz" && r.URL.Path != "/readyz" }),
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+			if rule, ok := cfg.Policy.Match(r.Method, r.URL.Path); ok {
+				return "authz " + r.Method + " " + rule.Prefix
+			}
+			return "authz " + r.Method + " unmatched"
+		}),
+	)
+}
+
+type sidecar struct {
+	cfg    Config
+	proxy  *httputil.ReverseProxy
+	client *http.Client
+}
+
+func (s *sidecar) serve(w http.ResponseWriter, r *http.Request) {
+	for _, h := range IdentityHeaders {
+		r.Header.Del(h)
+	}
+	span := trace.SpanFromContext(r.Context())
+
+	rule, ok := s.cfg.Policy.Match(r.Method, r.URL.Path)
+	if !ok {
+		span.SetAttributes(attribute.String("ticketmesh.authz.decision", "deny_no_rule"))
+		httpx.WriteError(w, r, http.StatusForbidden, "forbidden", "no access rule for this route")
+		return
+	}
+	span.SetAttributes(attribute.String("http.route", rule.Prefix))
+	if rule.Access.Public {
+		span.SetAttributes(attribute.String("ticketmesh.authz.decision", "public"))
+		s.proxy.ServeHTTP(w, r)
+		return
+	}
+
+	raw, found := bearer(r)
+	if !found {
+		s.unauthorized(w, r, "missing bearer token", nil)
+		return
+	}
+	claims, err := s.cfg.Verifier.Verify(raw)
+	if err != nil {
+		s.unauthorized(w, r, "invalid token", err)
+		return
+	}
+	if rule.Access.Role != "" && !claims.HasRole(rule.Access.Role) {
+		span.SetAttributes(attribute.String("ticketmesh.authz.decision", "deny_role"))
+		httpx.WriteError(w, r, http.StatusForbidden, "insufficient_role", "requires role "+rule.Access.Role)
+		return
+	}
+
+	span.SetAttributes(attribute.String("ticketmesh.authz.decision", "allow"), attribute.String("enduser.id", claims.Subject))
+	r.Header.Set("X-User-Id", claims.Subject)
+	r.Header.Set("X-User-Roles", strings.Join(claims.Roles, ","))
+	// The token has done its job; the service never needs to parse it.
+	r.Header.Del("Authorization")
+	s.proxy.ServeHTTP(w, r)
+}
+
+func (s *sidecar) unauthorized(w http.ResponseWriter, r *http.Request, msg string, err error) {
+	trace.SpanFromContext(r.Context()).SetAttributes(attribute.String("ticketmesh.authz.decision", "deny_token"))
+	if err != nil && !errors.Is(err, token.ErrExpired) {
+		// Expiry is routine; anything else may be an attack worth seeing.
+		s.cfg.Logger.WarnContext(r.Context(), "token rejected", "err", err, "path", r.URL.Path)
+	}
+	w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+	httpx.WriteError(w, r, http.StatusUnauthorized, "unauthorized", msg)
+}
+
+func bearer(r *http.Request) (string, bool) {
+	h := r.Header.Get("Authorization")
+	scheme, raw, ok := strings.Cut(h, " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || strings.TrimSpace(raw) == "" {
+		return "", false
+	}
+	return strings.TrimSpace(raw), true
+}
+
+// readyz is ready when not draining, the JWKS is loaded and the guarded
+// service is ready.
+func (s *sidecar) readyz(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case s.cfg.Lifecycle != nil && s.cfg.Lifecycle.Draining():
+		httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "draining"})
+		return
+	case !s.cfg.Ready():
+		httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "error": "jwks not loaded"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, s.cfg.Upstream.JoinPath("readyz").String(), nil)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "error": "upstream"})
+		return
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "error": "upstream not ready"})
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
