@@ -115,6 +115,17 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   - **while ConfirmHold is in flight (row locked), the sweeper skips that order** (0 expired); the payment then completes as `paid` and nothing is released.
 
   Unit tests cover ConfirmHold's non-idempotency: FAILED_PRECONDITION followed by GetHold `CONFIRMED` is success; `EXPIRED` or `RELEASED` means the hold lapsed.
+- 2026-11-29, darwin/arm64, Docker Desktop: phase 7 `make e2e` brought 20 containers up (payments and its database added; 19 healthy, auth-keygen exited as designed) and passed 19 e2e tests through the gateway. New in this phase:
+  - `TestPaymentSaga`, four parallel buyers, each with their own token:
+    - `tok_ok` → `paid` with a `paymentId`;
+    - `tok_declined` → `cancelled`, reason `declined`;
+    - no token → `cancelled`, reason `invalid_token`;
+    - `tok_flaky` → `paid` after two redeliveries, in 7.19 s (backoff 1 s + 5 s); the other three settled in 1.13 s, bounded by the 1 s poll of the test;
+  - afterwards inventory shows exactly 2 seats sold and 0 held: the declined and token-less holds were released;
+  - **one trace** for a checkout includes the spans `payments orders.order.placed process`, `payments payments.payment.succeeded publish` and `orders payments.payment.succeeded process`: gateway → orders → inventory gRPC → NATS → payments → NATS → orders.
+
+  The first run failed before any saga logic ran: the test asked for row-C seats that the e2e seat map does not have (rows A and B only), and orders correctly answered 409 `seats_unavailable`.
+- 2026-11-29: the predicted CI failure for `cec11d6` did not happen. The Compose healthcheck probes `/healthz`, not `/readyz`, and that e2e job was cancelled when `9bd2780` was pushed. The readiness fix (`88584ac`, `9bd2780`) matters for orchestrators that use `/readyz`, not for Compose.
 - 2026-11-29, GitHub Actions, commit `121d48f`: the new orders job failed in `pip-audit`. The cause was not a vulnerability: `--disable-pip` refuses an unhashed requirements file. Exporting the lock with hashes (`a99b536`) passes locally with no known vulnerabilities.
 
 ## Facts about the code (not performance claims)

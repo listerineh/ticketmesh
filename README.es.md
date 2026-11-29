@@ -5,6 +5,7 @@
 ![Go](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)
 ![Node](https://img.shields.io/badge/Node-22-339933?logo=nodedotjs&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![NATS](https://img.shields.io/badge/NATS-JetStream-27AAE1?logo=natsdotio&logoColor=white)
 ![gRPC](https://img.shields.io/badge/gRPC-buf-244c5a?logo=grpc&logoColor=white)
 ![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-OTLP-425CC7?logo=opentelemetry&logoColor=white)
 
@@ -14,7 +15,7 @@ Backend distribuido de venta de entradas para **flash sales**: miles de comprado
 
 Es un proyecto de aprendizaje y portfolio, construido desde cero en slices verticales delgados. El gateway, el servicio de auth y su sidecar, los eventos y las sagas y el pipeline de observabilidad se construyen aquí, sin frameworks que escondan cómo funcionan. Cada fase corre de punta a punta en Docker Compose y trae tests contra dependencias reales.
 
-> **Estado:** fases 0 a 6 de 10 listas: gateway, catálogo, observabilidad, auth, el primer flujo asíncrono sobre NATS JetStream, holds de asientos con la no sobreventa probada por tests y órdenes idempotentes por gRPC con identidad de servicio. Ver el [roadmap](#roadmap).
+> **Estado:** fases 0 a 7 de 10 listas: gateway, catálogo, observabilidad, auth, el primer flujo asíncrono sobre NATS JetStream, holds de asientos con la no sobreventa probada por tests, órdenes idempotentes por gRPC con identidad de servicio y una saga de pagos con compensaciones. Ver el [roadmap](#roadmap).
 
 ## Arquitectura
 
@@ -58,8 +59,13 @@ flowchart LR
     invdb[(Postgres<br/><sub>seats, holds, inbox</sub>)]
     inv --- invdb
 
+    pay[payments<br/><sub>Python · FastAPI · solo health</sub>]
+    paydb[(Postgres<br/><sub>pagos, inbox, outbox</sub>)]
+    pay --- paydb
+    psp[[proveedor simulado<br/><sub>según paymentToken</sub>]]
+    pay -.- psp
+
     subgraph planned[Planificado]
-        pay[payments<br/><sub>Python · Postgres</sub>]
         notif[notifier<br/><sub>Node/TS · WebSocket</sub>]
     end
 
@@ -84,13 +90,15 @@ flowchart LR
     cat ==>|relay del outbox| nats
     nats ==>|catalog.event.published| inv
     ord ==>|relay del outbox| nats
-    nats -.->|orders.order.placed| pay
+    nats ==>|orders.order.placed · orders.refund.requested| pay
+    pay ==>|relay del outbox| nats
+    nats ==>|payments.payment.*| ord
     nats -.-> notif
 
-    gw & sc & cat & auth & inv & ord -.->|OTLP| otel
+    gw & sc & cat & auth & inv & ord & pay -.->|OTLP| otel
 
     classDef plannedNode stroke-dasharray: 5 5,opacity:0.7
-    class pay,notif plannedNode
+    class notif plannedNode
 ```
 
 Las flechas gruesas son el flujo asíncrono; las cajas y flechas punteadas son fases planificadas. [docs/architecture.md](docs/architecture.md) explica cada componente, y los ADRs explican por qué.
@@ -172,7 +180,7 @@ stateDiagram-v2
     [*] --> available: evento publicado
     available --> held: POST /v1/inventory/holds (todo o nada)
     held --> available: DELETE del hold · vence el TTL (se puede reclamar enseguida, luego se barre)
-    held --> sold: Confirm tras el pago (fase 7, solo si el hold aún tiene todos sus asientos)
+    held --> sold: ConfirmHold tras el pago (solo si el hold aún tiene todos sus asientos)
     sold --> [*]
 ```
 
@@ -207,6 +215,65 @@ sequenceDiagram
     end
 ```
 
+### El pago: una saga sobre eventos, con compensaciones
+
+Después de la orden nada es síncrono. Orders, payments e inventory son dueños de su propio estado y se ponen de acuerdo con eventos y una llamada gRPC. El proveedor simulado decide según el `paymentToken` del cliente: `tok_ok` aprueba, `tok_declined` rechaza y `tok_flaky` falla dos veces y luego aprueba. Cada consumidor tiene inbox, outbox, reintentos con backoff y un subject de dead-letter. El [ADR 0007](docs/adr/0007-payment-saga-by-events.md) registra el diseño y lo que cuesta.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant O as orders
+    participant N as NATS
+    participant P as payments
+    participant X as proveedor (simulado)
+    participant I as inventory (gRPC)
+
+    O-)N: orders.order.placed (outbox)
+    N->>P: entrega (durable payments-charges)
+    P->>X: cobro, clave de idempotencia = id de la orden (fuera de la transacción)
+    alt transitorio (tok_flaky)
+        X-->>P: timeout
+        P--)N: nak, se reentrega tras 1 s y luego 5 s
+    else aprobado o rechazado
+        X-->>P: decisión
+        P->>P: una tx: inbox + pago (UNIQUE order_id) + outbox
+        P-)N: payments.payment.succeeded / failed
+    end
+    N->>O: entrega (durable orders-payments)
+    Note over O: una tx con la fila de la orden bloqueada (SELECT … FOR UPDATE)
+    alt succeeded
+        O->>I: ConfirmHold
+        alt los asientos siguen siendo nuestros
+            I-->>O: ok → paid
+        else el hold venció
+            I-->>O: FAILED_PRECONDITION, GetHold dice expired
+            O-)N: orders.refund.requested → refunding
+            N->>P: reembolso (idempotente por id de pago)
+            P-)N: payments.payment.refunded → orders: refunded
+        end
+    else failed
+        O->>I: ReleaseHold → cancelled, asientos libres otra vez
+    end
+```
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> pending: POST /v1/orders
+    pending --> rejected: asientos tomados
+    pending --> awaiting_payment: asientos retenidos
+    awaiting_payment --> paid: pago exitoso + ConfirmHold
+    awaiting_payment --> cancelled: pago fallido + ReleaseHold
+    awaiting_payment --> expired: el hold venció (barrido, SKIP LOCKED)
+    awaiting_payment --> refunding: pago exitoso, hold ya perdido
+    expired --> refunding: pago tardío exitoso
+    refunding --> refunded: payments.payment.refunded
+    paid --> [*]
+    cancelled --> [*]
+    refunded --> [*]
+    rejected --> [*]
+```
+
 ## Qué contiene
 
 | Componente | Lenguaje | Store | Responsabilidades | Estado |
@@ -215,9 +282,9 @@ sequenceDiagram
 | [`identity`](identity/) · auth | Go | Postgres | Registro, contraseñas argon2id, tokens RS256, JWKS, discovery OIDC, rotación de llaves | listo |
 | [`identity`](identity/) · sidecar | Go | caché de JWKS | Política por ruta que niega por defecto, verificación de token y rol, headers de identidad confiables | listo |
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | API de MongoDB | Eventos y layout del mapa de asientos, paginación por cursor. Publicar escribe en un outbox transaccional, y un relay lo envía a NATS. | listo |
-| [`inventory`](inventory/) | Go | Postgres | Crea los asientos a partir de `catalog.event.published` (inbox, DLQ). API de disponibilidad. Holds de asientos: atómicos, idempotentes, con TTL y barrido. gRPC llega en la fase 6. | listo |
-| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Colocación idempotente de órdenes (`Idempotency-Key`) sobre holds por gRPC, token de servicio, outbox → NATS. La saga llega en la fase 7. | listo (saga: fase 7) |
-| payments | Python · FastAPI | Postgres | Proveedor simulado con inyección de fallos | fase 7 |
+| [`inventory`](inventory/) | Go | Postgres | Crea los asientos a partir de `catalog.event.published` (inbox, DLQ). API de disponibilidad. Holds de asientos: atómicos, idempotentes, con TTL y barrido. gRPC `Hold/Confirm/Release/Get` para servicios. | listo |
+| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Colocación idempotente de órdenes (`Idempotency-Key`) sobre holds por gRPC, token de servicio, outbox → NATS. La saga de pagos: confirmar, liberar, reembolsar, expirar. | listo |
+| [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Cobros y reembolsos a partir de eventos de órdenes, idempotentes por orden y por pago. Proveedor simulado elegido por token, con fallos transitorios. | listo |
 | notifier | Node · TypeScript | API de MongoDB | Notificaciones de tickets en tiempo real por WebSocket | fase 8 |
 
 ## Prácticas de ingeniería
@@ -241,6 +308,11 @@ sequenceDiagram
   - 50 checkouts idénticos simultáneos → una orden y un evento (integración).
   - 20 a través de todo el stack → una orden y un asiento retenido (e2e).
   - Una caída entre la base de datos y la llamada gRPC reanuda la misma orden con el mismo hold.
+- **Una saga con compensaciones, no una transacción distribuida.**
+  - Payments cobra fuera de su transacción y registra el resultado con inbox: 50 entregas simultáneas hacen un solo pago.
+  - Orders aplica cada evento de pago en una transacción con la fila de la orden bloqueada: 20 entregas simultáneas confirman una vez, y el barrido de expiración (`SKIP LOCKED`) nunca compite con un pago.
+  - El dinero cobrado por asientos perdidos se reembolsa con `orders.refund.requested`.
+  - El e2e cubre aprobado, rechazado, sin token y proveedor inestable ([ADR 0007](docs/adr/0007-payment-saga-by-events.md)).
 - **Entrega al menos una vez, efectos una sola vez.**
   - Outbox transaccional en el productor.
   - Dos capas de deduplicación: el `Nats-Msg-Id` de JetStream, y un inbox en el consumidor escrito en la misma transacción que el efecto.
@@ -249,7 +321,7 @@ sequenceDiagram
 - **Contratos entre servicios.** [`contracts/`](contracts/) guarda JSON Schemas versionados. El productor valida lo que emite, y el consumidor valida el ejemplo compartido y sus propios fixtures.
 - **Observabilidad desde el día uno.**
   - Trazas OpenTelemetry y métricas RED en cada servicio; los logs llevan `trace_id`.
-  - El e2e verifica que una sola traza cubre gateway → sidecar → catálogo → MongoDB.
+  - El e2e verifica que una sola traza cubre gateway → sidecar → catálogo → MongoDB, y que la traza de un checkout cruza orders → inventory gRPC → NATS → payments → NATS → orders.
 - **Tests en todos los niveles, contra dependencias reales.** CI corre Postgres y MongoDB reales y **falla si un test de integración o e2e se salta**. El e2e recorre todo el stack de Compose solo a través del gateway.
 - **Operabilidad.**
   - La configuración es env 12-factor, validada al arrancar, y reporta todos los errores juntos.
@@ -257,7 +329,7 @@ sequenceDiagram
   - Con SIGTERM, la readiness falla primero, luego el servicio espera un tiempo de drain y después terminan las requests en curso.
 - **Contenedores:** builds multi-stage, runtime distroless, usuario no root, imágenes base fijadas.
 - **Cadena de suministro:**
-  - `govulncheck` y `npm audit` corren en CI;
+  - `govulncheck`, `npm audit` y `pip-audit` (sobre un export del lock con hashes) corren en CI;
   - los lockfiles se verifican;
   - las llaves de firma viven en volúmenes o Secret Manager, nunca en el repo.
 - **El costo es un requisito:** en local solo se usa software open source, y en la nube se apunta a free tiers ([ADR 0001](docs/adr/0001-document-store-mongodb-api-on-firestore.md), [ADR 0003](docs/adr/0003-observability-backends-at-zero-cost.md)).
@@ -303,7 +375,8 @@ Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus*
 | `make test` | Tests unitarios de todos los servicios |
 | `make test-identity-it` | Integración de identity con un Postgres desechable |
 | `make test-inventory-it` | Integración de inventario con Postgres y NATS JetStream desechables |
-| `make test-orders-it` | Tests de orders (unitarios, integración, gRPC real) con un Postgres desechable |
+| `make test-orders-it` | Tests de orders (unitarios, integración, saga, gRPC real) con un Postgres desechable |
+| `make test-payments-it` | Tests de payments (unitarios, contrato, integración) con un Postgres desechable |
 | `make gen-python` | Regenera los stubs gRPC de Python (Go: `buf generate`) |
 | `make test-catalog-it` | Integración del catálogo con un MongoDB desechable |
 | `make rotate-keys` | Agrega una llave de firma nueva; los tokens firmados con la anterior siguen siendo válidos |
@@ -316,7 +389,8 @@ gateway/      proxy de borde en Go
 identity/     servicio auth + sidecar en Go (un módulo, dos binarios)
 catalog/      servicio de eventos en Node/TS + relay del outbox
 inventory/    inventario de asientos en Go: consumidor NATS con inbox, holds por HTTP y gRPC
-orders/       servicio de órdenes en Python (FastAPI, uv): colocación idempotente, outbox
+orders/       servicio de órdenes en Python (FastAPI, uv): colocación idempotente, saga de pagos, outbox
+payments/     servicio de pagos en Python (uv): proveedor simulado, inbox, outbox
 contracts/    schemas de eventos versionados, compartidos por productores y consumidores
 e2e/          suite e2e en Go, habla solo con el gateway
 observability/  configuración del collector, Prometheus y Grafana
@@ -334,8 +408,8 @@ docs/         spec, arquitectura, plan, ADRs, hechos verificados
 | 4 | NATS JetStream, outbox del catálogo, consumidor idempotente en inventario | ✅ |
 | 5 | Holds de asientos en Postgres, prueba de no sobreventa | ✅ |
 | 6 | Órdenes (FastAPI) con claves de idempotencia, holds por gRPC, tokens de servicio | ✅ |
-| 7 | Pagos + saga con compensaciones | 🚧 siguiente |
-| 8 | Notifier (WebSocket), rate limiting, circuit breaker, pruebas de carga | ⏳ |
+| 7 | Pagos + saga con compensaciones | ✅ |
+| 8 | Notifier (WebSocket), rate limiting, circuit breaker, pruebas de carga | 🚧 siguiente |
 | 9 | Terraform para GCP, solo plan en CI | ⏳ |
 
 Plan completo: [docs/plan.md](docs/plan.md).
@@ -347,11 +421,12 @@ Plan completo: [docs/plan.md](docs/plan.md).
 - [Plan](docs/plan.md): fases como slices verticales
 - [Decisiones (ADRs)](docs/adr/):
   - [0001](docs/adr/0001-document-store-mongodb-api-on-firestore.md) API de MongoDB sobre Firestore, elegida por costo;
-  - [0003](docs/adr/0003-observability-backends-at-zero-cost.md) observabilidad a costo cero;
   - [0002](docs/adr/0002-message-broker-nats-jetstream.md) NATS JetStream y dónde corre en GCP;
+  - [0003](docs/adr/0003-observability-backends-at-zero-cost.md) observabilidad a costo cero;
   - [0004](docs/adr/0004-auth-tokens-and-sidecar.md) access tokens y el sidecar;
   - [0005](docs/adr/0005-seat-holds-in-postgres.md) holds de asientos en Postgres, Redis solo si el test de carga lo justifica;
-  - [0006](docs/adr/0006-orders-grpc-and-service-identity.md) orders: idempotencia a través de gRPC, identidad de servicio, gRPC por el sidecar.
+  - [0006](docs/adr/0006-orders-grpc-and-service-identity.md) orders: idempotencia a través de gRPC, identidad de servicio, gRPC por el sidecar;
+  - [0007](docs/adr/0007-payment-saga-by-events.md) la saga de pagos sobre eventos, las compensaciones y la deuda de Python duplicado.
 - [Hechos verificados](docs/verified-facts.md): solo resultados medidos
 
 ## Licencia

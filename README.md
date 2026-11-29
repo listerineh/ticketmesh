@@ -5,6 +5,7 @@
 ![Go](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)
 ![Node](https://img.shields.io/badge/Node-22-339933?logo=nodedotjs&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![NATS](https://img.shields.io/badge/NATS-JetStream-27AAE1?logo=natsdotio&logoColor=white)
 ![gRPC](https://img.shields.io/badge/gRPC-buf-244c5a?logo=grpc&logoColor=white)
 ![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-OTLP-425CC7?logo=opentelemetry&logoColor=white)
 
@@ -14,7 +15,7 @@ A distributed ticketing backend for **flash sales**: thousands of buyers compete
 
 It is a learning and portfolio project, built from scratch one thin vertical slice at a time. The gateway, the auth service and sidecar, events and sagas, and the observability pipeline are all built here, without frameworks that hide how they work. Every phase runs end to end in Docker Compose and ships with tests against real dependencies.
 
-> **Status:** phases 0–6 of 10 are done: gateway, catalog, observability, auth, the first asynchronous flow over NATS JetStream, seat holds with a tested no-oversell guarantee, and idempotent orders over gRPC with service identity. See the [roadmap](#roadmap).
+> **Status:** phases 0–7 of 10 are done: gateway, catalog, observability, auth, the first asynchronous flow over NATS JetStream, seat holds with a tested no-oversell guarantee, idempotent orders over gRPC with service identity, and a payment saga with compensations. See the [roadmap](#roadmap).
 
 ## Architecture
 
@@ -58,8 +59,13 @@ flowchart LR
     invdb[(Postgres<br/><sub>seats, holds, inbox</sub>)]
     inv --- invdb
 
+    pay[payments<br/><sub>Python · FastAPI · health only</sub>]
+    paydb[(Postgres<br/><sub>payments, inbox, outbox</sub>)]
+    pay --- paydb
+    psp[[simulated provider<br/><sub>by paymentToken</sub>]]
+    pay -.- psp
+
     subgraph planned[Planned]
-        pay[payments<br/><sub>Python · Postgres</sub>]
         notif[notifier<br/><sub>Node/TS · WebSocket</sub>]
     end
 
@@ -84,13 +90,15 @@ flowchart LR
     cat ==>|outbox relay| nats
     nats ==>|catalog.event.published| inv
     ord ==>|outbox relay| nats
-    nats -.->|orders.order.placed| pay
+    nats ==>|orders.order.placed · orders.refund.requested| pay
+    pay ==>|outbox relay| nats
+    nats ==>|payments.payment.*| ord
     nats -.-> notif
 
-    gw & sc & cat & auth & inv & ord -.->|OTLP| otel
+    gw & sc & cat & auth & inv & ord & pay -.->|OTLP| otel
 
     classDef plannedNode stroke-dasharray: 5 5,opacity:0.7
-    class pay,notif plannedNode
+    class notif plannedNode
 ```
 
 Thick arrows are the asynchronous flow; dashed boxes and arrows are planned phases. [docs/architecture.md](docs/architecture.md) explains each component, and the ADRs record why.
@@ -172,7 +180,7 @@ stateDiagram-v2
     [*] --> available: event published
     available --> held: POST /v1/inventory/holds (all or nothing)
     held --> available: DELETE hold · TTL lapses (reclaimable at once, swept later)
-    held --> sold: Confirm after payment (phase 7, only if the hold still owns every seat)
+    held --> sold: ConfirmHold after payment (only if the hold still owns every seat)
     sold --> [*]
 ```
 
@@ -207,6 +215,65 @@ sequenceDiagram
     end
 ```
 
+### Paying: a saga on events, with compensations
+
+Nothing after the order is synchronous. Orders, payments and inventory each own their state, and they agree through events plus one gRPC call. The simulated provider decides by the client's `paymentToken`: `tok_ok` approves, `tok_declined` declines, `tok_flaky` fails twice and then approves. Every consumer has an inbox, an outbox, retries with backoff and a dead-letter subject. [ADR 0007](docs/adr/0007-payment-saga-by-events.md) records the design and what it costs.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant O as orders
+    participant N as NATS
+    participant P as payments
+    participant X as provider (simulated)
+    participant I as inventory (gRPC)
+
+    O-)N: orders.order.placed (outbox)
+    N->>P: deliver (durable payments-charges)
+    P->>X: charge, idempotency key = order id (outside the transaction)
+    alt transient (tok_flaky)
+        X-->>P: timeout
+        P--)N: nak, redelivered after 1 s, then 5 s
+    else approved or declined
+        X-->>P: decision
+        P->>P: one tx: inbox + payment (UNIQUE order_id) + outbox
+        P-)N: payments.payment.succeeded / failed
+    end
+    N->>O: deliver (durable orders-payments)
+    Note over O: one tx holding the order row lock (SELECT … FOR UPDATE)
+    alt succeeded
+        O->>I: ConfirmHold
+        alt seats still ours
+            I-->>O: ok → paid
+        else hold lapsed
+            I-->>O: FAILED_PRECONDITION, GetHold says expired
+            O-)N: orders.refund.requested → refunding
+            N->>P: refund (idempotent by payment id)
+            P-)N: payments.payment.refunded → orders: refunded
+        end
+    else failed
+        O->>I: ReleaseHold → cancelled, seats free again
+    end
+```
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> pending: POST /v1/orders
+    pending --> rejected: seats taken
+    pending --> awaiting_payment: seats held
+    awaiting_payment --> paid: payment succeeded + ConfirmHold
+    awaiting_payment --> cancelled: payment failed + ReleaseHold
+    awaiting_payment --> expired: hold lapsed (sweeper, SKIP LOCKED)
+    awaiting_payment --> refunding: payment succeeded, hold already lost
+    expired --> refunding: late payment succeeded
+    refunding --> refunded: payments.payment.refunded
+    paid --> [*]
+    cancelled --> [*]
+    refunded --> [*]
+    rejected --> [*]
+```
+
 ## What is in it
 
 | Component | Language | Store | Responsibilities | Status |
@@ -215,9 +282,9 @@ sequenceDiagram
 | [`identity`](identity/) · auth | Go | Postgres | Registration, argon2id passwords, RS256 tokens, JWKS, OIDC discovery, key rotation | done |
 | [`identity`](identity/) · sidecar | Go | JWKS cache | Default-deny route policy, token and role checks, trusted identity headers | done |
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | MongoDB API | Events and seat-map layouts, keyset pagination. Publish writes to a transactional outbox, and a relay sends it to NATS. | done |
-| [`inventory`](inventory/) | Go | Postgres | Materialises seats from `catalog.event.published` (inbox, DLQ). Availability API. Seat holds: atomic, idempotent, TTL, swept. gRPC comes in phase 6. | done |
-| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Idempotent order placement (`Idempotency-Key`) over gRPC seat holds, service token, outbox → NATS. The saga comes in phase 7. | done (saga: phase 7) |
-| payments | Python · FastAPI | Postgres | Simulated provider with failure injection | phase 7 |
+| [`inventory`](inventory/) | Go | Postgres | Materialises seats from `catalog.event.published` (inbox, DLQ). Availability API. Seat holds: atomic, idempotent, TTL, swept. gRPC `Hold/Confirm/Release/Get` for services. | done |
+| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Idempotent order placement (`Idempotency-Key`) over gRPC seat holds, service token, outbox → NATS. The payment saga: confirm, release, refund, expiry. | done |
+| [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Charges and refunds from order events, idempotent by order and payment id. Simulated provider chosen by token, with transient failures. | done |
 | notifier | Node · TypeScript | MongoDB API | Real-time ticket notifications over WebSocket | phase 8 |
 
 ## Engineering practices
@@ -241,6 +308,11 @@ sequenceDiagram
   - 50 concurrent identical checkouts → one order and one event (integration).
   - 20 through the whole stack → one order and one held seat (e2e).
   - A crash or outage between the database and the gRPC call resumes the same order with the same hold.
+- **A saga with compensations, not a distributed transaction.**
+  - Payments charges outside its transaction and records the result with an inbox, so 50 concurrent deliveries make one payment.
+  - Orders applies each payment event in one transaction holding the order row lock, so 20 concurrent deliveries confirm once, and the expiry sweeper (`SKIP LOCKED`) never races a payment.
+  - Money taken for lost seats is refunded through `orders.refund.requested`.
+  - E2E covers approved, declined, no token and a flaky provider ([ADR 0007](docs/adr/0007-payment-saga-by-events.md)).
 - **At-least-once delivery, exactly-once effects.**
   - Transactional outbox in the producer.
   - Two dedup layers: JetStream `Nats-Msg-Id`, and a consumer inbox written in the same transaction as the effect.
@@ -249,7 +321,7 @@ sequenceDiagram
 - **Contracts between services.** [`contracts/`](contracts/) holds versioned JSON Schemas. The producer validates what it emits, and the consumer validates the shared example and its own fixtures.
 - **Observability from day one.**
   - OpenTelemetry traces and RED metrics in every service; logs carry `trace_id`.
-  - The e2e suite asserts that one trace spans gateway → sidecar → catalog → MongoDB.
+  - The e2e suite asserts that one trace spans gateway → sidecar → catalog → MongoDB, and that one checkout trace crosses orders → inventory gRPC → NATS → payments → NATS → orders.
 - **Tests at every level, against real dependencies.** CI runs real Postgres and MongoDB and **fails if an integration or e2e test is skipped**. E2E drives the whole Compose stack through the gateway only.
 - **Operability.**
   - Configuration is 12-factor env, validated at startup with every error reported.
@@ -257,7 +329,7 @@ sequenceDiagram
   - On SIGTERM, readiness fails first, then the service waits a drain delay, then in-flight requests finish.
 - **Containers:** multi-stage builds, distroless runtime, non-root user, pinned base images.
 - **Supply chain:**
-  - `govulncheck` and `npm audit` run in CI;
+  - `govulncheck`, `npm audit` and `pip-audit` (on a hashed lock export) run in CI;
   - lockfiles are verified;
   - signing keys live in volumes or Secret Manager, never in the repo.
 - **Cost as a requirement:** local runs use only open-source software, and cloud choices aim at free tiers ([ADR 0001](docs/adr/0001-document-store-mongodb-api-on-firestore.md), [ADR 0003](docs/adr/0003-observability-backends-at-zero-cost.md)).
@@ -303,7 +375,8 @@ Then open the trace in **Jaeger** at <http://localhost:16686>. **Prometheus** is
 | `make test` | Unit tests for every service |
 | `make test-identity-it` | Identity integration tests on a throwaway Postgres |
 | `make test-inventory-it` | Inventory integration tests on a throwaway Postgres and NATS JetStream |
-| `make test-orders-it` | Orders tests (unit, integration, gRPC wire) on a throwaway Postgres |
+| `make test-orders-it` | Orders tests (unit, integration, saga, gRPC wire) on a throwaway Postgres |
+| `make test-payments-it` | Payments tests (unit, contract, integration) on a throwaway Postgres |
 | `make gen-python` | Regenerate the Python gRPC stubs (Go: `buf generate`) |
 | `make test-catalog-it` | Catalog integration tests on a throwaway MongoDB |
 | `make rotate-keys` | Add a new signing key; tokens signed with the old key stay valid |
@@ -316,7 +389,8 @@ gateway/      Go edge proxy
 identity/     Go auth service + sidecar (one module, two binaries)
 catalog/      Node/TS events service + outbox relay
 inventory/    Go seat inventory: NATS consumer with inbox, holds over HTTP and gRPC
-orders/       Python orders service (FastAPI, uv): idempotent placement, outbox
+orders/       Python orders service (FastAPI, uv): idempotent placement, payment saga, outbox
+payments/     Python payments service (uv): simulated provider, inbox, outbox
 contracts/    versioned event schemas shared by producers and consumers
 e2e/          Go e2e suite, talks only to the gateway
 observability/  collector, Prometheus and Grafana provisioning
@@ -334,8 +408,8 @@ docs/         spec, architecture, plan, ADRs, verified facts
 | 4 | NATS JetStream, catalog outbox, idempotent inventory consumer | ✅ |
 | 5 | Seat holds in Postgres, oversell proof | ✅ |
 | 6 | Orders (FastAPI) with idempotency keys, gRPC holds, service tokens | ✅ |
-| 7 | Payments + saga with compensations | 🚧 next |
-| 8 | Notifier (WebSocket), rate limiting, circuit breaker, load tests | ⏳ |
+| 7 | Payments + saga with compensations | ✅ |
+| 8 | Notifier (WebSocket), rate limiting, circuit breaker, load tests | 🚧 next |
 | 9 | Terraform for GCP, plan-only in CI | ⏳ |
 
 Full plan: [docs/plan.md](docs/plan.md).
@@ -347,11 +421,12 @@ Full plan: [docs/plan.md](docs/plan.md).
 - [Plan](docs/plan.md): phases as vertical slices
 - [Decisions (ADRs)](docs/adr/):
   - [0001](docs/adr/0001-document-store-mongodb-api-on-firestore.md) MongoDB API on Firestore, chosen on cost;
-  - [0003](docs/adr/0003-observability-backends-at-zero-cost.md) observability at zero cost;
   - [0002](docs/adr/0002-message-broker-nats-jetstream.md) NATS JetStream, and where it runs on GCP;
+  - [0003](docs/adr/0003-observability-backends-at-zero-cost.md) observability at zero cost;
   - [0004](docs/adr/0004-auth-tokens-and-sidecar.md) access tokens and the sidecar;
   - [0005](docs/adr/0005-seat-holds-in-postgres.md) seat holds in Postgres, Redis only if load tests justify it;
-  - [0006](docs/adr/0006-orders-grpc-and-service-identity.md) orders: idempotency across gRPC, service identity, gRPC through the sidecar.
+  - [0006](docs/adr/0006-orders-grpc-and-service-identity.md) orders: idempotency across gRPC, service identity, gRPC through the sidecar;
+  - [0007](docs/adr/0007-payment-saga-by-events.md) the payment saga on events, compensations, and the duplicated-Python debt.
 - [Verified facts](docs/verified-facts.md): measured results only
 
 ## License
