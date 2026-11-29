@@ -3,10 +3,11 @@ role, then sets X-User-Id; handlers trust only that header."""
 
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Annotated, Any
 
+import structlog
 from fastapi import APIRouter, Depends, FastAPI, Header, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -16,6 +17,8 @@ from pydantic.alias_generators import to_camel
 from orders.errors import DependencyUnavailableError, IdempotencyKeyReusedError, OrderNotFoundError
 from orders.models import Order, OrderStatus
 from orders.service import REJECTED_NOT_ON_SALE, OrderService, PlaceOrder
+
+log = structlog.get_logger("orders.api")
 
 KEY_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
 SEAT_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
@@ -82,7 +85,11 @@ class _Unauthorized(Exception):
     pass
 
 
-def router(get_service: Callable[[], OrderService]) -> APIRouter:
+def router(
+    get_service: Callable[[], OrderService], *, after_write: Callable[[], Awaitable[Any]] | None = None
+) -> APIRouter:
+    """after_write runs once an order was placed: on Cloud Run it publishes
+    the outbox before the response, since nothing runs after it."""
     r = APIRouter()
 
     @r.post("/v1/orders")
@@ -115,6 +122,12 @@ def router(get_service: Callable[[], OrderService]) -> APIRouter:
             return resp
 
         order = placed.order
+        if after_write is not None and order.status == OrderStatus.AWAITING_PAYMENT:
+            try:
+                await after_write()
+            except Exception:
+                # The order is committed; the next tick publishes its event.
+                log.exception("outbox drain after placing failed", order_id=str(order.id))
         headers = {"Location": f"/v1/orders/{order.id}"}
         if not placed.created:
             headers["Idempotent-Replayed"] = "true"

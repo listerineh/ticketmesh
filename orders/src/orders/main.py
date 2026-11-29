@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from orders import db
+from orders import db, pubsub
 from orders.api import install_error_handlers, router
 from orders.config import Settings, settings
 from orders.consumer import Runner
@@ -59,6 +59,7 @@ class State:
     relay: Relay | None = None
     runner: Runner | None = None
     sweeper: ExpirySweeper | None = None
+    saga: PaymentSaga | None = None
     nc: Any = None
 
 
@@ -75,26 +76,36 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
         inventory = GrpcInventory(channel, tokens, cfg.inventory_deadline_s)
         st.service = OrderService(sessions, inventory)
 
-        st.nc = await nats.connect(cfg.nats_url, name="orders", max_reconnect_attempts=-1)
-        js = st.nc.jetstream()
-        await ensure_stream(js)
-        st.relay = Relay(sessions, JetStreamPublisher(js), idle_s=cfg.relay_interval_s)
-        st.tasks.append(asyncio.create_task(st.relay.run(), name="outbox-relay"))
         # The payment saga: payments.payment.* -> paid / cancelled / refunding / refunded.
-        st.runner = Runner(js, PaymentSaga(sessions, inventory))
-        st.tasks.append(asyncio.create_task(st.runner.run(), name="payments-consumer"))
+        st.saga = PaymentSaga(sessions, inventory)
         st.sweeper = ExpirySweeper(sessions, inventory, interval_s=cfg.sweep_interval_s, grace_s=cfg.expiry_grace_s)
-        st.tasks.append(asyncio.create_task(st.sweeper.run(), name="expiry-sweeper"))
+        if cfg.bus == "pubsub":
+            # Scale to zero: no connection, no loops. Pub/Sub pushes, the
+            # scheduler ticks, and the relay drains inline (pubsub.py).
+            assert cfg.pubsub_project
+            publisher = pubsub.PubSubPublisher(http, cfg.pubsub_project, emulator_host=cfg.pubsub_emulator_host)
+            st.relay = Relay(sessions, publisher)
+        else:
+            st.nc = await nats.connect(cfg.nats_url, name="orders", max_reconnect_attempts=-1)
+            js = st.nc.jetstream()
+            await ensure_stream(js)
+            st.relay = Relay(sessions, JetStreamPublisher(js), idle_s=cfg.relay_interval_s)
+            st.tasks.append(asyncio.create_task(st.relay.run(), name="outbox-relay"))
+            st.runner = Runner(js, st.saga)
+            st.tasks.append(asyncio.create_task(st.runner.run(), name="payments-consumer"))
+            st.tasks.append(asyncio.create_task(st.sweeper.run(), name="expiry-sweeper"))
         log.info("started", inventory=cfg.inventory_grpc_target)
         try:
             yield
         finally:
             # In-flight requests are done by now; drain the background work.
-            st.runner.stop()
+            if st.runner is not None:
+                st.runner.stop()
             st.sweeper.stop()
             st.relay.stop()
             await asyncio.gather(*st.tasks, return_exceptions=True)
-            await st.nc.drain()
+            if st.nc is not None:
+                await st.nc.drain()
             await channel.close()
             await http.aclose()
             await st.engine.dispose()
@@ -108,7 +119,23 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
         assert st.service is not None
         return st.service
 
-    app.include_router(router(service))
+    async def drain_outbox() -> int:
+        assert st.relay is not None
+        return await pubsub.drain(st.relay.run_once)
+
+    app.include_router(router(service, after_write=drain_outbox if cfg.bus == "pubsub" else None))
+    if cfg.bus == "pubsub":
+
+        async def process(subject: str, data: bytes, *, attempt: int = 1) -> Any:
+            assert st.saga is not None
+            return await st.saga.process(subject, data, attempt=attempt)
+
+        async def tick() -> dict[str, int]:
+            assert st.sweeper is not None
+            expired = await st.sweeper.run_once()
+            return {"expired": expired, "published": await drain_outbox()}
+
+        app.include_router(pubsub.router(process, tick=tick, after_ack=drain_outbox))
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -125,14 +152,15 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
                 await asyncio.wait_for(conn.execute(text("SELECT 1")), timeout=1)
         except Exception:
             problems.append("database")
-        if st.nc is None or not st.nc.is_connected:
-            problems.append("nats")
-        if st.relay is None or not st.relay.running:
-            problems.append("outbox relay")
-        if st.runner is None or not st.runner.running:
-            problems.append("payments consumer")
-        if st.sweeper is None or not st.sweeper.running:
-            problems.append("expiry sweeper")
+        if cfg.bus == "nats":
+            if st.nc is None or not st.nc.is_connected:
+                problems.append("nats")
+            if st.relay is None or not st.relay.running:
+                problems.append("outbox relay")
+            if st.runner is None or not st.runner.running:
+                problems.append("payments consumer")
+            if st.sweeper is None or not st.sweeper.running:
+                problems.append("expiry sweeper")
         if problems:
             return JSONResponse({"status": "unavailable", "errors": problems}, status_code=503)
         return JSONResponse({"status": "ok"})

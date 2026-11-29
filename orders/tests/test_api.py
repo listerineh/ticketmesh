@@ -145,3 +145,26 @@ async def test_get_is_owner_only() -> None:
         theirs = await c.get(f"/v1/orders/{placed.order.id}", headers={"X-User-Id": "someone-else"})
     assert mine.status_code == 200
     assert theirs.status_code == 404 and theirs.json()["error"]["code"] == "not_found"
+
+
+async def test_after_write_runs_only_when_an_order_awaits_payment() -> None:
+    calls = 0
+
+    async def after_write() -> None:
+        nonlocal calls
+        calls += 1
+        raise ConnectionError("pubsub down")  # must not fail the request
+
+    for result, expected in [
+        (Placed(order(), created=True), 1),
+        (Placed(order(OrderStatus.REJECTED, rejection_reason=REJECTED_SEATS), created=True), 0),
+    ]:
+        calls = 0
+        app = FastAPI()
+        install_error_handlers(app)
+        svc = FakeService(result)
+        app.include_router(router(lambda svc=svc: svc, after_write=after_write))  # type: ignore[arg-type, return-value]
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://orders") as c:
+            r = await c.post("/v1/orders", json=BODY, headers=BUYER)
+        assert r.status_code in (201, 409)
+        assert calls == expected
