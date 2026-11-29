@@ -93,6 +93,19 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   - **one trace** includes spans from gateway, orders-sidecar, orders, inventory-sidecar and inventory: the gRPC `ticketmesh.inventory.v1.InventoryService/HoldSeats` server span and the `orders.order.placed publish` relay span;
   - **20 concurrent identical checkouts** through the whole stack → exactly one 201 and nineteen 200s, one order, one held seat.
 
+- 2026-11-29, darwin/arm64, Python 3.12.11, `postgres:17.6-alpine`: phase 7a `make test-payments-it` passed 38 of 38 payments tests, none skipped (`-rs`). The 9 integration tests show:
+  - **50 concurrent deliveries of one `orders.order.placed`** → 1 payment row and 1 outbox event; exactly one delivery is not a duplicate;
+  - a redelivery of the same message never reaches the provider again (1 provider call in total);
+  - a second, different event for the same order → no second payment and no second event; both message ids are in the inbox;
+  - `tok_declined` → `failed`/`declined`, no token → `failed`/`invalid_token`, each with one `payments.payment.failed` event;
+  - `tok_flaky` → `RETRY` on attempts 1 and 2 with nothing written (no inbox row, no payment), then `succeeded` on attempt 3;
+  - a refund moves `succeeded` → `refunded` once; the same message again and a second refund request are both duplicates, and the outbox holds exactly `succeeded`, `refunded`;
+  - refunds for an unknown payment, a failed payment, or a different amount are poison, and the payment is unchanged.
+
+  The consumer dead-letters poison and the fifth failed delivery to `dlq.<durable>.<subject>` without `Nats-Msg-Id`, and naks instead of losing the message when the DLQ publish fails. `ruff` and `mypy --strict` are clean. `pip-audit` 2.10.1 reports no known vulnerabilities in the locked dependencies.
+- 2026-11-29, `postgres:17.6-alpine`: `make test-orders-it` failed once on "50 concurrent identical requests": one order, but no response reported `created`. Cause: when a retry with the same key finished before the request that inserted the order, both returned `created=False`. After the fix, `make test-orders-it` passed 49 of 49, including a deterministic test that forces that order (creator's inventory call 200 ms, retry's 0 ms). The failing run before the fix was the intermittent one; the deterministic test was not observed failing.
+- 2026-11-29, GitHub Actions, commit `121d48f`: the new orders job failed in `pip-audit`. The cause was not a vulnerability: `--disable-pip` refuses an unhashed requirements file. Exporting the lock with hashes (`a99b536`) passes locally with no known vulnerabilities.
+
 ## Facts about the code (not performance claims)
 
 - 2026-11-28, Go 1.27.4, darwin/arm64: the gateway unit suite passes with `-race`. It covers config, routing, proxy errors, middleware, readiness, and graceful shutdown with an in-flight request.
@@ -124,6 +137,4 @@ Only numbers produced by a command in this repo go here, with date, machine and 
 
 | Metric | Command | Phase |
 |---|---|---|
-| N concurrent holds on one seat → exactly 1 | `go test -race -run Concurrent ./inventory/...` | 5 |
-| 50 concurrent identical `Idempotency-Key` → 1 order | `poetry run pytest -k idempotency` | 6 |
 | Hold path p50/p99 and throughput | `k6 run load/hold.js` | 8 |

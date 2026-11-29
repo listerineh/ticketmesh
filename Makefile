@@ -1,4 +1,4 @@
-.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it gen-python up down e2e logs rotate-keys
+.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it test-payments test-payments-it gen-python up down e2e logs rotate-keys
 
 MONGO_IT_IMAGE := mongo:8.0.4
 MONGO_IT_NAME  := ticketmesh-mongo-it
@@ -13,8 +13,10 @@ NATS_IT_NAME   := ticketmesh-nats-it
 NATS_IT_PORT   := 4223
 ORD_PG_NAME    := ticketmesh-orders-pg-it
 ORD_PG_PORT    := 5435
+PAY_PG_NAME    := ticketmesh-payments-pg-it
+PAY_PG_PORT    := 5436
 
-test: test-gateway test-identity test-catalog test-inventory test-orders
+test: test-gateway test-identity test-catalog test-inventory test-orders test-payments
 
 test-gateway:
 	cd gateway && go vet ./... && go test -race -count=1 ./...
@@ -89,6 +91,18 @@ test-orders-it:
 	@for i in $$(seq 1 30); do docker exec $(ORD_PG_NAME) pg_isready -U orders -d orders_test >/dev/null 2>&1 && break; sleep 1; done
 	cd orders && ORDERS_TEST_DATABASE_URL='postgresql+asyncpg://orders:orders@127.0.0.1:$(ORD_PG_PORT)/orders_test' \
 	  uv run pytest -v -rs; status=$$?; docker rm -f $(ORD_PG_NAME) >/dev/null; exit $$status
+
+test-payments:
+	cd payments && uv run ruff check src tests migrations && uv run ruff format --check src tests migrations && uv run mypy && uv run pytest -q
+
+# Integration tests against a throwaway Postgres on 127.0.0.1:5436.
+test-payments-it:
+	@docker rm -f $(PAY_PG_NAME) >/dev/null 2>&1 || true
+	docker run -d --rm --name $(PAY_PG_NAME) -e POSTGRES_USER=payments -e POSTGRES_PASSWORD=payments -e POSTGRES_DB=payments_test \
+	  -p 127.0.0.1:$(PAY_PG_PORT):5432 $(PG_IT_IMAGE) >/dev/null
+	@for i in $$(seq 1 30); do docker exec $(PAY_PG_NAME) pg_isready -U payments -d payments_test >/dev/null 2>&1 && break; sleep 1; done
+	cd payments && PAYMENTS_TEST_DATABASE_URL='postgresql+asyncpg://payments:payments@127.0.0.1:$(PAY_PG_PORT)/payments_test' \
+	  uv run pytest -v -rs; status=$$?; docker rm -f $(PAY_PG_NAME) >/dev/null; exit $$status
 
 up:
 	docker compose up -d --build --wait

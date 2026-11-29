@@ -1,0 +1,171 @@
+"""App factory and process entry point.
+
+Shutdown order on SIGTERM, same as every ticketmesh service:
+  1. readiness fails, so the load balancer stops sending traffic;
+  2. keep serving for drain_delay_s;
+  3. stop accepting, let in-flight requests finish (uvicorn);
+  4. stop the consumer (it finishes the batch in hand) and the outbox relay,
+     then close NATS, the database and telemetry.
+"""
+
+import asyncio
+import signal
+from collections.abc import AsyncIterator, Generator
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
+from typing import Any
+
+import nats
+import structlog
+import uvicorn
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from payments import db
+from payments.config import Settings, settings
+from payments.consumer import Runner
+from payments.outbox import JetStreamPublisher, Relay, ensure_stream
+from payments.processor import Processor
+from payments.provider import SimulatedProvider
+from payments.telemetry import setup_logging, setup_tracing
+
+log = structlog.get_logger("payments")
+
+
+class DrainingServer(uvicorn.Server):
+    """uvicorn installs its own SIGTERM handler inside serve(), which would
+    stop the server before readiness has a chance to fail. Disable that; the
+    handler in serve() below drains first, then sets should_exit."""
+
+    @contextmanager
+    def capture_signals(self) -> Generator[None]:
+        yield
+
+
+@dataclass
+class State:
+    draining: bool = False
+    tasks: list[asyncio.Task[Any]] = field(default_factory=list)
+    runner: Runner | None = None
+    engine: AsyncEngine | None = None
+    relay: Relay | None = None
+    nc: Any = None
+
+
+def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
+    st = state or State()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        st.engine = db.engine(cfg.database_url)
+        sessions = db.sessions(st.engine)
+        st.nc = await nats.connect(cfg.nats_url, name="payments", max_reconnect_attempts=-1)
+        js = st.nc.jetstream()
+        await ensure_stream(js)
+        st.relay = Relay(sessions, JetStreamPublisher(js), idle_s=cfg.relay_interval_s)
+        st.tasks.append(asyncio.create_task(st.relay.run(), name="outbox-relay"))
+        st.runner = Runner(js, Processor(sessions, SimulatedProvider()))
+        st.tasks.append(asyncio.create_task(st.runner.run(), name="consumer"))
+        log.info("started")
+        try:
+            yield
+        finally:
+            # In-flight requests are done by now; drain the background work.
+            st.runner.stop()
+            st.relay.stop()
+            await asyncio.gather(*st.tasks, return_exceptions=True)
+            await st.nc.drain()
+            await st.engine.dispose()
+            log.info("stopped")
+
+    app = FastAPI(title="ticketmesh payments", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/readyz")
+    async def readyz() -> JSONResponse:
+        if st.draining:
+            return JSONResponse({"status": "draining"}, status_code=503)
+        problems = []
+        try:
+            assert st.engine is not None
+            async with st.engine.connect() as conn:
+                await asyncio.wait_for(conn.execute(text("SELECT 1")), timeout=1)
+        except Exception:
+            problems.append("database")
+        if st.nc is None or not st.nc.is_connected:
+            problems.append("nats")
+        if st.relay is None or not st.relay.running:
+            problems.append("outbox relay")
+        if st.runner is None or not st.runner.running:
+            problems.append("consumer")
+        if problems:
+            return JSONResponse({"status": "unavailable", "errors": problems}, status_code=503)
+        return JSONResponse({"status": "ok"})
+
+    return app
+
+
+async def serve(cfg: Settings) -> None:
+    shutdown_tracing = setup_tracing()
+    st = State()
+    app = create_app(cfg, st)
+    if shutdown_tracing is not None:
+        from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+
+        FastAPIInstrumentor.instrument_app(app, excluded_urls="healthz,readyz")
+    server = DrainingServer(
+        uvicorn.Config(app, host=cfg.host, port=cfg.port, log_config=None, timeout_graceful_shutdown=15, lifespan="on")
+    )
+    loop = asyncio.get_running_loop()
+
+    async def drain(sig: signal.Signals) -> None:
+        if st.draining:
+            server.force_exit = True  # second signal: stop now
+            return
+        log.info("draining", signal=sig.name, delay_s=cfg.drain_delay_s)
+        st.draining = True
+        await asyncio.sleep(cfg.drain_delay_s)
+        server.should_exit = True
+
+    def on_signal(sig: signal.Signals) -> None:
+        st.tasks.append(asyncio.ensure_future(drain(sig)))
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, on_signal, sig)
+    try:
+        await server.serve()
+    finally:
+        if shutdown_tracing is not None:
+            shutdown_tracing()
+
+
+def migrate(cfg: Settings) -> None:
+    """Applies Alembic migrations. Safe with many replicas: env.py takes a
+    transaction-scoped advisory lock."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    root = Path.cwd()  # /app in the image, payments/ locally: where alembic.ini lives
+    alembic_cfg = Config(str(root / "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", str(root / "migrations"))
+    alembic_cfg.attributes["url"] = cfg.database_url
+    command.upgrade(alembic_cfg, "head")
+
+
+def run() -> None:
+    cfg = settings()
+    setup_logging(cfg.log_level)
+    migrate(cfg)
+    log.info("migrations applied")
+    asyncio.run(serve(cfg))
+
+
+if __name__ == "__main__":
+    run()

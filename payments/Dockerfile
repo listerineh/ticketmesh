@@ -1,0 +1,23 @@
+# syntax=docker/dockerfile:1
+FROM python:3.12.11-slim-bookworm AS build
+COPY --from=ghcr.io/astral-sh/uv:0.13.1 /uv /usr/local/bin/uv
+WORKDIR /app
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
+# Dependencies first (cached layer), exactly as locked.
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+# Then the project itself, installed as a wheel (src/payments).
+COPY src ./src
+RUN uv sync --frozen --no-dev --no-editable
+
+FROM python:3.12.11-slim-bookworm
+RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin payments
+WORKDIR /app
+COPY --from=build /app/.venv /app/.venv
+COPY alembic.ini ./
+COPY migrations ./migrations
+ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1
+USER 10001
+EXPOSE 8084
+# Migrates (advisory-locked), then serves; SIGTERM reaches python directly.
+ENTRYPOINT ["python", "-m", "payments.main"]
