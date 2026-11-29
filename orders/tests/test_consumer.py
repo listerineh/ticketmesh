@@ -1,5 +1,6 @@
 """Ack / retry / dead-letter decisions of the consumer, with NATS faked."""
 
+import asyncio
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -105,3 +106,36 @@ async def test_dead_letter_failure_keeps_the_message() -> None:
     msg = FakeMsg()
     assert await r.handle(SUB, msg) == Outcome.RETRY
     assert msg.acts == [("nak", BACKOFF[-1])]
+
+
+class WaitingJS:
+    """JetStream where the peer's stream does not exist yet."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+        self.waiting = asyncio.Event()  # set once the peer's stream was asked for
+
+    async def stream_info(self, name: str) -> Any:
+        from nats.js.errors import NotFoundError
+
+        self.asked.append(name)
+        if len(self.asked) >= 2:  # DLQ first, then the peer's stream
+            self.waiting.set()
+        raise NotFoundError
+
+    async def add_stream(self, config: Any) -> None:
+        pass
+
+    async def pull_subscribe(self, *a: Any, **kw: Any) -> Any:
+        raise AssertionError("must not subscribe before the stream exists")
+
+
+async def test_ready_while_waiting_for_the_peer_stream_and_stops_cleanly() -> None:
+    js = WaitingJS()
+    r = Runner(js, FakeProcessor(Result(Outcome.ACK, "m")))
+    task = asyncio.create_task(r.run())
+    await js.waiting.wait()
+    assert r.running, "waiting for another service's stream must not make us unready"
+    r.stop()
+    await asyncio.wait_for(task, timeout=1)
+    assert not r.running

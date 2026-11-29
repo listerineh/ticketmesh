@@ -87,27 +87,33 @@ class Runner:
                 await self._sleep(2)
 
     async def run(self) -> None:
+        """Readiness counts the consumer as running from here on, including
+        while it waits for the peer's stream: a service must not be unready
+        just because another one has not started yet (start order is free).
+        It stops counting only when this task ends."""
         from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
 
-        await self.ensure_streams()
-        subs = []
-        for sub in SUBSCRIPTIONS:
-            config = ConsumerConfig(
-                durable_name=sub.durable,
-                filter_subject=sub.subject,
-                ack_policy=AckPolicy.EXPLICIT,
-                deliver_policy=DeliverPolicy.ALL,
-                ack_wait=30,
-                max_deliver=MAX_DELIVER,
-                max_ack_pending=64,
-            )
-            psub = await self._js.pull_subscribe(
-                sub.subject, durable=sub.durable, stream=PAYMENTS_STREAM, config=config
-            )
-            subs.append((sub, psub))
         self.running = True
-        log.info("consuming", stream=PAYMENTS_STREAM, durables=[s.durable for s in SUBSCRIPTIONS])
+        subs = []
         try:
+            await self.ensure_streams()
+            if self._stopping.is_set():
+                return  # stopped while waiting: the peer's stream may not exist
+            for sub in SUBSCRIPTIONS:
+                config = ConsumerConfig(
+                    durable_name=sub.durable,
+                    filter_subject=sub.subject,
+                    ack_policy=AckPolicy.EXPLICIT,
+                    deliver_policy=DeliverPolicy.ALL,
+                    ack_wait=30,
+                    max_deliver=MAX_DELIVER,
+                    max_ack_pending=64,
+                )
+                psub = await self._js.pull_subscribe(
+                    sub.subject, durable=sub.durable, stream=PAYMENTS_STREAM, config=config
+                )
+                subs.append((sub, psub))
+            log.info("consuming", stream=PAYMENTS_STREAM, durables=[s.durable for s in SUBSCRIPTIONS])
             await asyncio.gather(*(self._loop(sub, psub) for sub, psub in subs))
         finally:
             self.running = False
