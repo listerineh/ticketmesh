@@ -1,0 +1,20 @@
+{
+  "specversion": "1.0",
+  "id": "5f0c2d3e-8a41-4b6f-9d2e-1c3b4a5d6e7f",
+  "type": "ticketmesh.orders.order.placed.v1",
+  "source": "/orders",
+  "time": "2027-01-10T15:04:05Z",
+  "subject": "9b2e4c6a-1d3f-4a5b-8c7d-0e1f2a3b4c5d",
+  "datacontenttype": "application/json",
+  "data": {
+    "orderId": "9b2e4c6a-1d3f-4a5b-8c7d-0e1f2a3b4c5d",
+    "buyerId": "3f6e8a1c-2b4d-4e6f-8a0b-1c2d3e4f5a6b",
+    "eventId": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+    "holdId": "0b8f5c1e-2f4a-4d7e-9c3b-6a1d2e3f4a5b",
+    "seatIds": ["platea-A-1", "platea-A-2"],
+    "totalCents": 10000,
+    "currency": "USD",
+    "holdExpiresAt": "2027-01-10T15:14:05Z",
+    "paymentToken": "tok_ok"
+  }
+}

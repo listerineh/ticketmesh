@@ -7,6 +7,13 @@ The source of truth for messages between services. Producers and consumers each 
 | Subject | Schema | Producer | Consumers |
 |---|---|---|---|
 | `catalog.event.published` | [`events/catalog.event.published.v1.schema.json`](events/catalog.event.published.v1.schema.json) | catalog | inventory |
+| `orders.order.placed` | [`events/orders.order.placed.v1.schema.json`](events/orders.order.placed.v1.schema.json) | orders | payments |
+| `orders.refund.requested` | [`events/orders.refund.requested.v1.schema.json`](events/orders.refund.requested.v1.schema.json) | orders | payments |
+| `payments.payment.succeeded` | [`events/payments.payment.succeeded.v1.schema.json`](events/payments.payment.succeeded.v1.schema.json) | payments | orders |
+| `payments.payment.failed` | [`events/payments.payment.failed.v1.schema.json`](events/payments.payment.failed.v1.schema.json) | payments | orders |
+| `payments.payment.refunded` | [`events/payments.payment.refunded.v1.schema.json`](events/payments.payment.refunded.v1.schema.json) | payments | orders |
+
+gRPC: [`proto/ticketmesh/inventory/v1/inventory.proto`](proto/ticketmesh/inventory/v1/inventory.proto) is served by inventory and called by orders. `buf lint` and `buf breaking` guard it.
 
 ## Rules
 

@@ -5,28 +5,100 @@
   "description": "Emitted once when an order's seats are held and it awaits payment. Consumers: payments (phase 7). CloudEvents 1.0, structured JSON mode; trace context travels in transport headers.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["specversion", "id", "type", "source", "time", "subject", "datacontenttype", "data"],
+  "required": [
+    "specversion",
+    "id",
+    "type",
+    "source",
+    "time",
+    "subject",
+    "datacontenttype",
+    "data"
+  ],
   "properties": {
-    "specversion": { "const": "1.0" },
-    "id": { "type": "string", "format": "uuid" },
-    "type": { "const": "ticketmesh.orders.order.placed.v1" },
-    "source": { "const": "/orders" },
-    "time": { "type": "string", "format": "date-time" },
-    "subject": { "type": "string", "format": "uuid", "description": "The order id." },
-    "datacontenttype": { "const": "application/json" },
+    "specversion": {
+      "const": "1.0"
+    },
+    "id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "type": {
+      "const": "ticketmesh.orders.order.placed.v1"
+    },
+    "source": {
+      "const": "/orders"
+    },
+    "time": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "subject": {
+      "type": "string",
+      "format": "uuid",
+      "description": "The order id."
+    },
+    "datacontenttype": {
+      "const": "application/json"
+    },
     "data": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["orderId", "buyerId", "eventId", "holdId", "seatIds", "totalCents", "currency", "holdExpiresAt"],
+      "required": [
+        "orderId",
+        "buyerId",
+        "eventId",
+        "holdId",
+        "seatIds",
+        "totalCents",
+        "currency",
+        "holdExpiresAt"
+      ],
       "properties": {
-        "orderId": { "type": "string", "format": "uuid" },
-        "buyerId": { "type": "string", "minLength": 1 },
-        "eventId": { "type": "string", "format": "uuid" },
-        "holdId": { "type": "string", "format": "uuid" },
-        "seatIds": { "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
-        "totalCents": { "type": "integer", "minimum": 0 },
-        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
-        "holdExpiresAt": { "type": "string", "format": "date-time", "description": "Payment must complete before this, or the seats go back on sale." }
+        "orderId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "buyerId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "eventId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "holdId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "seatIds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "totalCents": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$"
+        },
+        "holdExpiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Payment must complete before this, or the seats go back on sale."
+        },
+        "paymentToken": {
+          "type": "string",
+          "pattern": "^tok_[a-z0-9_]{1,32}$",
+          "description": "Optional, added backward-compatibly. A payment-provider token created client-side (the card never reaches our backend). Test tokens: tok_ok approves, tok_declined declines, tok_flaky fails transiently before approving."
+        }
       }
     }
   }
