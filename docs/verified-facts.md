@@ -61,6 +61,19 @@ Only numbers produced by a command in this repo go here, with date, machine and 
 
 - 2026-11-29, darwin/arm64, Docker Desktop: phase 6a `make down && make e2e` passed 16 e2e tests. New: the `client_credentials` grant through the gateway (HTTP Basic) issues a token with `sub=svc:orders`, `roles=["service"]` and `expires_in=300`; a wrong secret → 401 `invalid_client`. `make test-identity-it` passed, including the clients table (upsert, secret rotation, id check constraint) and 2 migrations applied exactly once across 5 concurrent migrators.
 
+- 2026-11-29, darwin/arm64: phase 6b.
+  - **Contract:** `buf lint` (STANDARD) and `buf build` are clean. `buf generate` run twice produced the same code.
+  - **Inventory gRPC server** (bufconn, real gRPC client):
+    - seats taken → `FAILED_PRECONDITION` with a `PreconditionFailure` naming the seat;
+    - invalid input → `INVALID_ARGUMENT` with `BadRequest` field violations;
+    - a call without service identity metadata → `PERMISSION_DENIED`.
+  - **Sidecar in gRPC mode** (real gRPC client → h2c sidecar → real gRPC server):
+    - no token → `Unauthenticated`; buyer token → `PermissionDenied`, and neither call reached the upstream;
+    - service token → `SERVING` through the proxy, so body and trailers survive h2c reverse proxying;
+    - the upstream saw only `x-user-id=svc:orders` (a spoofed value was dropped) and no `authorization`.
+  - `make test-inventory-it` passed, including hold pricing (currency, total, the same total on replay).
+  - `make down && make e2e` passed 16 e2e tests with the gRPC listeners running.
+
 ## Facts about the code (not performance claims)
 
 - 2026-11-28, Go 1.27.4, darwin/arm64: the gateway unit suite passes with `-race`. It covers config, routing, proxy errors, middleware, readiness, and graceful shutdown with an in-flight request.
