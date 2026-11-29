@@ -1,0 +1,145 @@
+package proxy
+
+import (
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+	"time"
+
+	"github.com/listerineh/ticketmesh/gateway/internal/config"
+)
+
+func mustURL(t *testing.T, s string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+func quiet() *slog.Logger { return slog.New(slog.DiscardHandler) }
+
+func TestMatchLongestPrefixOnSegmentBoundary(t *testing.T) {
+	r := New([]config.Route{
+		{Prefix: "/v1", Upstream: mustURL(t, "http://v1:1")},
+		{Prefix: "/v1/events", Upstream: mustURL(t, "http://catalog:1")},
+	}, time.Second, quiet())
+
+	tests := []struct{ path, want string }{
+		{"/v1/events", "catalog:1"},
+		{"/v1/events/42", "catalog:1"},
+		{"/v1/eventsx", "v1:1"},
+		{"/v1/orders", "v1:1"},
+		{"/v1", "v1:1"},
+		{"/v2", ""},
+		{"/", ""},
+	}
+	for _, tc := range tests {
+		if got := r.Match(tc.path); got != tc.want {
+			t.Errorf("Match(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestForwardsPathQueryAndHeaders(t *testing.T) {
+	var got *http.Request
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Clone(r.Context())
+		w.WriteHeader(http.StatusTeapot)
+		_, _ = io.WriteString(w, "from upstream")
+	}))
+	defer up.Close()
+
+	gw := httptest.NewServer(New([]config.Route{{Prefix: "/v1/events", Upstream: mustURL(t, up.URL)}}, time.Second, quiet()))
+	defer gw.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, gw.URL+"/v1/events/7?status=published", nil)
+	req.Header.Set("X-Request-Id", "req-12345678")
+	req.Header.Set("X-User-Id", "attacker")
+	req.Header.Set("X-Forwarded-For", "6.6.6.6")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusTeapot || string(body) != "from upstream" {
+		t.Fatalf("status %d body %q", resp.StatusCode, body)
+	}
+	if got.URL.Path != "/v1/events/7" || got.URL.RawQuery != "status=published" {
+		t.Errorf("upstream saw %s?%s", got.URL.Path, got.URL.RawQuery)
+	}
+	if got.Header.Get("X-Request-Id") != "req-12345678" {
+		t.Errorf("request id not forwarded: %q", got.Header.Get("X-Request-Id"))
+	}
+	if got.Header.Get("X-User-Id") != "" {
+		t.Errorf("identity header leaked to upstream: %q", got.Header.Get("X-User-Id"))
+	}
+	if xff := got.Header.Get("X-Forwarded-For"); xff != "127.0.0.1" {
+		t.Errorf("X-Forwarded-For = %q, want only the real client address", xff)
+	}
+	if got.Header.Get("X-Forwarded-Host") == "" {
+		t.Error("X-Forwarded-Host not set")
+	}
+}
+
+type errBody struct {
+	Error struct {
+		Code string `json:"code"`
+	} `json:"error"`
+}
+
+func doJSON(t *testing.T, url string) (int, string) {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var b errBody
+	_ = json.NewDecoder(resp.Body).Decode(&b)
+	return resp.StatusCode, b.Error.Code
+}
+
+func TestErrors(t *testing.T) {
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(2 * time.Second):
+		case <-r.Context().Done():
+		}
+	}))
+	defer slow.Close()
+	down := httptest.NewServer(http.NotFoundHandler())
+	downURL := down.URL
+	down.Close() // nothing listens there any more
+
+	gw := httptest.NewServer(New([]config.Route{
+		{Prefix: "/slow", Upstream: mustURL(t, slow.URL)},
+		{Prefix: "/down", Upstream: mustURL(t, downURL)},
+	}, 100*time.Millisecond, quiet()))
+	defer gw.Close()
+
+	tests := []struct {
+		path       string
+		wantStatus int
+		wantCode   string
+	}{
+		{"/nope", http.StatusNotFound, "route_not_found"},
+		{"/down/x", http.StatusBadGateway, "upstream_unavailable"},
+		{"/slow/x", http.StatusGatewayTimeout, "upstream_timeout"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			status, code := doJSON(t, gw.URL+tc.path)
+			if status != tc.wantStatus || code != tc.wantCode {
+				t.Fatalf("got %d %q, want %d %q", status, code, tc.wantStatus, tc.wantCode)
+			}
+		})
+	}
+}

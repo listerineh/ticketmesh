@@ -1,0 +1,157 @@
+// Package server wires the gateway's handlers and owns its lifecycle:
+// health, readiness and graceful shutdown.
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/listerineh/ticketmesh/gateway/internal/config"
+	"github.com/listerineh/ticketmesh/gateway/internal/middleware"
+	"github.com/listerineh/ticketmesh/gateway/internal/proxy"
+)
+
+// Server is the gateway.
+type Server struct {
+	cfg      config.Config
+	logger   *slog.Logger
+	router   *proxy.Router
+	draining atomic.Bool
+	client   *http.Client
+}
+
+// New builds a Server from validated configuration.
+func New(cfg config.Config, logger *slog.Logger) *Server {
+	return &Server{
+		cfg:    cfg,
+		logger: logger,
+		router: proxy.New(cfg.Routes, cfg.UpstreamTimeout, logger),
+		client: &http.Client{Timeout: time.Second},
+	}
+}
+
+// Handler returns the full handler chain.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /readyz", s.readyz)
+	mux.Handle("/", s.router)
+
+	local := func(path string) string {
+		if path == "/healthz" || path == "/readyz" {
+			return ""
+		}
+		return s.router.Match(path)
+	}
+	return middleware.Chain(mux,
+		middleware.Recover(s.logger),
+		middleware.RequestID(),
+		middleware.AccessLog(s.logger, local),
+		middleware.BodyLimit(s.cfg.MaxBodyBytes),
+	)
+}
+
+type check struct {
+	Upstream string `json:"upstream"`
+	OK       bool   `json:"ok"`
+	Error    string `json:"error,omitempty"`
+}
+
+// readyz is ready only when not draining and every upstream reports ready.
+func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
+	if s.draining.Load() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "draining"})
+		return
+	}
+	checks := make([]check, len(s.cfg.Routes))
+	var wg sync.WaitGroup
+	for i, rt := range s.cfg.Routes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			checks[i] = s.probe(r.Context(), rt)
+		}()
+	}
+	wg.Wait()
+	status := http.StatusOK
+	for _, c := range checks {
+		if !c.OK {
+			status = http.StatusServiceUnavailable
+		}
+	}
+	writeJSON(w, status, map[string]any{"status": http.StatusText(status), "checks": checks})
+}
+
+func (s *Server) probe(ctx context.Context, rt config.Route) check {
+	c := check{Upstream: rt.Upstream.Host}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rt.Upstream.JoinPath("readyz").String(), nil)
+	if err != nil {
+		c.Error = err.Error()
+		return c
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		c.Error = err.Error()
+		return c
+	}
+	_ = resp.Body.Close()
+	c.OK = resp.StatusCode == http.StatusOK
+	if !c.OK {
+		c.Error = fmt.Sprintf("status %d", resp.StatusCode)
+	}
+	return c
+}
+
+// Serve runs until ctx is cancelled, then drains: readiness fails first,
+// the server keeps serving for DrainDelay, then Shutdown waits for in-flight
+// requests up to ShutdownTimeout.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	srv := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		ErrorLog:          slog.NewLogLogger(s.logger.Handler(), slog.LevelWarn),
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		s.logger.Info("listening", "addr", ln.Addr().String(), "routes", len(s.cfg.Routes))
+		errCh <- srv.Serve(ln)
+	}()
+
+	select {
+	case err := <-errCh:
+		return fmt.Errorf("serve: %w", err)
+	case <-ctx.Done():
+	}
+
+	s.draining.Store(true)
+	s.logger.Info("draining", "delay", s.cfg.DrainDelay.String())
+	time.Sleep(s.cfg.DrainDelay)
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("shutdown: %w", err)
+	}
+	if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("serve: %w", err)
+	}
+	s.logger.Info("stopped")
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
