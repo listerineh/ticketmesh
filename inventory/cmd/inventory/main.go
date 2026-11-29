@@ -31,6 +31,7 @@ import (
 	"github.com/listerineh/ticketmesh/inventory/internal/envconf"
 	"github.com/listerineh/ticketmesh/inventory/internal/grpcapi"
 	"github.com/listerineh/ticketmesh/inventory/internal/httpx"
+	"github.com/listerineh/ticketmesh/inventory/internal/pubsub"
 	"github.com/listerineh/ticketmesh/inventory/internal/store"
 	"github.com/listerineh/ticketmesh/inventory/internal/telemetry"
 )
@@ -50,12 +51,20 @@ func run(logger *slog.Logger) error {
 	env := envconf.New()
 	addr := env.String("INVENTORY_ADDR", ":8082")
 	dbURL := env.Required("INVENTORY_DATABASE_URL")
-	natsURL := env.Required("NATS_URL")
+	// The message bus: NATS JetStream locally, Pub/Sub push on GCP (ADR 0009).
+	bus := env.String("INVENTORY_BUS", "nats")
+	var natsURL string
+	if bus == "nats" {
+		natsURL = env.Required("NATS_URL")
+	}
 	drain := env.Duration("INVENTORY_DRAIN_DELAY", 0)
 	shutdown := env.Duration("INVENTORY_SHUTDOWN_TIMEOUT", 15*time.Second)
 	holdTTL := env.Duration("INVENTORY_HOLD_TTL", 10*time.Minute)
 	sweepEvery := env.Duration("INVENTORY_SWEEP_INTERVAL", 15*time.Second)
 	grpcAddr := env.String("INVENTORY_GRPC_ADDR", ":9090")
+	if bus != "nats" && bus != "pubsub" {
+		return fmt.Errorf("config: INVENTORY_BUS: must be nats or pubsub, got %q", bus)
+	}
 	if err := env.Err(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -85,23 +94,41 @@ func run(logger *slog.Logger) error {
 	logger.Info("migrations", "applied", applied)
 	st := store.New(pool)
 
-	nc, err := nats.Connect(natsURL, nats.Name("inventory"), nats.MaxReconnects(-1))
-	if err != nil {
-		return fmt.Errorf("nats: %w", err)
-	}
-	defer nc.Close()
-	js, err := jetstream.New(nc)
-	if err != nil {
-		return err
+	processor := consumer.Processor{Store: st, Consumer: "inventory"}
+	var runner *consumer.Runner
+	consuming := func() bool { return true } // Pub/Sub pushes: nothing to be attached to
+	var routes func(*http.ServeMux)
+	if bus == "nats" {
+		nc, err := nats.Connect(natsURL, nats.Name("inventory"), nats.MaxReconnects(-1))
+		if err != nil {
+			return fmt.Errorf("nats: %w", err)
+		}
+		defer nc.Close()
+		js, err := jetstream.New(nc)
+		if err != nil {
+			return err
+		}
+		runner = &consumer.Runner{JS: js, Processor: processor, Logger: logger}
+		consuming = func() bool { return runner.Running() && nc.IsConnected() }
+	} else {
+		// Cloud Run scales to zero: no consumer, no sweeper loop. Pub/Sub
+		// pushes catalog.event.published; Cloud Scheduler ticks the sweep.
+		routes = func(mux *http.ServeMux) {
+			mux.Handle("POST /internal/pubsub/{subscription}", pubsub.PushHandler("catalog.event.published", processor.Process, logger))
+			mux.Handle("POST /internal/tick", pubsub.TickHandler(func(ctx context.Context) (map[string]int, error) {
+				n, err := sweepOnce(ctx, st, logger)
+				return map[string]int{"expired_holds": n}, err
+			}, logger))
+		}
 	}
 
-	runner := &consumer.Runner{JS: js, Processor: consumer.Processor{Store: st, Consumer: "inventory"}, Logger: logger}
 	lc := &httpx.Lifecycle{}
 	handler := otelhttp.NewHandler(api.New(st, api.Config{
 		Lifecycle: lc,
-		Consuming: func() bool { return runner.Running() && nc.IsConnected() },
+		Consuming: consuming,
 		HoldTTL:   holdTTL,
 		Logger:    logger,
+		Routes:    routes,
 	}), "inventory",
 		otelhttp.WithFilter(func(r *http.Request) bool { return r.URL.Path != "/healthz" && r.URL.Path != "/readyz" }),
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return r.Method + " " + r.Pattern }),
@@ -123,7 +150,7 @@ func run(logger *slog.Logger) error {
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 4)
-	wg.Add(4)
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		logger.Info("grpc listening", "addr", grpcLn.Addr().String())
@@ -142,17 +169,21 @@ func run(logger *slog.Logger) error {
 			errs <- fmt.Errorf("grpc: %w", err)
 		}
 	}()
-	go func() {
-		defer wg.Done()
-		sweep(ctx, st, sweepEvery, logger)
-	}()
-	go func() {
-		defer wg.Done()
-		if err := runner.Run(ctx); err != nil {
-			errs <- fmt.Errorf("consumer: %w", err)
-			stop() // a dead consumer takes the process down; the orchestrator restarts it
-		}
-	}()
+	if runner != nil {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			sweep(ctx, st, sweepEvery, logger)
+		}()
+		go func() {
+			defer wg.Done()
+			if err := runner.Run(ctx); err != nil {
+				errs <- fmt.Errorf("consumer: %w", err)
+				stop() // a dead consumer takes the process down; the orchestrator restarts it
+			}
+		}()
+	}
+	logger.Info("started", "bus", bus)
 	go func() {
 		defer wg.Done()
 		if err := lc.Serve(ctx, ln, handler, httpx.ServeOptions{DrainDelay: drain, ShutdownTimeout: shutdown, Logger: logger}); err != nil {
@@ -175,21 +206,27 @@ func sweep(ctx context.Context, st *store.Store, every time.Duration, logger *sl
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			for {
-				n, err := st.SweepExpired(ctx, time.Now(), 500)
-				if err != nil {
-					if ctx.Err() == nil {
-						logger.Warn("hold sweep failed", "err", err)
-					}
-					break
-				}
-				if n > 0 {
-					logger.Info("expired holds swept", "count", n)
-				}
-				if n < 500 {
-					break
-				}
+			if _, err := sweepOnce(ctx, st, logger); err != nil && ctx.Err() == nil {
+				logger.Warn("hold sweep failed", "err", err)
 			}
+		}
+	}
+}
+
+// sweepOnce sweeps in batches of 500 until fewer come back.
+func sweepOnce(ctx context.Context, st *store.Store, logger *slog.Logger) (int, error) {
+	total := 0
+	for {
+		n, err := st.SweepExpired(ctx, time.Now(), 500)
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if n > 0 {
+			logger.Info("expired holds swept", "count", n)
+		}
+		if n < 500 {
+			return total, nil
 		}
 	}
 }

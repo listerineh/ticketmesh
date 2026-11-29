@@ -33,6 +33,8 @@ type Config struct {
 	HoldTTL   time.Duration
 	Now       func() time.Time
 	Logger    *slog.Logger
+	// Routes adds more handlers (the Pub/Sub push and tick routes on GCP).
+	Routes func(*http.ServeMux)
 }
 
 const maxSeatsPerHold = 10
@@ -61,6 +63,9 @@ func New(s Store, cfg Config) http.Handler {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /readyz", a.readyz)
+	if cfg.Routes != nil {
+		cfg.Routes(mux)
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, http.StatusNotFound, "route_not_found", "no route for "+r.URL.Path)
 	})
