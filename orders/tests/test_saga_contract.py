@@ -12,7 +12,7 @@ import pytest
 from jsonschema import Draft202012Validator, FormatChecker
 from pydantic import ValidationError
 
-from orders.events import PaymentFailed, PaymentRefunded, PaymentSucceeded, refund_requested
+from orders.events import PaymentFailed, PaymentRefunded, PaymentSucceeded, order_outcome, refund_requested
 from orders.models import Order, OrderStatus
 
 CONTRACTS = Path(__file__).resolve().parents[2] / "contracts" / "events"
@@ -84,3 +84,36 @@ def test_refund_requested_validates_and_matches_the_shared_example() -> None:
     assert [e.message for e in v.iter_errors(env)] == []
     shared = example("orders.refund.requested")
     assert set(env) == set(shared) and set(env["data"]) == set(shared["data"])
+
+
+def finished(status: str, **kw: Any) -> Order:
+    order = Order(
+        id=uuid.uuid4(),
+        buyer_id="u-1",
+        event_id=uuid.uuid4(),
+        seat_ids=["main-A-1", "main-A-2"],
+        status=status,
+        total_cents=10000,
+        currency="USD",
+    )
+    for k, v in kw.items():
+        setattr(order, k, v)
+    return order
+
+
+@pytest.mark.parametrize(
+    ("order", "subject"),
+    [
+        (finished(OrderStatus.PAID, payment_id=uuid.uuid4()), "orders.order.paid"),
+        (finished(OrderStatus.CANCELLED, cancellation_reason="declined"), "orders.order.cancelled"),
+        (finished(OrderStatus.EXPIRED), "orders.order.expired"),
+        (finished(OrderStatus.REFUNDED, payment_id=uuid.uuid4()), "orders.order.refunded"),
+    ],
+)
+def test_outcome_events_validate_and_match_their_shared_examples(order: Order, subject: str) -> None:
+    got_subject, env = order_outcome(order, datetime(2027, 1, 1, 12, 0, tzinfo=UTC))
+    assert got_subject == subject
+    assert [e.message for e in validator(subject).iter_errors(env)] == []
+    shared = example(subject)
+    assert set(env["data"]) == set(shared["data"]), "producer and shared example drifted"
+    assert env["data"]["buyerId"] == "u-1"

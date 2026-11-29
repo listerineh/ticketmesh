@@ -113,3 +113,45 @@ def refund_requested(order: Order, payment_id: uuid.UUID, now: datetime) -> dict
             "reason": "hold_lapsed",
         },
     }
+
+
+# --- order outcomes -> notifier ---------------------------------------------
+
+OUTCOME_SUBJECTS = {
+    "paid": "orders.order.paid",
+    "cancelled": "orders.order.cancelled",
+    "expired": "orders.order.expired",
+    "refunded": "orders.order.refunded",
+}
+
+
+def order_outcome(order: Order, now: datetime) -> tuple[str, dict[str, Any]]:
+    """(subject, envelope) for an order that reached a final state the buyer
+    should hear about: paid, cancelled, expired or refunded."""
+    kind = str(order.status)
+    subject = OUTCOME_SUBJECTS[kind]
+    assert order.total_cents is not None and order.currency
+    data: dict[str, Any] = {
+        "orderId": str(order.id),
+        "buyerId": order.buyer_id,
+        "eventId": str(order.event_id),
+        "seatIds": list(order.seat_ids),
+        "totalCents": order.total_cents,
+        "currency": order.currency,
+    }
+    if kind in ("paid", "refunded"):
+        assert order.payment_id
+        data["paymentId"] = str(order.payment_id)
+    if kind == "cancelled":
+        assert order.cancellation_reason
+        data["reason"] = order.cancellation_reason
+    return subject, {
+        "specversion": "1.0",
+        "id": str(uuid.uuid4()),
+        "type": f"ticketmesh.{subject}.v1",
+        "source": "/orders",
+        "time": _iso(now),
+        "subject": str(order.id),
+        "datacontenttype": "application/json",
+        "data": data,
+    }

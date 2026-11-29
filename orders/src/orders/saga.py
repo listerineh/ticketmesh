@@ -40,6 +40,7 @@ from orders.events import (
     PaymentFailed,
     PaymentRefunded,
     PaymentSucceeded,
+    order_outcome,
     refund_requested,
 )
 from orders.inventory import HoldSettlement
@@ -77,6 +78,16 @@ def _traceparent() -> str | None:
     carrier: dict[str, str] = {}
     propagate.inject(carrier)
     return carrier.get("traceparent")
+
+
+# Final states the buyer hears about (orders.order.<status>, for notifier).
+# REFUNDING is not one of them: REFUNDED follows.
+FINAL_STATUSES = {OrderStatus.PAID, OrderStatus.CANCELLED, OrderStatus.EXPIRED, OrderStatus.REFUNDED}
+
+
+def _emit_outcome(s: AsyncSession, order: Order, now: datetime) -> None:
+    subject, envelope = order_outcome(order, now)
+    s.add(OutboxMessage(id=uuid.UUID(envelope["id"]), subject=subject, payload=envelope, traceparent=_traceparent()))
 
 
 class PaymentSaga:
@@ -132,6 +143,8 @@ class PaymentSaga:
                 changed = await self._failed(order, ev.data.reason)
             else:
                 changed = self._refunded(order)
+            if changed and order.status in FINAL_STATUSES:
+                _emit_outcome(s, order, self._clock())
             if changed:
                 log.info("order settled", order_id=str(order.id), status=order.status, payment_id=str(d.payment_id))
         return Result(Outcome.ACK, msg_id, duplicate=not changed)
@@ -239,6 +252,7 @@ class ExpirySweeper:
                 assert order.hold_id
                 await self._inventory.release_hold(hold_id=order.hold_id, buyer_id=order.buyer_id)
                 order.status = OrderStatus.EXPIRED
+                _emit_outcome(s, order, self._clock())
             log.info("order expired", order_id=str(order.id))
             expired += 1
         return expired

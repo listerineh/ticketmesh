@@ -113,7 +113,10 @@ async def test_succeeded_confirms_the_hold_and_pays_once(sessions: async_session
     paid = await reload(sessions, order)
     assert paid.status == OrderStatus.PAID and paid.payment_id is not None
     assert inv.confirmed == [order.hold_id], "a redelivery must not reach inventory"
-    assert await outbox(sessions) == []
+    [paid_event] = await outbox(sessions)
+    assert paid_event.subject == "orders.order.paid"
+    assert paid_event.payload["data"]["buyerId"] == "buyer-1"
+    assert paid_event.payload["data"]["paymentId"] == str(paid.payment_id)
 
 
 async def test_twenty_concurrent_deliveries_confirm_once(sessions: async_sessionmaker[AsyncSession]) -> None:
@@ -139,6 +142,8 @@ async def test_lapsed_hold_turns_a_payment_into_a_refund(sessions: async_session
 
     assert (await saga.process(REFUNDED, event(REFUNDED, order))).outcome == Outcome.ACK
     assert (await reload(sessions, order)).status == OrderStatus.REFUNDED
+    subjects = sorted(m.subject for m in await outbox(sessions))
+    assert subjects == ["orders.order.refunded", "orders.refund.requested"], "refunding itself is not announced"
     again = await saga.process(REFUNDED, event(REFUNDED, order))
     assert again.outcome == Outcome.ACK and again.duplicate
 
@@ -150,6 +155,9 @@ async def test_failed_releases_the_hold_and_cancels(sessions: async_sessionmaker
     cancelled = await reload(sessions, order)
     assert cancelled.status == OrderStatus.CANCELLED and cancelled.cancellation_reason == "invalid_token"
     assert inv.released == [order.hold_id] and inv.confirmed == []
+    [cancelled_event] = await outbox(sessions)
+    assert cancelled_event.subject == "orders.order.cancelled"
+    assert cancelled_event.payload["data"]["reason"] == "invalid_token"
 
 
 async def test_inventory_outage_retries_with_nothing_written(sessions: async_sessionmaker[AsyncSession]) -> None:
@@ -191,6 +199,9 @@ async def test_sweeper_expires_lapsed_orders_and_releases_their_holds(
     assert (await reload(sessions, within_grace)).status == OrderStatus.AWAITING_PAYMENT
     assert (await reload(sessions, fresh)).status == OrderStatus.AWAITING_PAYMENT
     assert inv.released == [lapsed.hold_id]
+    [expired_event] = await outbox(sessions)
+    assert expired_event.subject == "orders.order.expired"
+    assert expired_event.payload["data"]["orderId"] == str(lapsed.id)
 
 
 async def test_late_payments_after_expiry(sessions: async_sessionmaker[AsyncSession]) -> None:
