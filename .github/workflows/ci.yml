@@ -205,9 +205,33 @@ jobs:
           uv export --frozen --no-dev --no-emit-project > requirements.lock.txt
           uvx --from pip-audit==2.10.1 pip-audit --strict --disable-pip --requirement requirements.lock.txt
 
+  notifier:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: notifier } }
+    services:
+      mongo:
+        image: mongo:8.0.4
+        ports: ["27017:27017"]
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.hello().isWritablePrimary'"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      MONGO_TEST_URL: mongodb://127.0.0.1:27017/?retryWrites=false&directConnection=true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: notifier/package-lock.json }
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - name: tests (real MongoDB, real WebSockets on loopback)
+        run: npx vitest run --reporter=verbose 2>&1 | tee test.log
+      - name: integration tests must not be skipped in CI
+        run: "! grep -Eq '(↓|skipped)' test.log"
+      - run: npm audit --omit=dev --audit-level=high
+
   e2e:
     runs-on: ubuntu-latest
-    needs: [contracts, gateway, identity, catalog, inventory, orders, payments]
+    needs: [contracts, gateway, identity, catalog, inventory, orders, payments, notifier]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -221,7 +245,7 @@ jobs:
       - name: e2e tests must not be skipped in CI
         run: "! grep -q -- '--- SKIP' e2e/test.log"
       - name: graceful stop
-        run: docker compose stop -t 20 && docker compose logs --no-color gateway catalog auth catalog-sidecar inventory inventory-sidecar orders orders-sidecar payments | grep -E '"(draining|stopped)"'
+        run: docker compose stop -t 20 && docker compose logs --no-color gateway catalog auth catalog-sidecar inventory inventory-sidecar orders orders-sidecar payments notifier notifier-sidecar | grep -E '"(draining|stopped)"'
       - name: logs on failure
         if: failure()
         run: docker compose logs --no-color
