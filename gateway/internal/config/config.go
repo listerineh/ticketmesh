@@ -5,6 +5,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -27,6 +28,22 @@ type Config struct {
 	// DrainDelay keeps serving after readiness flips to failing, so a load
 	// balancer has time to stop sending traffic before connections close.
 	DrainDelay time.Duration
+
+	// RequestTimeout is each request's total budget, forwarded downstream
+	// as X-Request-Deadline. WebSocket upgrades are exempt.
+	RequestTimeout time.Duration
+
+	// Rate limits per client IP; a zero rate disables a class.
+	WriteRate, ReadRate   float64
+	WriteBurst, ReadBurst int
+	// TrustedProxies are the load balancers whose X-Forwarded-For we believe.
+	TrustedProxies []netip.Prefix
+
+	// Circuit breaker per upstream; zero BreakerMinRequests disables it.
+	BreakerWindow       time.Duration
+	BreakerMinRequests  int
+	BreakerFailureRatio float64
+	BreakerOpenFor      time.Duration
 }
 
 // Load reads the configuration through getenv (os.Getenv in production).
@@ -46,6 +63,44 @@ func Load(getenv func(string) string) (Config, error) {
 	errs = append(errs, err)
 	cfg.DrainDelay, err = duration(getenv, "GATEWAY_DRAIN_DELAY", 0)
 	errs = append(errs, err)
+
+	cfg.RequestTimeout, err = duration(getenv, "GATEWAY_REQUEST_TIMEOUT", 10*time.Second)
+	errs = append(errs, err)
+
+	cfg.WriteRate, err = float(getenv, "GATEWAY_RATELIMIT_WRITE_RPS", 10)
+	errs = append(errs, err)
+	cfg.WriteBurst, err = integer(getenv, "GATEWAY_RATELIMIT_WRITE_BURST", 20)
+	errs = append(errs, err)
+	cfg.ReadRate, err = float(getenv, "GATEWAY_RATELIMIT_READ_RPS", 50)
+	errs = append(errs, err)
+	cfg.ReadBurst, err = integer(getenv, "GATEWAY_RATELIMIT_READ_BURST", 100)
+	errs = append(errs, err)
+	for _, raw := range strings.Split(getenv("GATEWAY_TRUSTED_PROXIES"), ",") {
+		if raw = strings.TrimSpace(raw); raw == "" {
+			continue
+		}
+		p, perr := netip.ParsePrefix(raw)
+		if perr != nil {
+			errs = append(errs, fmt.Errorf("GATEWAY_TRUSTED_PROXIES: %q is not a CIDR", raw))
+			continue
+		}
+		cfg.TrustedProxies = append(cfg.TrustedProxies, p.Masked())
+	}
+
+	cfg.BreakerWindow, err = duration(getenv, "GATEWAY_BREAKER_WINDOW", 10*time.Second)
+	errs = append(errs, err)
+	cfg.BreakerMinRequests, err = integer(getenv, "GATEWAY_BREAKER_MIN_REQUESTS", 20)
+	errs = append(errs, err)
+	cfg.BreakerFailureRatio, err = float(getenv, "GATEWAY_BREAKER_FAILURE_RATIO", 0.5)
+	errs = append(errs, err)
+	if cfg.BreakerFailureRatio <= 0 || cfg.BreakerFailureRatio > 1 {
+		errs = append(errs, fmt.Errorf("GATEWAY_BREAKER_FAILURE_RATIO: must be in (0, 1], got %v", cfg.BreakerFailureRatio))
+	}
+	cfg.BreakerOpenFor, err = duration(getenv, "GATEWAY_BREAKER_OPEN_FOR", 5*time.Second)
+	errs = append(errs, err)
+	if cfg.BreakerWindow < 10*time.Millisecond {
+		errs = append(errs, errors.New("GATEWAY_BREAKER_WINDOW: must be at least 10ms"))
+	}
 
 	cfg.MaxBodyBytes = 1 << 20
 	if v := getenv("GATEWAY_MAX_BODY_BYTES"); v != "" {
@@ -105,4 +160,28 @@ func or(v, def string) string {
 		return def
 	}
 	return v
+}
+
+func float(getenv func(string) string, key string, def float64) (float64, error) {
+	v := getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || f < 0 {
+		return 0, fmt.Errorf("%s: must be a non-negative number, got %q", key, v)
+	}
+	return f, nil
+}
+
+func integer(getenv func(string) string, key string, def int) (int, error) {
+	v := getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s: must be a non-negative integer, got %q", key, v)
+	}
+	return n, nil
 }

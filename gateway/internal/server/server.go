@@ -15,10 +15,15 @@ import (
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 
+	"github.com/listerineh/ticketmesh/gateway/internal/breaker"
 	"github.com/listerineh/ticketmesh/gateway/internal/config"
 	"github.com/listerineh/ticketmesh/gateway/internal/middleware"
 	"github.com/listerineh/ticketmesh/gateway/internal/proxy"
+	"github.com/listerineh/ticketmesh/gateway/internal/ratelimit"
 )
 
 // Server is the gateway.
@@ -28,15 +33,38 @@ type Server struct {
 	router   *proxy.Router
 	draining atomic.Bool
 	client   *http.Client
+	writes   *ratelimit.Limiter
+	reads    *ratelimit.Limiter
+	limited  metric.Int64Counter
 }
 
 // New builds a Server from validated configuration.
 func New(cfg config.Config, logger *slog.Logger) *Server {
+	meter := otel.Meter("gateway")
+	limited, _ := meter.Int64Counter("gateway.ratelimit.rejected",
+		metric.WithDescription("requests refused with 429, by class"))
+	transitions, _ := meter.Int64Counter("gateway.breaker.transitions",
+		metric.WithDescription("circuit breaker state changes, by upstream and new state"))
+	const maxKeys = 100_000 // bounds memory: about 100 bytes per tracked IP
 	return &Server{
 		cfg:    cfg,
 		logger: logger,
-		router: proxy.New(cfg.Routes, cfg.UpstreamTimeout, logger),
-		client: &http.Client{Timeout: time.Second},
+		router: proxy.NewWithOptions(cfg.Routes, proxy.Options{
+			UpstreamTimeout: cfg.UpstreamTimeout,
+			Logger:          logger,
+			Breaker: breaker.Config{
+				Window: cfg.BreakerWindow, MinRequests: cfg.BreakerMinRequests,
+				FailureRatio: cfg.BreakerFailureRatio, OpenFor: cfg.BreakerOpenFor,
+			},
+			OnBreakerChange: func(upstream string, _, to breaker.State) {
+				transitions.Add(context.Background(), 1, metric.WithAttributes(
+					attribute.String("ticketmesh.upstream", upstream), attribute.String("state", to.String())))
+			},
+		}),
+		client:  &http.Client{Timeout: time.Second},
+		writes:  ratelimit.New(cfg.WriteRate, cfg.WriteBurst, maxKeys, nil),
+		reads:   ratelimit.New(cfg.ReadRate, cfg.ReadBurst, maxKeys, nil),
+		limited: limited,
 	}
 }
 
@@ -59,6 +87,11 @@ func (s *Server) Handler() http.Handler {
 		middleware.RequestID(),
 		middleware.TraceID(),
 		middleware.AccessLog(s.logger, local),
+		// Cheapest refusal first: an over-budget client costs no upstream work.
+		middleware.RateLimit(s.writes, s.reads, middleware.ClientIP(s.cfg.TrustedProxies), func(class string) {
+			s.limited.Add(context.Background(), 1, metric.WithAttributes(attribute.String("class", class)))
+		}),
+		middleware.Deadline(s.cfg.RequestTimeout, nil),
 		middleware.BodyLimit(s.cfg.MaxBodyBytes),
 	)
 	// The server span wraps everything below it, so the access log and the

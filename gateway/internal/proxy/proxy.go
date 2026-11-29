@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/listerineh/ticketmesh/gateway/internal/apierr"
+	"github.com/listerineh/ticketmesh/gateway/internal/breaker"
 	"github.com/listerineh/ticketmesh/gateway/internal/config"
 )
 
@@ -38,13 +41,36 @@ type Router struct {
 	routes []route
 }
 
-// New builds a Router. Each upstream gets its own transport so one slow
-// service cannot exhaust connections meant for another.
+// Options for NewWithOptions.
+type Options struct {
+	UpstreamTimeout time.Duration
+	// Breaker applies to each upstream separately; zero MinRequests disables it.
+	Breaker breaker.Config
+	// OnBreakerChange is called on every state change of an upstream's breaker.
+	OnBreakerChange func(upstream string, from, to breaker.State)
+	Logger          *slog.Logger
+}
+
+// New builds a Router without circuit breakers.
 func New(routes []config.Route, upstreamTimeout time.Duration, logger *slog.Logger) *Router {
+	return NewWithOptions(routes, Options{UpstreamTimeout: upstreamTimeout, Logger: logger})
+}
+
+// NewWithOptions builds a Router. Each upstream gets its own transport (one
+// slow service cannot exhaust connections meant for another) and its own
+// circuit breaker (one failing service does not trip the others).
+func NewWithOptions(routes []config.Route, opts Options) *Router {
+	logger, upstreamTimeout := opts.Logger, opts.UpstreamTimeout
 	r := &Router{}
 	for _, cr := range routes {
 		target := cr.Upstream
 		name := target.Host
+		cb := breaker.New(opts.Breaker, nil, func(from, to breaker.State) {
+			logger.Warn("circuit breaker", "upstream", name, "from", from.String(), "to", to.String())
+			if opts.OnBreakerChange != nil {
+				opts.OnBreakerChange(name, from, to)
+			}
+		})
 		transport := &http.Transport{
 			Proxy:                 nil,
 			DialContext:           (&net.Dialer{Timeout: 2 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -60,9 +86,15 @@ func New(routes []config.Route, upstreamTimeout time.Duration, logger *slog.Logg
 					pr.Out.Header.Del(h)
 				}
 			},
-			// A client span per upstream call, and traceparent injection.
-			Transport: otelhttp.NewTransport(transport),
+			// The breaker sits outside the instrumented transport: when the
+			// circuit is open no call is made, so no client span either.
+			Transport: &breakerTransport{cb: cb, next: otelhttp.NewTransport(transport)},
 			ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
+				if errors.Is(err, breaker.ErrOpen) {
+					w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(cb.RetryAfter().Seconds())))))
+					apierr.Write(w, req, http.StatusServiceUnavailable, "upstream_circuit_open", "upstream "+name+" is failing; try again shortly")
+					return
+				}
 				status, code := http.StatusBadGateway, "upstream_unavailable"
 				if isTimeout(err) {
 					status, code = http.StatusGatewayTimeout, "upstream_timeout"
@@ -129,4 +161,29 @@ func isTimeout(err error) bool {
 	}
 	var ne net.Error
 	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// breakerTransport asks the upstream's breaker before each call and reports
+// what happened. 5xx, timeouts and connection errors count against the
+// upstream; a client that hung up says nothing about it.
+type breakerTransport struct {
+	cb   *breaker.Breaker
+	next http.RoundTripper
+}
+
+func (t *breakerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	done, err := t.cb.Allow()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := t.next.RoundTrip(req)
+	switch {
+	case err != nil && errors.Is(req.Context().Err(), context.Canceled):
+		done(breaker.Ignored)
+	case err != nil, resp.StatusCode >= http.StatusInternalServerError:
+		done(breaker.Failure)
+	default:
+		done(breaker.Success)
+	}
+	return resp, err
 }
