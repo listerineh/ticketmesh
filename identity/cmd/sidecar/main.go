@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -48,15 +49,30 @@ func run(logger *slog.Logger) error {
 	timeout := env.Duration("SIDECAR_UPSTREAM_TIMEOUT", 5*time.Second)
 	drain := env.Duration("SIDECAR_DRAIN_DELAY", 0)
 	shutdown := env.Duration("SIDECAR_SHUTDOWN_TIMEOUT", 15*time.Second)
-	// Optional second listener for gRPC (h2c), guarding a gRPC upstream with
-	// the same policy and token checks.
+	// gRPC (h2c) upstream, guarded by the same policy and token checks:
+	//   - SIDECAR_GRPC_ADDR set: on a second listener (Compose: :4000 HTTP, :4001 h2c);
+	//   - SIDECAR_GRPC_ADDR empty: on the main listener, which then speaks
+	//     HTTP/1.1 and h2c (Cloud Run gives a service one ingress port).
 	grpcAddr := env.String("SIDECAR_GRPC_ADDR", "")
 	var grpcUpstream *url.URL
-	if grpcAddr != "" {
+	if grpcAddr != "" || env.String("SIDECAR_GRPC_UPSTREAM", "") != "" {
 		grpcUpstream = env.URL("SIDECAR_GRPC_UPSTREAM")
 	}
+	// Google OIDC for routes whose rule is "google" (Pub/Sub push, Cloud
+	// Scheduler). Off unless an audience is configured.
+	googleAudience := env.String("SIDECAR_GOOGLE_AUDIENCE", "")
+	googleInvokers := map[string]bool{}
+	for _, e := range strings.Split(env.String("SIDECAR_GOOGLE_INVOKERS", ""), ",") {
+		if e = strings.TrimSpace(e); e != "" {
+			googleInvokers[e] = true
+		}
+	}
+	googleJWKS := env.String("SIDECAR_GOOGLE_JWKS_URL", sidecar.GoogleJWKSURL)
 	if err := env.Err(); err != nil {
 		return fmt.Errorf("config: %w", err)
+	}
+	if googleAudience != "" && len(googleInvokers) == 0 {
+		return fmt.Errorf("config: SIDECAR_GOOGLE_INVOKERS: required with SIDECAR_GOOGLE_AUDIENCE (the service accounts allowed to call)")
 	}
 	policy, err := sidecar.ParsePolicy(rawPolicy)
 	if err != nil {
@@ -96,6 +112,25 @@ func run(logger *slog.Logger) error {
 	lc := &httpx.Lifecycle{}
 	verifier := token.Verifier{Keys: jwks.Lookup, Issuer: issuer, Audience: audience, Leeway: 30 * time.Second}
 	base := sidecar.Config{Policy: policy, Verifier: verifier, Ready: jwks.Ready, Lifecycle: lc, Timeout: timeout, Logger: logger}
+	if googleAudience != "" {
+		// Google's keys: fetched on first use and refreshed when a token
+		// names an unknown kid (Google rotates them every few days).
+		gkeys := &sidecar.JWKSCache{
+			URL: googleJWKS, Client: &http.Client{Timeout: 3 * time.Second},
+			Interval: time.Hour, MinInterval: 30 * time.Second, Logger: logger,
+		}
+		go func() {
+			if err := gkeys.Refresh(ctx); err != nil {
+				logger.Warn("google jwks: first fetch failed, will retry on demand", "err", err)
+			}
+			gkeys.Run(ctx)
+		}()
+		base.Google = &sidecar.GoogleAuth{
+			Verifier: token.Verifier{Keys: gkeys.Lookup, Audience: googleAudience, Leeway: 30 * time.Second},
+			Invokers: googleInvokers,
+		}
+		logger.Info("google oidc enabled", "audience", googleAudience, "invokers", len(googleInvokers))
+	}
 	opts := httpx.ServeOptions{DrainDelay: drain, ShutdownTimeout: shutdown, Logger: logger}
 
 	httpCfg := base
@@ -104,12 +139,16 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	if grpcAddr == "" {
-		return lc.Serve(ctx, ln, sidecar.New(httpCfg), opts)
-	}
-
 	grpcCfg := base
 	grpcCfg.Upstream, grpcCfg.GRPC = grpcUpstream, true
+	switch {
+	case grpcUpstream == nil:
+		return lc.Serve(ctx, ln, sidecar.New(httpCfg), opts)
+	case grpcAddr == "":
+		one := opts
+		one.Protocols = sidecar.HTTPAndH2C()
+		return lc.Serve(ctx, ln, sidecar.ByProtocol(sidecar.New(httpCfg), sidecar.New(grpcCfg)), one)
+	}
 	gln, err := net.Listen("tcp", grpcAddr)
 	if err != nil {
 		return err

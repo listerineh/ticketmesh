@@ -49,6 +49,8 @@ type Config struct {
 	// the upstream and answers rejections with gRPC status codes, because a
 	// gRPC client cannot read an HTTP 401.
 	GRPC bool
+	// Google verifies routes whose rule is "google"; nil disables them.
+	Google Verifier
 }
 
 // H2COnly is the protocol set for gRPC listeners and transports: HTTP/2 with
@@ -145,6 +147,11 @@ func (s *sidecar) serve(w http.ResponseWriter, r *http.Request) {
 	if rule.Access.Public {
 		span.SetAttributes(attribute.String("ticketmesh.authz.decision", "public"))
 		s.proxy.ServeHTTP(w, r)
+		return
+	}
+	if rule.Access.Google {
+		span.SetAttributes(attribute.String("ticketmesh.authz.decision", "google"))
+		s.google(w, r)
 		return
 	}
 

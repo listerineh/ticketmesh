@@ -11,6 +11,9 @@ import (
 type Access struct {
 	Public bool   // no token needed
 	Role   string // "" means any authenticated caller
+	// Google: a Google-signed OIDC token from an allowed service account
+	// (Pub/Sub push, Cloud Scheduler), not a ticketmesh token.
+	Google bool
 }
 
 // Rule maps a method and path prefix to an access requirement.
@@ -30,7 +33,7 @@ var knownMethods = map[string]bool{
 type Policy struct{ rules []Rule }
 
 // ParsePolicy parses "METHOD /prefix=rule;..." where rule is one of
-// public, authenticated or role:<name>. Example:
+// public, authenticated, role:<name> or google. Example:
 //
 //	GET /v1/events=public;POST /v1/events=role:organizer
 func ParsePolicy(s string) (Policy, error) {
@@ -58,10 +61,12 @@ func ParsePolicy(s string) (Policy, error) {
 		case access == "public":
 			a.Public = true
 		case access == "authenticated":
+		case access == "google":
+			a.Google = true
 		case strings.HasPrefix(access, "role:") && len(access) > len("role:"):
 			a.Role = strings.TrimPrefix(access, "role:")
 		default:
-			return Policy{}, fmt.Errorf("policy %q: rule must be public, authenticated or role:<name>", raw)
+			return Policy{}, fmt.Errorf("policy %q: rule must be public, authenticated, role:<name> or google", raw)
 		}
 		p.rules = append(p.rules, Rule{Method: method, Prefix: strings.TrimSuffix(prefix, "/"), Access: a})
 	}

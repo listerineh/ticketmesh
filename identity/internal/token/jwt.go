@@ -53,6 +53,9 @@ type Claims struct {
 	IssuedAt  int64    `json:"iat"`
 	ID        string   `json:"jti"`
 	Roles     []string `json:"roles"`
+	// Set by Google ID tokens (Pub/Sub push, Cloud Scheduler); never by ours.
+	Email         string `json:"email,omitempty"`
+	EmailVerified bool   `json:"email_verified,omitempty"`
 }
 
 // HasRole reports whether the claims grant role.
