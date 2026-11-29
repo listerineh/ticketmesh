@@ -110,6 +110,9 @@ services:
       AUTH_DRAIN_DELAY: 1s
       # Dev/e2e only: test credentials, also used by e2e/. Never set in a real deployment.
       AUTH_DEV_SEED_ORGANIZER: "organizer@ticketmesh.test:local-organizer-pass"
+      # Dev/e2e only: OAuth client for the orders service (client_credentials).
+      AUTH_DEV_SEED_CLIENTS: "orders:local-orders-client-secret-0001"
+      AUTH_SERVICE_TOKEN_TTL: 5m
     volumes: ["auth-keys:/keys:ro"]
     depends_on:
       auth-keygen: { condition: service_completed_successfully }
