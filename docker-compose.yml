@@ -156,6 +156,45 @@ services:
       timeout: 5s
       retries: 20
 
+  # --- payments -------------------------------------------------------------
+  # No public API, so no sidecar: it only talks to NATS and its own database.
+
+  payments:
+    build: ./payments
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: payments
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+      PAYMENTS_HOST: 127.0.0.1 # health endpoints only, inside the container
+      PAYMENTS_PORT: "8084"
+      PAYMENTS_DATABASE_URL: "postgresql+asyncpg://payments:payments@payments-db:5432/payments"
+      PAYMENTS_NATS_URL: "nats://nats:4222"
+      PAYMENTS_DRAIN_DELAY_S: "1"
+    depends_on:
+      payments-db: { condition: service_healthy }
+      nats: { condition: service_healthy }
+      otel-collector: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8084/healthz', timeout=2).status == 200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    stop_grace_period: 20s
+
+  payments-db:
+    image: postgres:17.6-alpine
+    environment:
+      POSTGRES_USER: payments
+      POSTGRES_PASSWORD: payments
+      POSTGRES_DB: payments
+    volumes: ["payments-db-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payments -d payments"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
   # --- identity -------------------------------------------------------------
 
   auth-keygen:
@@ -342,3 +381,4 @@ volumes:
   auth-db-data:
   inventory-db-data:
   orders-db-data:
+  payments-db-data:
