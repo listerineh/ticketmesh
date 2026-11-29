@@ -1,4 +1,4 @@
-.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it up down e2e logs rotate-keys
+.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it gen-python up down e2e logs rotate-keys
 
 MONGO_IT_IMAGE := mongo:8.0.4
 MONGO_IT_NAME  := ticketmesh-mongo-it
@@ -11,8 +11,10 @@ INV_PG_PORT    := 5434
 NATS_IT_IMAGE  := nats:2.15.2-alpine
 NATS_IT_NAME   := ticketmesh-nats-it
 NATS_IT_PORT   := 4223
+ORD_PG_NAME    := ticketmesh-orders-pg-it
+ORD_PG_PORT    := 5435
 
-test: test-gateway test-identity test-catalog test-inventory
+test: test-gateway test-identity test-catalog test-inventory test-orders
 
 test-gateway:
 	cd gateway && go vet ./... && go test -race -count=1 ./...
@@ -67,6 +69,26 @@ test-inventory-it:
 	cd inventory && INVENTORY_TEST_DATABASE_URL='postgres://inventory:inventory@127.0.0.1:$(INV_PG_PORT)/inventory_test?sslmode=disable' \
 	  INVENTORY_TEST_NATS_URL='nats://127.0.0.1:$(NATS_IT_PORT)' go test -race -count=1 ./...; \
 	  status=$$?; docker rm -f $(INV_PG_NAME) $(NATS_IT_NAME) >/dev/null; exit $$status
+
+# Python gRPC stubs from contracts/proto, with the protoc bundled in the
+# locked grpcio-tools. CI regenerates and fails on any diff.
+gen-python:
+	cd orders && rm -rf gen/ticketmesh && mkdir -p gen && uv run python -m grpc_tools.protoc -I ../contracts/proto \
+	  --python_out=gen --pyi_out=gen --grpc_python_out=gen ../contracts/proto/ticketmesh/inventory/v1/inventory.proto && \
+	  for d in gen/ticketmesh gen/ticketmesh/inventory gen/ticketmesh/inventory/v1; do : > $$d/__init__.py; done
+
+# Lint, types and unit tests (integration skips without ORDERS_TEST_DATABASE_URL).
+test-orders:
+	cd orders && uv run ruff check src tests && uv run ruff format --check src tests && uv run mypy && uv run pytest -q
+
+# Integration tests against a throwaway Postgres on 127.0.0.1:5435.
+test-orders-it:
+	@docker rm -f $(ORD_PG_NAME) >/dev/null 2>&1 || true
+	docker run -d --rm --name $(ORD_PG_NAME) -e POSTGRES_USER=orders -e POSTGRES_PASSWORD=orders -e POSTGRES_DB=orders_test \
+	  -p 127.0.0.1:$(ORD_PG_PORT):5432 $(PG_IT_IMAGE) >/dev/null
+	@for i in $$(seq 1 30); do docker exec $(ORD_PG_NAME) pg_isready -U orders -d orders_test >/dev/null 2>&1 && break; sleep 1; done
+	cd orders && ORDERS_TEST_DATABASE_URL='postgresql+asyncpg://orders:orders@127.0.0.1:$(ORD_PG_PORT)/orders_test' \
+	  uv run pytest -v -rs; status=$$?; docker rm -f $(ORD_PG_NAME) >/dev/null; exit $$status
 
 up:
 	docker compose up -d --build --wait
