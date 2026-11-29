@@ -136,8 +136,8 @@ load:
 	  docker compose logs --no-color --no-log-prefix gateway inventory inventory-sidecar > load/results/services.log 2>&1; \
 	  docker compose -f docker-compose.yml up -d --wait >/dev/null; exit $$status
 
-TF_DIRS    := infra/terraform/bootstrap infra/terraform/prod infra/terraform/modules/network infra/terraform/modules/data
-TF_TESTED  := infra/terraform/modules/network infra/terraform/modules/data
+TF_DIRS    := infra/terraform/bootstrap infra/terraform/prod infra/terraform/modules/network infra/terraform/modules/data infra/terraform/modules/service
+TF_TESTED  := infra/terraform/modules/network infra/terraform/modules/data infra/terraform/modules/service
 
 # Downloads providers (and tflint's bundled ruleset); no backend, no credentials.
 tf-init:
