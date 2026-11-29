@@ -19,7 +19,8 @@ Phase 1 is in progress. It covers:
 ```bash
 make up                 # gateway on http://localhost:8080
 make e2e                # e2e tests through the gateway
-make test               # unit tests; set MONGO_TEST_URL to include catalog integration tests
+make test               # unit tests
+make test-catalog-it    # catalog integration tests on a throwaway MongoDB
 make down
 ```
 
@@ -44,7 +45,8 @@ La fase 1 está en curso. Incluye:
 ```bash
 make up                 # gateway en http://localhost:8080
 make e2e                # tests e2e a través del gateway
-make test               # tests unitarios; define MONGO_TEST_URL para incluir integración del catálogo
+make test               # tests unitarios
+make test-catalog-it    # integración del catálogo con un MongoDB desechable
 make down
 ```
 
