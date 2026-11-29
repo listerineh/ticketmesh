@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
 import nats
 import structlog
 import uvicorn
@@ -23,7 +24,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from payments import db
+from payments import db, pubsub
 from payments.config import Settings, settings
 from payments.consumer import Runner
 from payments.outbox import JetStreamPublisher, Relay, ensure_stream
@@ -52,6 +53,8 @@ class State:
     engine: AsyncEngine | None = None
     relay: Relay | None = None
     nc: Any = None
+    processor: Processor | None = None
+    http: httpx.AsyncClient | None = None
 
 
 def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
@@ -61,26 +64,54 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         st.engine = db.engine(cfg.database_url)
         sessions = db.sessions(st.engine)
-        st.nc = await nats.connect(cfg.nats_url, name="payments", max_reconnect_attempts=-1)
-        js = st.nc.jetstream()
-        await ensure_stream(js)
-        st.relay = Relay(sessions, JetStreamPublisher(js), idle_s=cfg.relay_interval_s)
-        st.tasks.append(asyncio.create_task(st.relay.run(), name="outbox-relay"))
-        st.runner = Runner(js, Processor(sessions, SimulatedProvider()))
-        st.tasks.append(asyncio.create_task(st.runner.run(), name="consumer"))
-        log.info("started")
+        st.processor = Processor(sessions, SimulatedProvider())
+        if cfg.bus == "pubsub":
+            # Scale to zero: no connection, no loops. Pub/Sub pushes, the
+            # scheduler ticks, and the relay drains inline (pubsub.py).
+            assert cfg.pubsub_project
+            st.http = httpx.AsyncClient()
+            publisher = pubsub.PubSubPublisher(st.http, cfg.pubsub_project, emulator_host=cfg.pubsub_emulator_host)
+            st.relay = Relay(sessions, publisher)
+        else:
+            st.nc = await nats.connect(cfg.nats_url, name="payments", max_reconnect_attempts=-1)
+            js = st.nc.jetstream()
+            await ensure_stream(js)
+            st.relay = Relay(sessions, JetStreamPublisher(js), idle_s=cfg.relay_interval_s)
+            st.tasks.append(asyncio.create_task(st.relay.run(), name="outbox-relay"))
+            st.runner = Runner(js, st.processor)
+            st.tasks.append(asyncio.create_task(st.runner.run(), name="consumer"))
+        log.info("started", bus=cfg.bus)
         try:
             yield
         finally:
             # In-flight requests are done by now; drain the background work.
-            st.runner.stop()
+            if st.runner is not None:
+                st.runner.stop()
             st.relay.stop()
             await asyncio.gather(*st.tasks, return_exceptions=True)
-            await st.nc.drain()
+            if st.nc is not None:
+                await st.nc.drain()
+            if st.http is not None:
+                await st.http.aclose()
             await st.engine.dispose()
             log.info("stopped")
 
     app = FastAPI(title="ticketmesh payments", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    if cfg.bus == "pubsub":
+
+        async def process(subject: str, data: bytes, *, attempt: int = 1) -> Any:
+            assert st.processor is not None
+            return await st.processor.process(subject, data, attempt=attempt)
+
+        async def drain_outbox() -> int:
+            assert st.relay is not None
+            return await pubsub.drain(st.relay.run_once)
+
+        async def tick() -> dict[str, int]:
+            return {"published": await drain_outbox()}
+
+        app.include_router(pubsub.router(process, tick=tick, after_ack=drain_outbox))
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -97,12 +128,13 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
                 await asyncio.wait_for(conn.execute(text("SELECT 1")), timeout=1)
         except Exception:
             problems.append("database")
-        if st.nc is None or not st.nc.is_connected:
-            problems.append("nats")
-        if st.relay is None or not st.relay.running:
-            problems.append("outbox relay")
-        if st.runner is None or not st.runner.running:
-            problems.append("consumer")
+        if cfg.bus == "nats":
+            if st.nc is None or not st.nc.is_connected:
+                problems.append("nats")
+            if st.relay is None or not st.relay.running:
+                problems.append("outbox relay")
+            if st.runner is None or not st.runner.running:
+                problems.append("consumer")
         if problems:
             return JSONResponse({"status": "unavailable", "errors": problems}, status_code=503)
         return JSONResponse({"status": "ok"})

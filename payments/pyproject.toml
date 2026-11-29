@@ -5,6 +5,7 @@ description = "ticketmesh payments service: idempotent charges and refunds with 
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi",
+    "httpx",
     "uvicorn[standard]",
     "sqlalchemy[asyncio]>=2.0",
     "asyncpg",
