@@ -17,7 +17,7 @@ services:
       GATEWAY_ADDR: ":8080"
       # catalog:4000 is the catalog's sidecar; the catalog itself listens on
       # loopback only and cannot be reached from the gateway.
-      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/inventory=http://inventory:4000,/v1/orders=http://orders:4000,/v1/auth=http://auth:8081,/.well-known=http://auth:8081"
+      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/inventory=http://inventory:4000,/v1/orders=http://orders:4000,/v1/notifications=http://notifier:4000,/v1/auth=http://auth:8081,/.well-known=http://auth:8081"
       GATEWAY_UPSTREAM_TIMEOUT: 5s
       GATEWAY_DRAIN_DELAY: 1s
     ports: ["8080:8080"]
@@ -194,6 +194,61 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+
+  # --- notifier -------------------------------------------------------------
+
+  notifier:
+    build: ./notifier
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: notifier
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+      # Same MongoDB server, its own database: no collection is shared.
+      MONGO_URL: "mongodb://mongo:27017/?retryWrites=false&directConnection=true"
+      MONGO_DB: notifier
+      NATS_URL: "nats://nats:4222"
+      NOTIFIER_HOST: 127.0.0.1 # only its sidecar reaches it
+      NOTIFIER_PORT: "3001"
+      NOTIFIER_DRAIN_DELAY_MS: "1000"
+    depends_on:
+      mongo: { condition: service_healthy }
+      nats: { condition: service_healthy }
+      otel-collector: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:3001/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 20s
+
+  notifier-sidecar:
+    build: ./identity
+    entrypoint: ["/sidecar"]
+    network_mode: "service:notifier"
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: notifier-sidecar
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
+      SIDECAR_ADDR: ":4000"
+      SIDECAR_UPSTREAM: "http://127.0.0.1:3001"
+      SIDECAR_JWKS_URL: "http://auth:8081/.well-known/jwks.json"
+      SIDECAR_ISSUER: "http://auth:8081"
+      SIDECAR_AUDIENCE: ticketmesh
+      # The WebSocket upgrade is public at the sidecar: browsers cannot send
+      # Authorization on it, so the single-use ticket is the credential and
+      # the notifier checks it before upgrading.
+      SIDECAR_POLICY: "POST /v1/notifications/ws-ticket=role:buyer;GET /v1/notifications/ws=public;GET /v1/notifications=role:buyer"
+      SIDECAR_DRAIN_DELAY: 1s
+    depends_on:
+      notifier: { condition: service_healthy }
+      auth: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "/sidecar", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 20s
 
   # --- identity -------------------------------------------------------------
 

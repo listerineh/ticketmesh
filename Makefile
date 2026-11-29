@@ -1,8 +1,10 @@
-.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it test-payments test-payments-it gen-python up down e2e logs rotate-keys
+.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it test-payments test-payments-it test-notifier test-notifier-it gen-python up down e2e logs rotate-keys
 
 MONGO_IT_IMAGE := mongo:8.0.4
 MONGO_IT_NAME  := ticketmesh-mongo-it
 MONGO_IT_PORT  := 27018
+NOT_MONGO_NAME := ticketmesh-notifier-mongo-it
+NOT_MONGO_PORT := 27019
 PG_IT_IMAGE    := postgres:17.6-alpine
 PG_IT_NAME     := ticketmesh-pg-it
 PG_IT_PORT     := 5433
@@ -16,7 +18,7 @@ ORD_PG_PORT    := 5435
 PAY_PG_NAME    := ticketmesh-payments-pg-it
 PAY_PG_PORT    := 5436
 
-test: test-gateway test-identity test-catalog test-inventory test-orders test-payments
+test: test-gateway test-identity test-catalog test-inventory test-orders test-payments test-notifier
 
 test-gateway:
 	cd gateway && go vet ./... && go test -race -count=1 ./...
@@ -103,6 +105,18 @@ test-payments-it:
 	@for i in $$(seq 1 30); do docker exec $(PAY_PG_NAME) pg_isready -U payments -d payments_test >/dev/null 2>&1 && break; sleep 1; done
 	cd payments && PAYMENTS_TEST_DATABASE_URL='postgresql+asyncpg://payments:payments@127.0.0.1:$(PAY_PG_PORT)/payments_test' \
 	  uv run pytest -v -rs; status=$$?; docker rm -f $(PAY_PG_NAME) >/dev/null; exit $$status
+
+test-notifier:
+	cd notifier && npm run typecheck && npx vitest run
+
+# Integration tests against a throwaway MongoDB on 127.0.0.1:27019 (no
+# transactions needed: each notification is one atomic insert).
+test-notifier-it:
+	@docker rm -f $(NOT_MONGO_NAME) >/dev/null 2>&1 || true
+	docker run -d --rm --name $(NOT_MONGO_NAME) -p 127.0.0.1:$(NOT_MONGO_PORT):27017 $(MONGO_IT_IMAGE) >/dev/null
+	@for i in $$(seq 1 30); do docker exec $(NOT_MONGO_NAME) mongosh --quiet --eval 'db.hello().isWritablePrimary' 2>/dev/null | grep -q true && break; sleep 1; done
+	cd notifier && MONGO_TEST_URL='mongodb://127.0.0.1:$(NOT_MONGO_PORT)/?retryWrites=false&directConnection=true' npx vitest run; \
+	  status=$$?; docker rm -f $(NOT_MONGO_NAME) >/dev/null; exit $$status
 
 up:
 	docker compose up -d --build --wait
