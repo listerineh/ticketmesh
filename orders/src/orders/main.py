@@ -29,6 +29,7 @@ from orders import db
 from orders.api import install_error_handlers, router
 from orders.config import Settings, settings
 from orders.consumer import Runner
+from orders.deadline import DeadlineMiddleware
 from orders.inventory import GrpcInventory
 from orders.outbox import JetStreamPublisher, Relay, ensure_stream
 from orders.saga import ExpirySweeper, PaymentSaga
@@ -101,6 +102,7 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
 
     app = FastAPI(title="ticketmesh orders", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     install_error_handlers(app)
+    app.add_middleware(DeadlineMiddleware)
 
     def service() -> OrderService:
         assert st.service is not None

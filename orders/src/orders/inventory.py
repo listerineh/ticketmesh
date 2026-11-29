@@ -10,6 +10,7 @@ import grpc
 from google.rpc import error_details_pb2, status_pb2
 from ticketmesh.inventory.v1 import inventory_pb2, inventory_pb2_grpc
 
+from orders import deadline
 from orders.errors import (
     DependencyUnavailableError,
     EventNotFoundError,
@@ -138,10 +139,14 @@ class GrpcInventory:
         """One authenticated call. Transient codes become
         DependencyUnavailableError; any other error is re-raised for the
         caller to interpret."""
+        # The gateway's deadline caps ours: no point waiting past the client.
+        timeout = deadline.budget(self._deadline)
+        if timeout <= 0:
+            raise DependencyUnavailableError(f"inventory {method}: request deadline already passed")
         token = await self._tokens.get()
         try:
             return await getattr(self._stub, method)(
-                request, timeout=self._deadline, metadata=(("authorization", f"Bearer {token}"),)
+                request, timeout=timeout, metadata=(("authorization", f"Bearer {token}"),)
             )
         except grpc.aio.AioRpcError as err:
             code = err.code()
