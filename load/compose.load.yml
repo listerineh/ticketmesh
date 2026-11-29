@@ -1,0 +1,10 @@
+# Load-test override: `make load` stacks it on docker-compose.yml.
+#
+# k6 sends everything from one container, i.e. one client IP; with the
+# per-IP rate limit on it would measure the limiter, not the hold path.
+# Everything else (sidecars, breaker, deadlines) stays as in production.
+services:
+  gateway:
+    environment:
+      GATEWAY_RATELIMIT_WRITE_RPS: "0"
+      GATEWAY_RATELIMIT_READ_RPS: "0"

@@ -1,6 +1,8 @@
-.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it test-payments test-payments-it test-notifier test-notifier-it gen-python up down e2e logs rotate-keys
+SHELL := /bin/bash
+.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it test-payments test-payments-it test-notifier test-notifier-it gen-python up down e2e load logs rotate-keys
 
 MONGO_IT_IMAGE := mongo:8.0.4
+K6_IMAGE       := grafana/k6:1.8.2
 MONGO_IT_NAME  := ticketmesh-mongo-it
 MONGO_IT_PORT  := 27018
 NOT_MONGO_NAME := ticketmesh-notifier-mongo-it
@@ -117,6 +119,22 @@ test-notifier-it:
 	@for i in $$(seq 1 30); do docker exec $(NOT_MONGO_NAME) mongosh --quiet --eval 'db.hello().isWritablePrimary' 2>/dev/null | grep -q true && break; sleep 1; done
 	cd notifier && MONGO_TEST_URL='mongodb://127.0.0.1:$(NOT_MONGO_PORT)/?retryWrites=false&directConnection=true' npx vitest run; \
 	  status=$$?; docker rm -f $(NOT_MONGO_NAME) >/dev/null; exit $$status
+
+# Load test of the seat-hold path (load/holds.js). Starts the stack with the
+# per-IP rate limit off (load/compose.load.yml), runs k6 inside the Compose
+# network and writes load/results/. A `docker stats` snapshot is taken at
+# 130 s, while the ramp is near its peak, to show which container saturates.
+# The services' logs are saved before the stack is restored: restoring
+# recreates the gateway, and its logs go with it.
+load:
+	docker compose -f docker-compose.yml -f load/compose.load.yml up -d --build --wait
+	@mkdir -p load/results
+	@(sleep 130; docker stats --no-stream --format '{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}' > load/results/stats-at-130s.txt) &
+	docker run --rm -i --network ticketmesh_default -v "$(CURDIR)/load:/load" -e BASE_URL=http://gateway:8080 \
+	  $(K6_IMAGE) run --summary-export=/load/results/summary.json /load/holds.js 2>&1 | tee load/results/k6.txt; \
+	  status=$${PIPESTATUS[0]}; \
+	  docker compose logs --no-color --no-log-prefix gateway inventory inventory-sidecar > load/results/services.log 2>&1; \
+	  docker compose -f docker-compose.yml up -d --wait >/dev/null; exit $$status
 
 up:
 	docker compose up -d --build --wait
