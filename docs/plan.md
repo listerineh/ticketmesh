@@ -5,7 +5,7 @@ Each phase is a thin vertical slice: it runs end to end in `docker compose`, has
 | # | Slice | Builds | Tests that prove it | Done when |
 |---|---|---|---|---|
 | 0 | Foundations | Repo layout, Conventional Commits (commitlint hook + CI job), CI skeleton, spec/architecture/plan, ADR 0001 | commitlint rejects a bad message | docs reviewed, CI green |
-| 1 | **Gateway + catalog** | **Gateway (Go):**<br>• route table from env<br>• reverse proxy<br>• request ID<br>• timeouts, body limit<br>• JSON logs, `/healthz` `/readyz`<br>• graceful shutdown<br><br>**Catalog (Node/TS, Fastify, Mongo):** create/list/get events with seat-map layout; Compose; multi-stage non-root images | **Unit:**<br>• gateway routing<br>• catalog validation<br><br>**Integration:** catalog ↔ real Mongo (Testcontainers)<br><br>**E2E:** create and read an event through the gateway in Compose | `make e2e` green locally and in CI |
+| 1 | **Gateway + catalog** | **Gateway (Go):**<br>• route table from env<br>• reverse proxy<br>• request ID<br>• timeouts, body limit<br>• JSON logs, `/healthz` `/readyz`<br>• graceful shutdown<br><br>**Catalog (Node/TS, Fastify, Mongo):** create/list/get events with seat-map layout; Compose; multi-stage non-root images | **Unit:**<br>• gateway routing<br>• catalog validation<br><br>**Integration:** catalog ↔ real Mongo (`MONGO_TEST_URL`)<br><br>**E2E:** create and read an event through the gateway in Compose | `make e2e` green locally and in CI |
 | 2 | Observability baseline | OTel SDK in gateway + catalog; Collector, Jaeger, Prometheus, Grafana in Compose; `trace_id` in logs; RED metrics | E2E asserts one trace spans gateway → catalog (Jaeger API) | trace visible, metrics scraped |
 | 3 | Auth + sidecar | Auth service (Go, Postgres): users, login, RS256 JWT, JWKS, OIDC discovery, key rotation. Sidecar in front of catalog; `POST /events` needs `organizer` | **Unit:** token validation table (expired, wrong aud/iss, unknown kid, alg=none)<br><br>**Integration:** auth ↔ Postgres<br><br>**E2E:** 401 / 403 / 201 | catalog reachable only via sidecar |
 | 4 | First async flow | NATS JetStream in Compose; catalog outbox (Mongo) + relay; inventory (Go, Postgres) consumes `catalog.event.published` with an inbox and materialises seats; `contracts/events` JSON Schemas | **Contract:** producer and consumer validate against the schemas<br><br>**Integration:** a duplicate delivery produces a single effect<br><br>**E2E:** publish → seats exist | redelivery is harmless |
@@ -29,6 +29,6 @@ Each phase is a thin vertical slice: it runs end to end in `docker compose`, has
 3. `docker-compose.yml`: gateway, catalog and mongo with healthchecks. Only the gateway publishes a port.
 4. Tests:
    - gateway unit tests (`httptest` upstreams);
-   - catalog unit tests (vitest) and integration tests (`@testcontainers/mongodb`);
+   - catalog unit tests (vitest) and integration tests against a real Mongo given by `MONGO_TEST_URL`;
    - `e2e/` Go tests against `GATEWAY_URL`.
 5. CI: per-service jobs, plus an e2e job that runs `docker compose up --wait` and then the e2e tests.

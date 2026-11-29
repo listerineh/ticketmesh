@@ -70,7 +70,7 @@ How the sidecar sits next to its service:
 |---|---|---|
 | Unit | Pure logic: routing, state machines, validation | Each service, no I/O |
 | Contract | Event JSON Schemas (producer output and consumer input both validated against `contracts/`), `buf breaking` on the proto | Each service plus CI |
-| Integration | Service against real Postgres / Mongo / Redis / NATS via Testcontainers. Fails in CI if skipped | Each service |
+| Integration | Service against real Postgres / Mongo / Redis / NATS, found through `*_TEST_URL` env vars (CI service containers locally or in CI). Skipped when unset; the CI job fails if any is skipped | Each service |
 | E2E | The whole stack in Compose, driven through the gateway only | `e2e/` (Go test module) |
 | Load | k6 against the hold path. Results only in `verified-facts.md` | `load/` |
 
