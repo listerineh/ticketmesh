@@ -3,6 +3,7 @@ import { MongoClient } from 'mongodb';
 import { buildApp } from './app.js';
 import { loadConfig } from './config.js';
 import { NatsPublisher } from './nats.js';
+import { PubSubPublisher, drain } from './pubsub.js';
 import { MongoOutboxStore, Relay } from './outbox.js';
 import { MongoEventsRepo } from './repo.js';
 import { shutdownTelemetry } from './telemetry.js';
@@ -17,21 +18,26 @@ await repo.ensureIndexes();
 const outbox = new MongoOutboxStore(db);
 await outbox.ensureIndexes();
 
-const nats = await NatsPublisher.connect(cfg.NATS_URL);
+// NATS locally; on Cloud Run (scale to zero) Pub/Sub, with no relay loop:
+// the outbox is drained after each publish and by the scheduler's tick.
+const pubsub = cfg.CATALOG_BUS === 'pubsub';
+const nats = pubsub ? undefined : await NatsPublisher.connect(cfg.NATS_URL!);
+const publisher = nats ?? new PubSubPublisher(cfg.PUBSUB_PROJECT!, { emulatorHost: cfg.PUBSUB_EMULATOR_HOST });
 
 const { app, startDraining } = buildApp({
   repo,
   // Ready only when both the database and the broker answer.
   ping: async () => {
     await repo.ping();
-    await nats.ping();
+    await nats?.ping();
   },
   logger: { level: cfg.LOG_LEVEL, base: { service: 'catalog' } },
-  onPublished: () => relay.notify(),
+  onPublished: () => (pubsub ? drain(() => relay.runOnce()) : relay.notify()),
+  ...(pubsub ? { tick: async () => ({ published: await drain(() => relay.runOnce()) }) } : {}),
 });
 
-const relay = new Relay({ store: outbox, publisher: nats, logger: app.log });
-relay.start();
+const relay = new Relay({ store: outbox, publisher, logger: app.log });
+if (!pubsub) relay.start();
 
 await app.listen({ host: cfg.CATALOG_HOST, port: cfg.CATALOG_PORT });
 
@@ -52,7 +58,7 @@ async function shutdown(signal: string): Promise<void> {
   // gets its outbox row sent before we disconnect. Rows left over are sent by
   // any replica after the lease expires.
   await relay.stop();
-  await nats.close();
+  await nats?.close();
   await mongo.close();
   app.log.info('stopped');
   await shutdownTelemetry(); // last, so the shutdown logs and spans are flushed

@@ -3,6 +3,7 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, 
 import { context, propagation } from '@opentelemetry/api';
 import { ZodError } from 'zod';
 import { ConflictError, EventCreate, ForbiddenError, InvalidCursorError, ListQuery, NotFoundError } from './domain.js';
+import { registerTick } from './pubsub.js';
 import type { EventsRepo } from './repo.js';
 
 export interface AppDeps {
@@ -11,8 +12,11 @@ export interface AppDeps {
   ping: () => Promise<void>;
   logger?: FastifyServerOptions['logger'];
   bodyLimit?: number;
-  /** Called after a publish commits, to wake the outbox relay right away. */
-  onPublished?: () => void;
+  /** Called after a publish commits: wakes the relay (NATS), or publishes
+   * the outbox before answering (Pub/Sub on Cloud Run, nothing runs after). */
+  onPublished?: () => void | Promise<unknown>;
+  /** Pub/Sub mode: periodic work for POST /internal/tick. */
+  tick?: () => Promise<Record<string, number>>;
 }
 
 export interface App {
@@ -97,11 +101,18 @@ export function buildApp(deps: AppDeps): App {
     const carrier: Record<string, string> = {};
     propagation.inject(context.active(), carrier);
     const ev = await deps.repo.publish(req.params.id, userId, carrier.traceparent);
-    deps.onPublished?.();
+    try {
+      await deps.onPublished?.();
+    } catch (err) {
+      // The publish is committed; the outbox row waits for the next tick.
+      req.log.error({ err }, 'outbox drain after publish failed');
+    }
     return ev;
   });
 
   app.get('/v1/events', async (req) => deps.repo.list(ListQuery.parse(req.query)));
+
+  if (deps.tick) registerTick(app, deps.tick);
 
   app.get<{ Params: { id: string } }>('/v1/events/:id', async (req, reply) => {
     const ev = await deps.repo.get(req.params.id);
