@@ -12,7 +12,7 @@ A distributed ticketing backend for **flash sales**: thousands of buyers compete
 
 It is a learning and portfolio project, built from scratch one thin vertical slice at a time. The gateway, the auth service and sidecar, events and sagas, and the observability pipeline are all built here, without frameworks that hide how they work. Every phase runs end to end in Docker Compose and ships with tests against real dependencies.
 
-> **Status:** phases 0–4 of 10 are done: gateway, catalog, observability, auth, and the first asynchronous flow over NATS JetStream. See the [roadmap](#roadmap).
+> **Status:** phases 0–5 of 10 are done: gateway, catalog, observability, auth, the first asynchronous flow over NATS JetStream, and seat holds with a tested no-oversell guarantee. See the [roadmap](#roadmap).
 
 ## Architecture
 
@@ -45,7 +45,7 @@ flowchart LR
         inv[inventory<br/><sub>Go · 127.0.0.1:8082</sub>]
         isc -->|loopback| inv
     end
-    invdb[(Postgres<br/><sub>seats + inbox</sub>)]
+    invdb[(Postgres<br/><sub>seats, holds, inbox</sub>)]
     inv --- invdb
 
     subgraph planned[Planned]
@@ -151,6 +151,20 @@ sequenceDiagram
     Note over I: contract violation → dlq.inventory.* (no retries)<br/>transient error → retry with backoff, DLQ after 5 attempts
 ```
 
+### Holding seats without overselling
+
+A buyer *holds* seats for 10 minutes while paying. One Postgres transaction makes the hold all-or-nothing. It locks the seats in a fixed order, so two buyers cannot deadlock, and takes them with one conditional `UPDATE` that only matches available seats or lapsed holds. A retry with the same `Idempotency-Key` returns the same hold. [ADR 0005](docs/adr/0005-seat-holds-in-postgres.md) explains why there is no Redis here yet.
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> available: event published
+    available --> held: POST /v1/inventory/holds (all or nothing)
+    held --> available: DELETE hold · TTL lapses (reclaimable at once, swept later)
+    held --> sold: Confirm after payment (phase 7, only if the hold still owns every seat)
+    sold --> [*]
+```
+
 ## What is in it
 
 | Component | Language | Store | Responsibilities | Status |
@@ -159,7 +173,7 @@ sequenceDiagram
 | [`identity`](identity/) · auth | Go | Postgres | Registration, argon2id passwords, RS256 tokens, JWKS, OIDC discovery, key rotation | done |
 | [`identity`](identity/) · sidecar | Go | JWKS cache | Default-deny route policy, token and role checks, trusted identity headers | done |
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | MongoDB API | Events and seat-map layouts, keyset pagination. Publish writes to a transactional outbox, and a relay sends it to NATS. | done |
-| [`inventory`](inventory/) | Go | Postgres (+ Redis in phase 5) | Materialises seats from `catalog.event.published` (inbox, DLQ). Seat availability API. Holds and gRPC come in phase 5. | done (holds: phase 5) |
+| [`inventory`](inventory/) | Go | Postgres | Materialises seats from `catalog.event.published` (inbox, DLQ). Availability API. Seat holds: atomic, idempotent, TTL, swept. gRPC comes in phase 6. | done |
 | orders | Python · FastAPI | Postgres | Orders with `Idempotency-Key`, saga orchestrator | phase 6–7 |
 | payments | Python · FastAPI | Postgres | Simulated provider with failure injection | phase 7 |
 | notifier | Node · TypeScript | MongoDB API | Real-time ticket notifications over WebSocket | phase 8 |
@@ -177,6 +191,10 @@ sequenceDiagram
   - a foreign key claiming our `kid`;
   - spoofed `X-User-*` headers;
   - user enumeration through login timing.
+- **No overselling, proven by tests.**
+  - 200 concurrent buyers on one seat → exactly 1 hold.
+  - 50 buyers on overlapping seat sets → no seat in two holds and no deadlock, checked by an invariant query.
+  - 20 real buyers through the gateway → one 201, nineteen 409s.
 - **At-least-once delivery, exactly-once effects.**
   - Transactional outbox in the producer.
   - Two dedup layers: JetStream `Nats-Msg-Id`, and a consumer inbox written in the same transaction as the effect.
@@ -265,8 +283,8 @@ docs/         spec, architecture, plan, ADRs, verified facts
 | 2 | Observability: OpenTelemetry, Jaeger, Prometheus, Grafana | ✅ |
 | 3 | Auth service + sidecar: RS256 JWT, JWKS, key rotation | ✅ |
 | 4 | NATS JetStream, catalog outbox, idempotent inventory consumer | ✅ |
-| 5 | Seat holds: Redis + Postgres, gRPC, oversell proof | 🚧 next |
-| 6 | Orders (FastAPI) with idempotency keys | ⏳ |
+| 5 | Seat holds in Postgres, oversell proof | ✅ |
+| 6 | Orders (FastAPI) with idempotency keys, gRPC holds, service tokens | 🚧 next |
 | 7 | Payments + saga with compensations | ⏳ |
 | 8 | Notifier (WebSocket), rate limiting, circuit breaker, load tests | ⏳ |
 | 9 | Terraform for GCP, plan-only in CI | ⏳ |
@@ -282,7 +300,8 @@ Full plan: [docs/plan.md](docs/plan.md).
   - [0001](docs/adr/0001-document-store-mongodb-api-on-firestore.md) MongoDB API on Firestore, chosen on cost;
   - [0003](docs/adr/0003-observability-backends-at-zero-cost.md) observability at zero cost;
   - [0002](docs/adr/0002-message-broker-nats-jetstream.md) NATS JetStream, and where it runs on GCP;
-  - [0004](docs/adr/0004-auth-tokens-and-sidecar.md) access tokens and the sidecar.
+  - [0004](docs/adr/0004-auth-tokens-and-sidecar.md) access tokens and the sidecar;
+  - [0005](docs/adr/0005-seat-holds-in-postgres.md) seat holds in Postgres, Redis only if load tests justify it.
 - [Verified facts](docs/verified-facts.md): measured results only
 
 ## License

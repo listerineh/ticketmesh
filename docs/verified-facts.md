@@ -31,7 +31,7 @@ Only numbers produced by a command in this repo go here, with date, machine and 
 
 - 2026-11-29, darwin/arm64, Docker Desktop, `nats:2.15.2-alpine` (JetStream), `mongo:8.0.4` as a single-node replica set, `postgres:17.6-alpine`: phase 4 `make down && make e2e` brought 18 containers to healthy and passed 13 e2e tests (24 cases). New in this phase:
   - publishing an event through the gateway materialised all 40 seats in inventory over JetStream;
-  - in this single run the seats were readable 22 ms after the publish response. That is one observation, not a latency benchmark;
+  - in this single run the seats were readable 22 ms after the publish response. That is one observation, not a latency benchmark. **Correction (2026-11-29):** later runs logged 5 ms and 1.011 s. The test polls every 1 s, so this number only says whether the first poll already saw the seats; it does not measure pipeline latency. A real measurement belongs to the phase 8 load test;
   - one trace contains the catalog `catalog.event.published publish` (producer) span and the inventory `catalog.event.published process` (consumer) span;
   - a second publish → 409; a buyer publishing → 403.
 - 2026-11-29, `make test-catalog-it` (`mongo:8.0.4` replica set): 46 of 46 catalog tests passed, none skipped. The 5 outbox integration tests prove:
@@ -43,6 +43,21 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   - the same `Nats-Msg-Id` published twice → 1 message in the stream;
   - the same message delivered twice, and 10 times concurrently → 30 seats, applied once;
   - a contract-violating message → dead-lettered with its reason, without blocking the valid one.
+
+- 2026-11-29, GitHub Actions `ubuntu-latest`, commit `d9815d5`: CI passed all 5 jobs. The `inventory` job runs `go test -v` and fails on any `--- SKIP`, so the JetStream integration test (dedup, inbox, DLQ) ran against real NATS and Postgres there.
+- 2026-11-29, darwin/arm64, Docker Desktop: phase 5 `make down && make e2e` passed 15 e2e tests (30 cases) through the gateway. New in this phase:
+  - **No oversell, end to end:** 20 registered buyers, each with their own token, raced for one seat through gateway → sidecar → inventory → Postgres. The result was exactly one 201 and nineteen 409s, and the summary showed 1 held and 39 available;
+  - a retry with the same `Idempotency-Key` → 200 with `Idempotent-Replayed: true`, same hold;
+  - another buyer's GET or DELETE of the hold → 404;
+  - the 409 lists exactly the taken seat;
+  - release (204) frees the seats;
+  - an anonymous caller → 401; an organizer → 403.
+- 2026-11-29, `make test-inventory-it` (`postgres:17.6-alpine`): the hold integration suite passed with `-race`. The run did not use `-v`; CI's skip check confirms. It covers:
+  - 200 concurrent buyers on one seat → exactly 1 hold and 199 `ErrSeatsUnavailable`;
+  - 50 buyers on random overlapping 3-seat sets out of 20 → no error other than unavailable (so no deadlock), and the invariant query finds no seat in two active holds;
+  - 10 concurrent retries with one key → 1 hold row;
+  - a lapsed hold's seat is reclaimable before any sweep, and the lapsed hold can then no longer be confirmed;
+  - the sweep frees only expired holds.
 
 ## Facts about the code (not performance claims)
 
