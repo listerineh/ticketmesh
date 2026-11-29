@@ -13,7 +13,11 @@ Only numbers produced by a command in this repo go here, with date, machine and 
 ## Facts about the code (not performance claims)
 
 - 2026-11-28, Go 1.27.4, darwin/arm64: the gateway unit suite passes with `-race`. It covers config, routing, proxy errors, middleware, readiness, and graceful shutdown with an in-flight request.
-- 2026-11-28, Node 22.13.1: catalog typecheck is clean and 22 unit tests pass. The 4 integration tests against real MongoDB have not run locally yet; they run in CI (`MONGO_TEST_URL`).
+- 2026-11-29, Node 22.13.1, darwin/arm64, `mongo:8.0.4` in Docker Desktop: `make test-catalog-it` passed all 26 catalog tests, 4 of them integration against real MongoDB, with none skipped. Those 4 prove:
+  - BSON dates round-trip;
+  - 10 concurrent creates with one slug give exactly 1 success and 9 `ConflictError`;
+  - keyset pagination covers ties on `startsAt`;
+  - the status query uses the `status_startsAt` index.
 
 ## Pending runs
 
