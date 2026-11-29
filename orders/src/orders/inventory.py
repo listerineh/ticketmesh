@@ -1,0 +1,113 @@
+"""Inventory gRPC client: the orders side of
+contracts/proto/ticketmesh/inventory/v1/inventory.proto."""
+
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Protocol
+
+import grpc
+from google.rpc import error_details_pb2, status_pb2
+from ticketmesh.inventory.v1 import inventory_pb2, inventory_pb2_grpc
+
+from orders.errors import (
+    DependencyUnavailableError,
+    EventNotFoundError,
+    IdempotencyKeyReusedError,
+    SeatsUnavailableError,
+)
+from orders.tokens import ServiceTokenProvider
+
+
+@dataclass(frozen=True)
+class HeldSeats:
+    hold_id: uuid.UUID
+    seat_ids: list[str]
+    total_cents: int
+    currency: str
+    expires_at: datetime
+    replayed: bool
+
+
+class Inventory(Protocol):
+    async def hold_seats(
+        self, *, event_id: uuid.UUID, buyer_id: str, seat_ids: list[str], idempotency_key: str
+    ) -> HeldSeats: ...
+
+
+# Codes that mean "try again later" rather than "this request is wrong".
+_TRANSIENT = {
+    grpc.StatusCode.UNAVAILABLE,
+    grpc.StatusCode.DEADLINE_EXCEEDED,
+    grpc.StatusCode.RESOURCE_EXHAUSTED,
+    grpc.StatusCode.ABORTED,
+}
+
+
+def unavailable_seats(err: grpc.aio.AioRpcError) -> list[str]:
+    """Reads the PreconditionFailure the server attaches to FAILED_PRECONDITION
+    (google.rpc error model, carried in the grpc-status-details-bin trailer)."""
+    for key, value in err.trailing_metadata() or ():
+        if key == "grpc-status-details-bin" and isinstance(value, bytes):
+            status = status_pb2.Status.FromString(value)
+            seats: list[str] = []
+            for detail in status.details:
+                if detail.Is(error_details_pb2.PreconditionFailure.DESCRIPTOR):
+                    pf = error_details_pb2.PreconditionFailure()
+                    detail.Unpack(pf)
+                    seats += [v.subject for v in pf.violations if v.type == "SEAT_UNAVAILABLE"]
+            return seats
+    return []
+
+
+class GrpcInventory:
+    def __init__(self, channel: grpc.aio.Channel, tokens: ServiceTokenProvider, deadline_s: float) -> None:
+        self._stub = inventory_pb2_grpc.InventoryServiceStub(channel)  # type: ignore[no-untyped-call]  # generated code
+        self._tokens = tokens
+        self._deadline = deadline_s
+
+    async def hold_seats(
+        self, *, event_id: uuid.UUID, buyer_id: str, seat_ids: list[str], idempotency_key: str
+    ) -> HeldSeats:
+        request = inventory_pb2.HoldSeatsRequest(
+            event_id=str(event_id), buyer_id=buyer_id, seat_ids=seat_ids, idempotency_key=idempotency_key
+        )
+        resp = await self._call(request, seat_ids, retry_auth=True)
+        hold = resp.hold
+        return HeldSeats(
+            hold_id=uuid.UUID(hold.hold_id),
+            seat_ids=[s.seat_id for s in hold.seats],
+            total_cents=hold.total_cents,
+            currency=hold.currency,
+            expires_at=hold.expires_at.ToDatetime(tzinfo=UTC),
+            replayed=resp.replayed,
+        )
+
+    async def _call(
+        self, request: inventory_pb2.HoldSeatsRequest, seat_ids: list[str], *, retry_auth: bool
+    ) -> inventory_pb2.HoldSeatsResponse:
+        token = await self._tokens.get()
+        try:
+            resp: inventory_pb2.HoldSeatsResponse = await self._stub.HoldSeats(
+                request, timeout=self._deadline, metadata=(("authorization", f"Bearer {token}"),)
+            )
+            return resp
+        except grpc.aio.AioRpcError as err:
+            code = err.code()
+            if code == grpc.StatusCode.UNAUTHENTICATED and retry_auth:
+                # A cached token can be rejected after a key rotation: fetch a
+                # fresh one and try exactly once more.
+                self._tokens.invalidate()
+                return await self._call(request, seat_ids, retry_auth=False)
+            if code == grpc.StatusCode.FAILED_PRECONDITION:
+                raise SeatsUnavailableError(unavailable_seats(err) or seat_ids) from err
+            if code == grpc.StatusCode.NOT_FOUND:
+                raise EventNotFoundError(err.details() or "event not found") from err
+            if code == grpc.StatusCode.ALREADY_EXISTS:
+                raise IdempotencyKeyReusedError(err.details() or "idempotency key reused") from err
+            if code in _TRANSIENT:
+                raise DependencyUnavailableError(f"inventory: {code.name}") from err
+            # A freshly issued token rejected again, PERMISSION_DENIED,
+            # INVALID_ARGUMENT, INTERNAL: misconfiguration or bugs. Fail
+            # loudly instead of telling clients a retry might help.
+            raise RuntimeError(f"inventory HoldSeats failed: {code.name}: {err.details()}") from err

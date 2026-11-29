@@ -1,0 +1,63 @@
+"""SQLAlchemy 2 typed models. The schema itself is owned by Alembic
+(migrations/); these classes map onto it."""
+
+import uuid
+from datetime import datetime
+from enum import StrEnum
+from typing import Any
+
+from sqlalchemy import BigInteger, DateTime, Index, Text, UniqueConstraint, func, text
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class OrderStatus(StrEnum):
+    # Created, seats not yet held. A crash here is recovered by the client
+    # retrying with the same Idempotency-Key.
+    PENDING = "pending"
+    # Seats held in inventory; waiting for payment (phase 7).
+    AWAITING_PAYMENT = "awaiting_payment"
+    # Seats unavailable or event not on sale. Terminal.
+    REJECTED = "rejected"
+
+
+class Order(Base):
+    __tablename__ = "orders"
+    __table_args__ = (UniqueConstraint("buyer_id", "idempotency_key", name="orders_buyer_idempotency_key"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    buyer_id: Mapped[str] = mapped_column(Text)
+    idempotency_key: Mapped[str] = mapped_column(Text)
+    request_hash: Mapped[str] = mapped_column(Text)
+    event_id: Mapped[uuid.UUID]
+    seat_ids: Mapped[list[str]] = mapped_column(ARRAY(Text))
+    status: Mapped[str] = mapped_column(Text, default=OrderStatus.PENDING)
+    hold_id: Mapped[uuid.UUID | None]
+    total_cents: Mapped[int | None] = mapped_column(BigInteger)
+    currency: Mapped[str | None] = mapped_column(Text)
+    hold_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    rejection_reason: Mapped[str | None] = mapped_column(Text)
+    unavailable_seats: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class OutboxMessage(Base):
+    """Transactional outbox: written in the same transaction as the order
+    change, published to NATS afterwards by the relay."""
+
+    __tablename__ = "outbox"
+    __table_args__ = (Index("outbox_unpublished", "created_at", postgresql_where=text("published_at IS NULL")),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)  # = CloudEvents id = Nats-Msg-Id
+    subject: Mapped[str] = mapped_column(Text)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    traceparent: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

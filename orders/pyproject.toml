@@ -1,0 +1,79 @@
+[project]
+name = "ticketmesh-orders"
+version = "0.1.0"
+description = "ticketmesh orders service: idempotent order placement over gRPC seat holds"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi",
+    "uvicorn[standard]",
+    "sqlalchemy[asyncio]>=2.0",
+    "asyncpg",
+    "alembic",
+    "pydantic>=2",
+    "pydantic-settings",
+    "structlog",
+    "httpx",
+    "grpcio",
+    "grpcio-status",
+    "protobuf",
+    "nats-py",
+    "opentelemetry-api",
+    "opentelemetry-sdk",
+    "opentelemetry-exporter-otlp-proto-http",
+    "opentelemetry-instrumentation-fastapi",
+    "opentelemetry-instrumentation-grpc",
+    "opentelemetry-instrumentation-httpx",
+    "opentelemetry-instrumentation-asyncpg",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "ruff",
+    "mypy",
+    "grpcio-tools",
+    "jsonschema",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+# gen/ holds the generated gRPC stubs (package "ticketmesh"), committed and
+# checked for staleness in CI.
+packages = ["src/orders", "gen/ticketmesh"]
+
+[tool.uv]
+# Supply-chain hygiene: only resolve releases at least ~2 weeks old.
+exclude-newer = "2026-11-15T00:00:00Z"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+pythonpath = ["src", "gen"]
+markers = ["wire: uses real loopback sockets (gRPC server in-process); runs locally and in CI"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["gen"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "S", "RUF"]
+ignore = ["S101"]  # assert is how pytest works
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = ["src", "gen"]
+packages = ["orders"]
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["ticketmesh.*", "grpc.*", "grpc_status.*", "google.rpc.*", "nats.*"]
+ignore_missing_imports = true
+ignore_errors = true

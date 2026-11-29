@@ -1,0 +1,197 @@
+"""Order placement and the outbox relay against a real Postgres.
+
+Needs ORDERS_TEST_DATABASE_URL (postgresql+asyncpg://...). CI sets it and
+fails the job if these tests skip."""
+
+import asyncio
+import os
+import uuid
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from orders import db
+from orders.errors import DependencyUnavailableError, IdempotencyKeyReusedError, SeatsUnavailableError
+from orders.inventory import HeldSeats
+from orders.models import Order, OrderStatus, OutboxMessage
+from orders.outbox import Relay
+from orders.service import REJECTED_SEATS, OrderService, PlaceOrder
+
+URL = os.environ.get("ORDERS_TEST_DATABASE_URL")
+pytestmark = pytest.mark.skipif(not URL, reason="ORDERS_TEST_DATABASE_URL not set")
+
+EVENT = uuid.UUID("7c9e6679-7425-40de-944b-e07fc1f90ae7")
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class FakeInventory:
+    """Behaves like inventory: idempotent on idempotency_key."""
+
+    def __init__(self) -> None:
+        self.mode = "ok"
+        self.calls: list[str] = []
+        self.holds: dict[str, uuid.UUID] = {}
+
+    async def hold_seats(
+        self, *, event_id: uuid.UUID, buyer_id: str, seat_ids: list[str], idempotency_key: str
+    ) -> HeldSeats:
+        self.calls.append(idempotency_key)
+        await asyncio.sleep(0.01)  # let concurrent callers interleave
+        if self.mode == "down":
+            raise DependencyUnavailableError("inventory: UNAVAILABLE")
+        if self.mode == "taken":
+            raise SeatsUnavailableError([seat_ids[-1]])
+        hold_id = self.holds.setdefault(idempotency_key, uuid.uuid4())
+        return HeldSeats(
+            hold_id=hold_id,
+            seat_ids=seat_ids,
+            total_cents=5000 * len(seat_ids),
+            currency="USD",
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+            replayed=len(self.calls) > 1,
+        )
+
+
+@pytest.fixture
+async def sessions() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    assert URL
+    engine = db.engine(URL)
+    async with engine.begin() as conn:
+        await conn.execute(text("DROP TABLE IF EXISTS orders, outbox, alembic_version"))
+    cfg = Config(str(ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(ROOT / "migrations"))
+    cfg.attributes["url"] = URL
+    # Alembic's env.py runs its own event loop; keep it off ours.
+    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await asyncio.to_thread(command.upgrade, cfg, "head")  # idempotent: second run is a no-op
+    yield db.sessions(engine)
+    await engine.dispose()
+
+
+def req(key: str = "checkout-0001", seats: list[str] | None = None) -> PlaceOrder:
+    return PlaceOrder(
+        buyer_id="buyer-1", idempotency_key=key, event_id=EVENT, seat_ids=seats or ["main-A-1", "main-A-2"]
+    )
+
+
+async def count(sessions: async_sessionmaker[AsyncSession], model: type[Order] | type[OutboxMessage]) -> int:
+    async with sessions() as s:
+        return int((await s.execute(select(func.count()).select_from(model))).scalar_one())
+
+
+async def test_place_then_replay(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv = FakeInventory()
+    svc = OrderService(sessions, inv)
+    first = await svc.place(req())
+    assert first.created and first.order.status == OrderStatus.AWAITING_PAYMENT
+    assert first.order.total_cents == 10000 and first.order.currency == "USD"
+    assert inv.calls == [f"order-{first.order.id}"]
+
+    again = await svc.place(req())
+    assert not again.created and again.order.id == first.order.id
+    assert len(inv.calls) == 1, "a finished order must not call inventory again"
+    assert await count(sessions, Order) == 1
+    assert await count(sessions, OutboxMessage) == 1
+
+    async with sessions() as s:
+        msg = (await s.execute(select(OutboxMessage))).scalar_one()
+    assert msg.subject == "orders.order.placed" and msg.payload["data"]["orderId"] == str(first.order.id)
+
+
+async def test_fifty_concurrent_identical_requests_make_one_order(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv = FakeInventory()
+    svc = OrderService(sessions, inv)
+    results = await asyncio.gather(*(svc.place(req("double-click-1")) for _ in range(50)))
+
+    ids = {r.order.id for r in results}
+    assert len(ids) == 1, f"50 identical requests produced {len(ids)} orders"
+    assert sum(r.created for r in results) == 1
+    assert {r.order.status for r in results} == {OrderStatus.AWAITING_PAYMENT}
+    assert await count(sessions, Order) == 1
+    assert await count(sessions, OutboxMessage) == 1, "the event must be emitted exactly once"
+    # Every inventory call, however many raced, used the same derived key.
+    assert set(inv.calls) == {f"order-{ids.pop()}"}
+
+
+async def test_same_key_different_request_is_rejected(sessions: async_sessionmaker[AsyncSession]) -> None:
+    svc = OrderService(sessions, FakeInventory())
+    await svc.place(req("reused-key-1"))
+    with pytest.raises(IdempotencyKeyReusedError):
+        await svc.place(req("reused-key-1", seats=["main-B-9"]))
+
+
+async def test_unavailable_seats_reject_the_order_once(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv = FakeInventory()
+    inv.mode = "taken"
+    svc = OrderService(sessions, inv)
+    placed = await svc.place(req("taken-1"))
+    assert placed.order.status == OrderStatus.REJECTED
+    assert placed.order.rejection_reason == REJECTED_SEATS and placed.order.unavailable_seats == ["main-A-2"]
+
+    inv.mode = "ok"  # even if seats free up, the same key returns the same rejection
+    again = await svc.place(req("taken-1"))
+    assert again.order.id == placed.order.id and again.order.status == OrderStatus.REJECTED
+    assert len(inv.calls) == 1
+    assert await count(sessions, OutboxMessage) == 0
+
+
+async def test_retry_after_inventory_outage_resumes_the_same_order(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv = FakeInventory()
+    inv.mode = "down"
+    svc = OrderService(sessions, inv)
+    with pytest.raises(DependencyUnavailableError):
+        await svc.place(req("outage-1"))
+    async with sessions() as s:
+        pending = (await s.execute(select(Order))).scalar_one()
+    assert pending.status == OrderStatus.PENDING
+
+    inv.mode = "ok"
+    resumed = await svc.place(req("outage-1"))
+    assert resumed.order.id == pending.id and resumed.order.status == OrderStatus.AWAITING_PAYMENT
+    assert inv.calls == [f"order-{pending.id}"] * 2, "the retry must reuse the same hold key"
+    assert await count(sessions, Order) == 1
+
+
+class FakePublisher:
+    def __init__(self, fail: bool = False) -> None:
+        self.fail = fail
+        self.sent: list[str] = []
+
+    async def publish(self, subject: str, payload: bytes, *, msg_id: str, headers: dict[str, str]) -> None:
+        await asyncio.sleep(0.001)
+        if self.fail:
+            raise ConnectionError("nats down")
+        self.sent.append(msg_id)
+
+
+async def seed_outbox(sessions: async_sessionmaker[AsyncSession], n: int) -> None:
+    async with sessions.begin() as s:
+        for _ in range(n):
+            s.add(OutboxMessage(id=uuid.uuid4(), subject="orders.order.placed", payload={"x": 1}))
+
+
+async def test_two_relays_publish_each_message_once(sessions: async_sessionmaker[AsyncSession]) -> None:
+    await seed_outbox(sessions, 40)
+    pub = FakePublisher()
+    a, b = Relay(sessions, pub, batch_size=7), Relay(sessions, pub, batch_size=7)
+    while sum(await asyncio.gather(a.run_once(), b.run_once())):
+        pass
+    assert len(pub.sent) == 40 and len(set(pub.sent)) == 40
+    async with sessions() as s:
+        left = (await s.execute(select(func.count()).where(OutboxMessage.published_at.is_(None)))).scalar_one()
+    assert left == 0
+
+
+async def test_failed_publish_leaves_the_row_for_retry(sessions: async_sessionmaker[AsyncSession]) -> None:
+    await seed_outbox(sessions, 1)
+    with pytest.raises(ConnectionError):
+        await Relay(sessions, FakePublisher(fail=True)).run_once()
+    pub = FakePublisher()
+    assert await Relay(sessions, pub).run_once() == 1
+    assert len(pub.sent) == 1
