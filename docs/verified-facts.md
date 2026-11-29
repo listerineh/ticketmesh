@@ -59,6 +59,8 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   - a lapsed hold's seat is reclaimable before any sweep, and the lapsed hold can then no longer be confirmed;
   - the sweep frees only expired holds.
 
+- 2026-11-29, darwin/arm64, Docker Desktop: phase 6a `make down && make e2e` passed 16 e2e tests. New: the `client_credentials` grant through the gateway (HTTP Basic) issues a token with `sub=svc:orders`, `roles=["service"]` and `expires_in=300`; a wrong secret → 401 `invalid_client`. `make test-identity-it` passed, including the clients table (upsert, secret rotation, id check constraint) and 2 migrations applied exactly once across 5 concurrent migrators.
+
 ## Facts about the code (not performance claims)
 
 - 2026-11-28, Go 1.27.4, darwin/arm64: the gateway unit suite passes with `-race`. It covers config, routing, proxy errors, middleware, readiness, and graceful shutdown with an in-flight request.
