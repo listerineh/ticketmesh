@@ -21,10 +21,15 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
+	inventoryv1 "github.com/listerineh/ticketmesh/inventory/gen/ticketmesh/inventory/v1"
 	"github.com/listerineh/ticketmesh/inventory/internal/api"
 	"github.com/listerineh/ticketmesh/inventory/internal/consumer"
 	"github.com/listerineh/ticketmesh/inventory/internal/envconf"
+	"github.com/listerineh/ticketmesh/inventory/internal/grpcapi"
 	"github.com/listerineh/ticketmesh/inventory/internal/httpx"
 	"github.com/listerineh/ticketmesh/inventory/internal/store"
 	"github.com/listerineh/ticketmesh/inventory/internal/telemetry"
@@ -50,6 +55,7 @@ func run(logger *slog.Logger) error {
 	shutdown := env.Duration("INVENTORY_SHUTDOWN_TIMEOUT", 15*time.Second)
 	holdTTL := env.Duration("INVENTORY_HOLD_TTL", 10*time.Minute)
 	sweepEvery := env.Duration("INVENTORY_SWEEP_INTERVAL", 15*time.Second)
+	grpcAddr := env.String("INVENTORY_GRPC_ADDR", ":9090")
 	if err := env.Err(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -105,10 +111,37 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	grpcLn, err := net.Listen("tcp", grpcAddr)
+	if err != nil {
+		return err
+	}
+	grpcSrv := grpc.NewServer(grpc.UnaryInterceptor(grpcapi.Interceptor(logger)))
+	inventoryv1.RegisterInventoryServiceServer(grpcSrv, &grpcapi.Server{Store: st, HoldTTL: holdTTL})
+	// The standard gRPC health service, for probes and clients that use it.
+	healthSrv := health.NewServer()
+	healthpb.RegisterHealthServer(grpcSrv, healthSrv)
 
 	var wg sync.WaitGroup
-	errs := make(chan error, 3)
-	wg.Add(3)
+	errs := make(chan error, 4)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		logger.Info("grpc listening", "addr", grpcLn.Addr().String())
+		go func() {
+			<-ctx.Done()
+			healthSrv.Shutdown() // NOT_SERVING first, like readyz
+			stopped := make(chan struct{})
+			go func() { grpcSrv.GracefulStop(); close(stopped) }()
+			select {
+			case <-stopped:
+			case <-time.After(shutdown):
+				grpcSrv.Stop()
+			}
+		}()
+		if err := grpcSrv.Serve(grpcLn); err != nil {
+			errs <- fmt.Errorf("grpc: %w", err)
+		}
+	}()
 	go func() {
 		defer wg.Done()
 		sweep(ctx, st, sweepEvery, logger)

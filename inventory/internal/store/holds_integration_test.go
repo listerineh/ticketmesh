@@ -166,9 +166,12 @@ func TestIdempotentRetry(t *testing.T) {
 	if err != nil || replayed {
 		t.Fatalf("first: %v replayed=%v", err, replayed)
 	}
+	if first.Currency != "USD" || first.TotalCents != 5000 || len(first.Seats) != 1 || first.Seats[0].PriceCents != 5000 {
+		t.Fatalf("pricing: %+v", first)
+	}
 	again, replayed, err := s.PlaceHold(ctx, req(ev, "ana", "same-key", ids[0]), t0.Add(time.Second))
-	if err != nil || !replayed || again.ID != first.ID {
-		t.Fatalf("retry: %v replayed=%v id=%s want %s", err, replayed, again.ID, first.ID)
+	if err != nil || !replayed || again.ID != first.ID || again.TotalCents != first.TotalCents {
+		t.Fatalf("retry: %v replayed=%v %+v want %+v", err, replayed, again, first)
 	}
 	if _, _, err := s.PlaceHold(ctx, req(ev, "ana", "same-key", ids[1]), t0); !errors.Is(err, ErrIdempotencyReuse) {
 		t.Fatalf("same key, different seats: %v", err)

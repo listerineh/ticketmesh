@@ -44,12 +44,53 @@ type HoldRequest struct {
 // Hold is a reservation. Status is computed at read time: a "held" hold past
 // its expiry is reported as "expired" even before the sweeper runs.
 type Hold struct {
-	ID        string    `json:"holdId"`
-	EventID   string    `json:"eventId"`
-	BuyerID   string    `json:"-"`
-	SeatIDs   []string  `json:"seatIds"`
-	Status    string    `json:"status"`
-	ExpiresAt time.Time `json:"expiresAt"`
+	ID         string     `json:"holdId"`
+	EventID    string     `json:"eventId"`
+	BuyerID    string     `json:"-"`
+	SeatIDs    []string   `json:"seatIds"`
+	Status     string     `json:"status"`
+	ExpiresAt  time.Time  `json:"expiresAt"`
+	Seats      []HeldSeat `json:"seats"`
+	Currency   string     `json:"currency"`
+	TotalCents int64      `json:"totalCents"`
+}
+
+// HeldSeat is one seat of a hold with its price.
+type HeldSeat struct {
+	ID         string `json:"seatId"`
+	PriceCents int64  `json:"priceCents"`
+}
+
+type querier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// fillPricing adds each seat's price, the event currency and the total.
+// Seat prices never change after materialisation, so this is safe to read
+// outside the hold's transaction.
+func fillPricing(ctx context.Context, q querier, h *Hold) error {
+	if err := q.QueryRow(ctx, `SELECT currency FROM event_inventory WHERE event_id = $1`, h.EventID).Scan(&h.Currency); err != nil {
+		return err
+	}
+	rows, err := q.Query(ctx,
+		`SELECT seat_id, price_cents FROM seats WHERE event_id = $1 AND seat_id = ANY($2) ORDER BY seat_id`, h.EventID, h.SeatIDs)
+	if err != nil {
+		return err
+	}
+	h.Seats, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (HeldSeat, error) {
+		var hs HeldSeat
+		err := r.Scan(&hs.ID, &hs.PriceCents)
+		return hs, err
+	})
+	if err != nil {
+		return err
+	}
+	h.TotalCents = 0
+	for _, hs := range h.Seats {
+		h.TotalCents += hs.PriceCents
+	}
+	return nil
 }
 
 func requestHash(r HoldRequest) string {
@@ -106,6 +147,9 @@ func (s *Store) PlaceHold(ctx context.Context, r HoldRequest, now time.Time) (h 
 		if prevHash != hash {
 			return Hold{}, false, ErrIdempotencyReuse
 		}
+		if err := fillPricing(ctx, tx, &prev); err != nil {
+			return Hold{}, false, err
+		}
 		return prev, true, tx.Commit(ctx)
 	}
 
@@ -145,6 +189,9 @@ func (s *Store) PlaceHold(ctx context.Context, r HoldRequest, now time.Time) (h 
 		// so the buyer may retry the same key once seats free up.
 		return Hold{}, false, &UnavailableError{Seats: missing}
 	}
+	if err := fillPricing(ctx, tx, &h); err != nil {
+		return Hold{}, false, err
+	}
 	return h, false, tx.Commit(ctx)
 }
 
@@ -179,8 +226,11 @@ func (s *Store) GetHold(ctx context.Context, id, buyerID string, now time.Time) 
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Hold{}, ErrHoldNotFound
 	}
+	if err != nil {
+		return Hold{}, err
+	}
 	h.Status = effectiveStatus(h.Status, h.ExpiresAt, now)
-	return h, err
+	return h, fillPricing(ctx, s.pool, &h)
 }
 
 // ReleaseHold gives an active hold's seats back. Releasing twice, or after
