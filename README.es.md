@@ -15,7 +15,7 @@ Backend distribuido de venta de entradas para **flash sales**: miles de comprado
 
 Es un proyecto de aprendizaje y portfolio, construido desde cero en slices verticales delgados. El gateway, el servicio de auth y su sidecar, los eventos y las sagas y el pipeline de observabilidad se construyen aquí, sin frameworks que escondan cómo funcionan. Cada fase corre de punta a punta en Docker Compose y trae tests contra dependencias reales.
 
-> **Estado:** fases 0 a 7 de 10 listas: gateway, catálogo, observabilidad, auth, el primer flujo asíncrono sobre NATS JetStream, holds de asientos con la no sobreventa probada por tests, órdenes idempotentes por gRPC con identidad de servicio y una saga de pagos con compensaciones. Ver el [roadmap](#roadmap).
+> **Estado:** fases 0 a 8 de 10 listas: gateway, catálogo, observabilidad, auth, el primer flujo asíncrono sobre NATS JetStream, holds de asientos con la no sobreventa probada por tests, órdenes idempotentes por gRPC con identidad de servicio, una saga de pagos con compensaciones, notificaciones en vivo por WebSocket y un gateway con rate limiting, circuit breakers y deadlines, probado con k6. Lo siguiente: Terraform para GCP. Ver el [roadmap](#roadmap).
 
 ## Arquitectura
 
@@ -24,7 +24,7 @@ flowchart LR
     client([Cliente])
 
     subgraph edge[Borde]
-        gw[gateway<br/><sub>Go</sub>]
+        gw[gateway<br/><sub>Go · rate limit · breakers · deadlines</sub>]
     end
 
     subgraph identity[Identidad]
@@ -38,7 +38,7 @@ flowchart LR
         cat[catalog<br/><sub>Node/TS · 127.0.0.1:3000</sub>]
         sc -->|loopback| cat
     end
-    mongo[(API de MongoDB<br/><sub>events + outbox</sub>)]
+    mongo[(API de MongoDB<br/><sub>catalog: eventos + outbox<br/>notifier: notificaciones, tickets</sub>)]
     cat --- mongo
 
     subgraph orderspod[orders · mismo namespace de red]
@@ -65,9 +65,12 @@ flowchart LR
     psp[[proveedor simulado<br/><sub>según paymentToken</sub>]]
     pay -.- psp
 
-    subgraph planned[Planificado]
-        notif[notifier<br/><sub>Node/TS · WebSocket</sub>]
+    subgraph notifierpod[notifier · namespace de red compartido]
+        nsc[sidecar<br/><sub>Go · :4000</sub>]
+        notif[notifier<br/><sub>Node/TS · WebSocket · 127.0.0.1:3001</sub>]
+        nsc -->|loopback| notif
     end
+    notif --- mongo
 
     subgraph obs[Observabilidad]
         otel[OTel Collector]
@@ -82,8 +85,9 @@ flowchart LR
     gw -->|/v1/events| sc
     gw -->|/v1/inventory| isc
     gw -->|/v1/orders| osc
+    gw -->|/v1/notifications · WebSocket| nsc
     gw -->|/v1/auth, /.well-known| auth
-    sc & isc & osc -.->|JWKS, en caché| auth
+    sc & isc & osc & nsc -.->|JWKS, en caché| auth
     ord -.->|client_credentials| auth
 
     ord ==>|gRPC sobre h2c · token de servicio| isc
@@ -93,15 +97,12 @@ flowchart LR
     nats ==>|orders.order.placed · orders.refund.requested| pay
     pay ==>|relay del outbox| nats
     nats ==>|payments.payment.*| ord
-    nats -.-> notif
+    nats ==>|orders.order.paid · cancelled · expired · refunded| notif
 
-    gw & sc & cat & auth & inv & ord & pay -.->|OTLP| otel
-
-    classDef plannedNode stroke-dasharray: 5 5,opacity:0.7
-    class notif plannedNode
+    gw & sc & cat & auth & inv & ord & pay & notif -.->|OTLP| otel
 ```
 
-Las flechas gruesas son el flujo asíncrono; las cajas y flechas punteadas son fases planificadas. [docs/architecture.md](docs/architecture.md) explica cada componente, y los ADRs explican por qué.
+Las flechas gruesas son el flujo asíncrono. [docs/architecture.md](docs/architecture.md) explica cada componente, y los ADRs explican por qué.
 
 ### Una request de punta a punta
 
@@ -274,18 +275,90 @@ stateDiagram-v2
     rejected --> [*]
 ```
 
+### Avisarle al comprador: notificaciones por WebSocket
+
+Cada estado final de una orden es un evento. El notifier lo guarda una sola vez (el `_id` de la notificación es el id del evento) y lo reparte por NATS core, así que la réplica que tenga el socket del comprador es la que lo empuja. Los navegadores no pueden mandar `Authorization` en el upgrade de un WebSocket, así que primero una petición autenticada cambia el token por un **ticket de un solo uso que dura 30 segundos**, y el JWT nunca aparece en una URL. El [ADR 0008](docs/adr/0008-notifier-and-gateway-resilience.md) tiene los detalles.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor B as Comprador
+    participant G as gateway
+    participant S as sidecar del notifier
+    participant N as notifier
+    participant M as MongoDB
+    participant Q as NATS
+
+    B->>G: POST /v1/notifications/ws-ticket + Bearer token
+    G->>S: reenvía
+    Note over S: role:buyer, JWT verificado
+    S->>N: X-User-Id
+    N->>M: guarda sha256(ticket), vence en 30 s
+    N-->>B: 201 {ticket}
+    B->>G: GET /v1/notifications/ws?ticket=… (Upgrade: websocket)
+    G->>S: reenvía (los upgrades no tienen deadline)
+    Note over S: ruta pública: el ticket es la credencial
+    S->>N: petición de upgrade
+    N->>M: findOneAndDelete(ticket, sin vencer)
+    alt falta, venció o ya se usó
+        N-->>B: 401, sin upgrade
+    else válido
+        N-->>B: 101 Switching Protocols, luego {"type":"ready"}
+    end
+    Q->>N: orders.order.paid (consumidor durable, inbox = _id)
+    N->>M: inserta la notificación una vez
+    N-)Q: notifier.live.<comprador> (reparto por NATS core)
+    Q-)N: todas las réplicas lo reciben
+    N-->>B: {"type":"notification","notification":{"kind":"paid",…}}
+```
+
+### Aguantar una venta flash
+
+El gateway rechaza lo que no puede atender antes de que cueste algo más abajo. Después deja de mandar tráfico a un servicio que está fallando y le da a cada petición un deadline que el resto del camino respeta.
+
+```mermaid
+flowchart LR
+    req([petición]) --> rl{rate limit<br/><sub>token bucket por IP<br/>escrituras estricto, lecturas holgado</sub>}
+    rl -->|sin presupuesto| r429[429 + Retry-After]
+    rl -->|ok| dl[deadline<br/><sub>X-Request-Deadline = ahora + 10 s</sub>]
+    dl --> cb{circuit breaker<br/><sub>por upstream</sub>}
+    cb -->|abierto| r503[503 al instante + Retry-After]
+    cb -->|cerrado o prueba| sc[sidecar<br/><sub>504 si el deadline ya pasó</sub>]
+    sc --> svc[servicio<br/><sub>orders: timeout gRPC = mín 2 s, lo que queda</sub>]
+```
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> cerrado
+    cerrado --> abierto: ≥ 50% de ≥ 20 llamadas fallaron en 10 s (5xx, timeout, conexión)
+    abierto --> semiabierto: a los 5 s
+    semiabierto --> cerrado: la única prueba sale bien
+    semiabierto --> abierto: la prueba falla
+```
+
+**Medido con k6** (`make load`, una laptop, rate limit apagado y todo lo demás como en producción):
+
+| Escenario | Resultado |
+|---|---|
+| Venta flash: 500 compradores a la vez sobre 100 asientos | exactamente 100 holds, 400 conflictos y nada más |
+| 200 holds/s durante 60 s | p99 del hold **3,59 ms**, 0 errores |
+| Rampa hasta 600 holds/s | sostenida, 0 peticiones fallidas de 109.497 |
+
+A unos 400 holds/s el contenedor más ocupado era el sidecar verificando JWTs (26% de CPU), no Postgres (21%). Por eso, según el [ADR 0005](docs/adr/0005-seat-holds-in-postgres.md), **no hay Redis** delante de los holds.
+
 ## Qué contiene
 
 | Componente | Lenguaje | Store | Responsabilidades | Estado |
 |---|---|---|---|---|
-| [`gateway`](gateway/) | Go (stdlib) | ninguno | Ruteo por prefijo, request IDs, timeouts, límite de body, readiness que agrega la de los upstreams, drain ordenado. Inicia sus propias trazas como raíz pública. | listo |
+| [`gateway`](gateway/) | Go (stdlib) | ninguno | Ruteo por prefijo, request IDs, límite de body, readiness que agrega la de los upstreams, drain ordenado; rate limit por IP, un circuit breaker por upstream y deadlines por petición. Inicia sus propias trazas como raíz pública. | listo |
 | [`identity`](identity/) · auth | Go | Postgres | Registro, contraseñas argon2id, tokens RS256, JWKS, discovery OIDC, rotación de llaves | listo |
 | [`identity`](identity/) · sidecar | Go | caché de JWKS | Política por ruta que niega por defecto, verificación de token y rol, headers de identidad confiables | listo |
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | API de MongoDB | Eventos y layout del mapa de asientos, paginación por cursor. Publicar escribe en un outbox transaccional, y un relay lo envía a NATS. | listo |
 | [`inventory`](inventory/) | Go | Postgres | Crea los asientos a partir de `catalog.event.published` (inbox, DLQ). API de disponibilidad. Holds de asientos: atómicos, idempotentes, con TTL y barrido. gRPC `Hold/Confirm/Release/Get` para servicios. | listo |
 | [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Colocación idempotente de órdenes (`Idempotency-Key`) sobre holds por gRPC, token de servicio, outbox → NATS. La saga de pagos: confirmar, liberar, reembolsar, expirar. | listo |
 | [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Cobros y reembolsos a partir de eventos de órdenes, idempotentes por orden y por pago. Proveedor simulado elegido por token, con fallos transitorios. | listo |
-| notifier | Node · TypeScript | API de MongoDB | Notificaciones de tickets en tiempo real por WebSocket | fase 8 |
+| [`notifier`](notifier/) | Node 22 · TypeScript · Fastify | API de MongoDB | El resultado de cada orden al comprador por WebSocket (ticket de un solo uso), API de historial, reparto entre réplicas por NATS core. | listo |
 
 ## Prácticas de ingeniería
 
@@ -313,6 +386,9 @@ stateDiagram-v2
   - Orders aplica cada evento de pago en una transacción con la fila de la orden bloqueada: 20 entregas simultáneas confirman una vez, y el barrido de expiración (`SKIP LOCKED`) nunca compite con un pago.
   - El dinero cobrado por asientos perdidos se reembolsa con `orders.refund.requested`.
   - El e2e cubre aprobado, rechazado, sin token y proveedor inestable ([ADR 0007](docs/adr/0007-payment-saga-by-events.md)).
+- **Aguantar la carga.**
+  - Rate limit por IP (presupuestos separados para escrituras y lecturas), un circuit breaker por upstream que deja de llamar a un servicio que falla, y un deadline que respetan el sidecar y orders.
+  - k6 sobre los holds: 500 compradores sobre 100 asientos → exactamente 100 holds; 200 holds/s con p99 de 3,59 ms; 600 holds/s sostenidos ([ADR 0008](docs/adr/0008-notifier-and-gateway-resilience.md), [ADR 0005](docs/adr/0005-seat-holds-in-postgres.md)).
 - **Entrega al menos una vez, efectos una sola vez.**
   - Outbox transaccional en el productor.
   - Dos capas de deduplicación: el `Nats-Msg-Id` de JetStream, y un inbox en el consumidor escrito en la misma transacción que el efecto.
@@ -377,6 +453,8 @@ Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus*
 | `make test-inventory-it` | Integración de inventario con Postgres y NATS JetStream desechables |
 | `make test-orders-it` | Tests de orders (unitarios, integración, saga, gRPC real) con un Postgres desechable |
 | `make test-payments-it` | Tests de payments (unitarios, contrato, integración) con un Postgres desechable |
+| `make test-notifier-it` | Tests del notifier (unitarios, contrato, WebSockets reales, MongoDB) con un MongoDB desechable |
+| `make load` | Prueba de carga con k6 sobre los holds; resultados en `load/results/` |
 | `make gen-python` | Regenera los stubs gRPC de Python (Go: `buf generate`) |
 | `make test-catalog-it` | Integración del catálogo con un MongoDB desechable |
 | `make rotate-keys` | Agrega una llave de firma nueva; los tokens firmados con la anterior siguen siendo válidos |
@@ -391,6 +469,8 @@ catalog/      servicio de eventos en Node/TS + relay del outbox
 inventory/    inventario de asientos en Go: consumidor NATS con inbox, holds por HTTP y gRPC
 orders/       servicio de órdenes en Python (FastAPI, uv): colocación idempotente, saga de pagos, outbox
 payments/     servicio de pagos en Python (uv): proveedor simulado, inbox, outbox
+notifier/     notificaciones en Node/TS: consumidor de JetStream, WebSocket con tickets de un solo uso
+load/         prueba de carga k6 de los holds y su override de Compose
 contracts/    schemas de eventos versionados, compartidos por productores y consumidores
 e2e/          suite e2e en Go, habla solo con el gateway
 observability/  configuración del collector, Prometheus y Grafana
@@ -409,8 +489,8 @@ docs/         spec, arquitectura, plan, ADRs, hechos verificados
 | 5 | Holds de asientos en Postgres, prueba de no sobreventa | ✅ |
 | 6 | Órdenes (FastAPI) con claves de idempotencia, holds por gRPC, tokens de servicio | ✅ |
 | 7 | Pagos + saga con compensaciones | ✅ |
-| 8 | Notifier (WebSocket), rate limiting, circuit breaker, pruebas de carga | 🚧 siguiente |
-| 9 | Terraform para GCP, solo plan en CI | ⏳ |
+| 8 | Notifier (WebSocket), rate limiting, circuit breaker, deadlines, pruebas de carga | ✅ |
+| 9 | Terraform para GCP, solo plan en CI | 🚧 siguiente |
 
 Plan completo: [docs/plan.md](docs/plan.md).
 
@@ -424,9 +504,10 @@ Plan completo: [docs/plan.md](docs/plan.md).
   - [0002](docs/adr/0002-message-broker-nats-jetstream.md) NATS JetStream y dónde corre en GCP;
   - [0003](docs/adr/0003-observability-backends-at-zero-cost.md) observabilidad a costo cero;
   - [0004](docs/adr/0004-auth-tokens-and-sidecar.md) access tokens y el sidecar;
-  - [0005](docs/adr/0005-seat-holds-in-postgres.md) holds de asientos en Postgres, Redis solo si el test de carga lo justifica;
+  - [0005](docs/adr/0005-seat-holds-in-postgres.md) holds de asientos en Postgres; la prueba de carga dejó a Redis fuera;
   - [0006](docs/adr/0006-orders-grpc-and-service-identity.md) orders: idempotencia a través de gRPC, identidad de servicio, gRPC por el sidecar;
-  - [0007](docs/adr/0007-payment-saga-by-events.md) la saga de pagos sobre eventos, las compensaciones y la deuda de Python duplicado.
+  - [0007](docs/adr/0007-payment-saga-by-events.md) la saga de pagos sobre eventos, las compensaciones y la deuda de Python duplicado;
+  - [0008](docs/adr/0008-notifier-and-gateway-resilience.md) notificaciones por WebSocket con tickets de un solo uso, y el rate limit, los breakers y los deadlines del gateway.
 - [Hechos verificados](docs/verified-facts.md): solo resultados medidos
 
 ## Licencia
