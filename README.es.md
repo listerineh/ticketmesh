@@ -12,7 +12,7 @@ Backend distribuido de venta de entradas para **flash sales**: miles de comprado
 
 Es un proyecto de aprendizaje y portfolio, construido desde cero en slices verticales delgados. El gateway, el servicio de auth y su sidecar, los eventos y las sagas y el pipeline de observabilidad se construyen aquí, sin frameworks que escondan cómo funcionan. Cada fase corre de punta a punta en Docker Compose y trae tests contra dependencias reales.
 
-> **Estado:** fases 0 a 3 de 10 listas (gateway, catálogo, observabilidad y auth). Ver el [roadmap](#roadmap).
+> **Estado:** fases 0 a 4 de 10 listas: gateway, catálogo, observabilidad, auth y el primer flujo asíncrono sobre NATS JetStream. Ver el [roadmap](#roadmap).
 
 ## Arquitectura
 
@@ -35,12 +35,20 @@ flowchart LR
         cat[catalog<br/><sub>Node/TS · 127.0.0.1:3000</sub>]
         sc -->|loopback| cat
     end
-    mongo[(API de MongoDB)]
+    mongo[(API de MongoDB<br/><sub>events + outbox</sub>)]
     cat --- mongo
 
+    nats{{NATS JetStream}}
+
+    subgraph inventorypod[inventario · mismo namespace de red]
+        isc[sidecar<br/><sub>Go · :4000</sub>]
+        inv[inventory<br/><sub>Go · 127.0.0.1:8082</sub>]
+        isc -->|loopback| inv
+    end
+    invdb[(Postgres<br/><sub>seats + inbox</sub>)]
+    inv --- invdb
+
     subgraph planned[Planificado]
-        nats{{NATS JetStream}}
-        inv[inventory<br/><sub>Go · Postgres + Redis</sub>]
         ord[orders<br/><sub>Python · Postgres</sub>]
         pay[payments<br/><sub>Python · Postgres</sub>]
         notif[notifier<br/><sub>Node/TS · WebSocket</sub>]
@@ -57,22 +65,24 @@ flowchart LR
 
     client -->|HTTPS| gw
     gw -->|/v1/events| sc
+    gw -->|/v1/inventory| isc
     gw -->|/v1/auth, /.well-known| auth
     sc -.->|JWKS, en caché| auth
+    isc -.->|JWKS, en caché| auth
 
-    cat -.->|outbox| nats
-    nats -.-> inv
+    cat ==>|relay del outbox| nats
+    nats ==>|catalog.event.published| inv
     ord -.->|gRPC| inv
     ord -.-> nats
     nats -.-> pay & notif
 
-    gw & sc & cat & auth -.->|OTLP| otel
+    gw & sc & cat & auth & inv -.->|OTLP| otel
 
     classDef plannedNode stroke-dasharray: 5 5,opacity:0.7
-    class nats,inv,ord,pay,notif plannedNode
+    class ord,pay,notif plannedNode
 ```
 
-Las cajas y flechas punteadas son fases planificadas. [docs/architecture.md](docs/architecture.md) explica cada componente, y los ADRs explican por qué.
+Las flechas gruesas son el flujo asíncrono; las cajas y flechas punteadas son fases planificadas. [docs/architecture.md](docs/architecture.md) explica cada componente, y los ADRs explican por qué.
 
 ### Una request de punta a punta
 
@@ -107,6 +117,40 @@ sequenceDiagram
     end
 ```
 
+### Publicar un evento: el primer flujo asíncrono
+
+Publicar tiene que cambiar el evento y anunciarlo **sin** una transacción distribuida. El catálogo escribe el cambio de estado y el mensaje en una sola transacción de MongoDB (outbox). El relay lo entrega al menos una vez. El inventario hace que el efecto ocurra una sola vez gracias a un inbox.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor O as Organizador
+    participant K as catalog
+    participant M as MongoDB
+    participant R as relay (en catalog)
+    participant N as NATS JetStream
+    participant I as inventory
+    participant P as Postgres
+
+    O->>K: POST /v1/events/{id}/publish (vía gateway + sidecar)
+    K->>M: transacción: status=published Y fila en outbox (+ traceparent)
+    K-->>O: 200 published
+    R->>M: toma filas pendientes (findOneAndUpdate, lockedUntil)
+    R->>N: publica catalog.event.published, Nats-Msg-Id = id del evento
+    Note over N: un publish repetido dentro de 2 min se descarta (dedup capa 1)
+    N-->>R: PubAck
+    R->>M: marca enviado
+    N->>I: entrega (al menos una vez)
+    I->>P: transacción: INSERT inbox ON CONFLICT DO NOTHING
+    alt ya estaba en el inbox (reentrega)
+        I-->>N: ack, sin efecto (dedup capa 2)
+    else nuevo
+        I->>P: inserta todos los asientos, commit
+        I-->>N: ack
+    end
+    Note over I: contrato roto → dlq.inventory.* (sin reintentos)<br/>error transitorio → reintento con backoff, DLQ tras 5 intentos
+```
+
 ## Qué contiene
 
 | Componente | Lenguaje | Store | Responsabilidades | Estado |
@@ -114,8 +158,8 @@ sequenceDiagram
 | [`gateway`](gateway/) | Go (stdlib) | ninguno | Ruteo por prefijo, request IDs, timeouts, límite de body, readiness que agrega la de los upstreams, drain ordenado. Inicia sus propias trazas como raíz pública. | listo |
 | [`identity`](identity/) · auth | Go | Postgres | Registro, contraseñas argon2id, tokens RS256, JWKS, discovery OIDC, rotación de llaves | listo |
 | [`identity`](identity/) · sidecar | Go | caché de JWKS | Política por ruta que niega por defecto, verificación de token y rol, headers de identidad confiables | listo |
-| [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | API de MongoDB | Eventos y layout del mapa de asientos, paginación por cursor | listo |
-| inventory | Go | Postgres + Redis | Estado de asientos, holds atómicos, gRPC `Hold/Confirm/Release` | fase 4–5 |
+| [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | API de MongoDB | Eventos y layout del mapa de asientos, paginación por cursor. Publicar escribe en un outbox transaccional, y un relay lo envía a NATS. | listo |
+| [`inventory`](inventory/) | Go | Postgres (+ Redis en fase 5) | Crea los asientos a partir de `catalog.event.published` (inbox, DLQ). API de disponibilidad. Los holds y gRPC llegan en la fase 5. | listo (holds: fase 5) |
 | orders | Python · FastAPI | Postgres | Órdenes con `Idempotency-Key`, orquestador de la saga | fase 6–7 |
 | payments | Python · FastAPI | Postgres | Proveedor simulado con inyección de fallos | fase 7 |
 | notifier | Node · TypeScript | API de MongoDB | Notificaciones de tickets en tiempo real por WebSocket | fase 8 |
@@ -133,6 +177,12 @@ sequenceDiagram
   - una llave ajena que reclama nuestro `kid`;
   - headers `X-User-*` falsificados;
   - enumeración de usuarios por el tiempo de respuesta del login.
+- **Entrega al menos una vez, efectos una sola vez.**
+  - Outbox transaccional en el productor.
+  - Dos capas de deduplicación: el `Nats-Msg-Id` de JetStream, y un inbox en el consumidor escrito en la misma transacción que el efecto.
+  - Los mensajes envenenados van al DLQ.
+  - Probado entregando un mensaje dos veces, y diez veces a la vez ([ADR 0002](docs/adr/0002-message-broker-nats-jetstream.md)).
+- **Contratos entre servicios.** [`contracts/`](contracts/) guarda JSON Schemas versionados. El productor valida lo que emite, y el consumidor valida el ejemplo compartido y sus propios fixtures.
 - **Observabilidad desde el día uno.**
   - Trazas OpenTelemetry y métricas RED en cada servicio; los logs llevan `trace_id`.
   - El e2e verifica que una sola traza cubre gateway → sidecar → catálogo → MongoDB.
@@ -188,6 +238,7 @@ Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus*
 | `make e2e` | Levanta el stack y corre el e2e a través del gateway |
 | `make test` | Tests unitarios de todos los servicios |
 | `make test-identity-it` | Integración de identity con un Postgres desechable |
+| `make test-inventory-it` | Integración de inventario con Postgres y NATS JetStream desechables |
 | `make test-catalog-it` | Integración del catálogo con un MongoDB desechable |
 | `make rotate-keys` | Agrega una llave de firma nueva; los tokens firmados con la anterior siguen siendo válidos |
 | `make logs` | Sigue los logs de la aplicación |
@@ -197,7 +248,9 @@ Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus*
 ```
 gateway/      proxy de borde en Go
 identity/     servicio auth + sidecar en Go (un módulo, dos binarios)
-catalog/      servicio de eventos en Node/TS
+catalog/      servicio de eventos en Node/TS + relay del outbox
+inventory/    inventario de asientos en Go: consumidor NATS con inbox, API de asientos
+contracts/    schemas de eventos versionados, compartidos por productores y consumidores
 e2e/          suite e2e en Go, habla solo con el gateway
 observability/  configuración del collector, Prometheus y Grafana
 docs/         spec, arquitectura, plan, ADRs, hechos verificados
@@ -211,8 +264,8 @@ docs/         spec, arquitectura, plan, ADRs, hechos verificados
 | 1 | Gateway + catálogo sobre MongoDB, Compose, CI | ✅ |
 | 2 | Observabilidad: OpenTelemetry, Jaeger, Prometheus, Grafana | ✅ |
 | 3 | Servicio de auth + sidecar: JWT RS256, JWKS, rotación de llaves | ✅ |
-| 4 | NATS JetStream, outbox del catálogo, consumidor idempotente en inventario | 🚧 siguiente |
-| 5 | Holds de asientos: Redis + Postgres, gRPC, prueba de no sobreventa | ⏳ |
+| 4 | NATS JetStream, outbox del catálogo, consumidor idempotente en inventario | ✅ |
+| 5 | Holds de asientos: Redis + Postgres, gRPC, prueba de no sobreventa | 🚧 siguiente |
 | 6 | Órdenes (FastAPI) con claves de idempotencia | ⏳ |
 | 7 | Pagos + saga con compensaciones | ⏳ |
 | 8 | Notifier (WebSocket), rate limiting, circuit breaker, pruebas de carga | ⏳ |
@@ -228,6 +281,7 @@ Plan completo: [docs/plan.md](docs/plan.md).
 - [Decisiones (ADRs)](docs/adr/):
   - [0001](docs/adr/0001-document-store-mongodb-api-on-firestore.md) API de MongoDB sobre Firestore, elegida por costo;
   - [0003](docs/adr/0003-observability-backends-at-zero-cost.md) observabilidad a costo cero;
+  - [0002](docs/adr/0002-message-broker-nats-jetstream.md) NATS JetStream y dónde corre en GCP;
   - [0004](docs/adr/0004-auth-tokens-and-sidecar.md) access tokens y el sidecar.
 - [Hechos verificados](docs/verified-facts.md): solo resultados medidos
 

@@ -29,6 +29,21 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   - 20 concurrent registrations of one email, alternating case, gave 1 success and 19 `ErrEmailTaken`;
   - upsert resets password and roles.
 
+- 2026-11-29, darwin/arm64, Docker Desktop, `nats:2.15.2-alpine` (JetStream), `mongo:8.0.4` as a single-node replica set, `postgres:17.6-alpine`: phase 4 `make down && make e2e` brought 18 containers to healthy and passed 13 e2e tests (24 cases). New in this phase:
+  - publishing an event through the gateway materialised all 40 seats in inventory over JetStream;
+  - in this single run the seats were readable 22 ms after the publish response. That is one observation, not a latency benchmark;
+  - one trace contains the catalog `catalog.event.published publish` (producer) span and the inventory `catalog.event.published process` (consumer) span;
+  - a second publish → 409; a buyer publishing → 403.
+- 2026-11-29, `make test-catalog-it` (`mongo:8.0.4` replica set): 46 of 46 catalog tests passed, none skipped. The 5 outbox integration tests prove:
+  - publish writes status and outbox atomically, and a rejected publish writes neither;
+  - 5 concurrent publishes of one event → 1 success, 4 `ConflictError`, 1 outbox row;
+  - two relays draining 40 rows publish each exactly once;
+  - an expired lease is claimed again.
+- 2026-11-29, `make test-inventory-it` (`postgres:17.6-alpine`, `nats:2.15.2-alpine`): every inventory package passed with `-race`. The run did not use `-v`, so CI's skip check is what confirms the JetStream test ran. Those tests cover:
+  - the same `Nats-Msg-Id` published twice → 1 message in the stream;
+  - the same message delivered twice, and 10 times concurrently → 30 seats, applied once;
+  - a contract-violating message → dead-lettered with its reason, without blocking the valid one.
+
 ## Facts about the code (not performance claims)
 
 - 2026-11-28, Go 1.27.4, darwin/arm64: the gateway unit suite passes with `-race`. It covers config, routing, proxy errors, middleware, readiness, and graceful shutdown with an in-flight request.
@@ -52,6 +67,9 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   A token signed before a key rotation still verifies after it.
 - 2026-11-29: 100 lookups of unknown kids within 30 s cause exactly 1 JWKS fetch from the sidecar cache.
 - 2026-11-29: `golang.org/x/net` v0.59.0 → v0.62.0 in the gateway after `govulncheck` failed CI. The findings were GO-2026-6603, 6610, 6611, 6612 and 6617, reachable through the OTLP gRPC exporters. OSV lists no vulnerabilities for v0.62.0.
+
+- 2026-11-29: the inventory contract test caught a real consumer bug before it shipped: `DecodeEventPublished` accepted `currency: "usd"`, which the schema forbids. It now validates currency, slug, content type and timestamps.
+- 2026-11-29: OSV reported `golang.org/x/crypto` v0.57.0 (GO-2026-5932) and `github.com/klauspost/compress` v1.20.0 (GO-2026-6865, via nats.go) in inventory. After bumping to v0.59.0 and v1.20.2 (and `x/net` to v0.62.0), all 37 modules in `inventory/go.mod` have no known vulnerabilities in OSV.
 
 ## Pending runs
 
