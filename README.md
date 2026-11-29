@@ -10,9 +10,14 @@ A distributed ticketing backend for flash sales, built from scratch as a learnin
 
 ### Status
 
-Phase 1 is in progress. It covers:
-- **gateway (Go):** prefix routing, request IDs, timeouts, body limits, JSON logs, health and readiness, graceful shutdown;
-- **catalog (Node/TS + MongoDB):** create, get and list events, with keyset pagination.
+Phases 1 and 2 are done.
+- **gateway (Go):**
+  - prefix routing, request IDs, timeouts, body limits;
+  - JSON logs with `trace_id`;
+  - health and readiness, graceful shutdown;
+  - OpenTelemetry traces and metrics; the gateway starts its own trace and links the client's.
+- **catalog (Node/TS + MongoDB):** create, get and list events with keyset pagination, instrumented with OpenTelemetry.
+- **Observability (local, free):** OTel Collector → Jaeger ([localhost:16686](http://localhost:16686)), Prometheus ([localhost:9090](http://localhost:9090)) and Grafana ([localhost:3000](http://localhost:3000)). [ADR 0003](docs/adr/0003-observability-backends-at-zero-cost.md) covers keeping cloud costs at zero.
 
 ### Run it
 
@@ -36,9 +41,14 @@ Backend distribuido de venta de entradas con flash sales, construido desde cero 
 
 ### Estado
 
-La fase 1 está en curso. Incluye:
-- **gateway (Go):** ruteo por prefijo, request IDs, timeouts, límite de body, logs JSON, health y readiness, apagado ordenado;
-- **catalog (Node/TS + MongoDB):** crear, obtener y listar eventos, con paginación por cursor.
+Las fases 1 y 2 están listas.
+- **gateway (Go):**
+  - ruteo por prefijo, request IDs, timeouts, límite de body;
+  - logs JSON con `trace_id`;
+  - health y readiness, apagado ordenado;
+  - trazas y métricas OpenTelemetry; el gateway inicia su propia traza y enlaza la del cliente.
+- **catalog (Node/TS + MongoDB):** crear, obtener y listar eventos con paginación por cursor, instrumentado con OpenTelemetry.
+- **Observabilidad (local, gratis):** OTel Collector → Jaeger ([localhost:16686](http://localhost:16686)), Prometheus ([localhost:9090](http://localhost:9090)) y Grafana ([localhost:3000](http://localhost:3000)). El [ADR 0003](docs/adr/0003-observability-backends-at-zero-cost.md) explica cómo mantener el costo en la nube en cero.
 
 ### Correrlo
 

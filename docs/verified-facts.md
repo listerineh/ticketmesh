@@ -9,10 +9,14 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   - keyset pagination with no duplicates;
   - error envelopes from gateway and catalog;
   - gateway readiness.
+- 2026-11-29, darwin/arm64, Docker Desktop: phase 2 `make e2e` brought 7 containers to healthy and passed 6 e2e tests through the gateway. The stack was `otel/opentelemetry-collector-contrib:0.165.0`, `jaegertracing/jaeger:2.23.0`, `prom/prometheus:v3.16.0` and `grafana/grafana:13.3.0`. The 2 new tests prove:
+  - the `X-Trace-Id` the gateway returns finds one trace in Jaeger, with spans from `gateway`, from `catalog`, and a MongoDB span under `catalog`. It appeared in Jaeger 6.05 s after the request: batch export delay, not request latency;
+  - `http.server.request.duration` series reach Prometheus for both `gateway` and `catalog`, through the collector.
 
 ## Facts about the code (not performance claims)
 
 - 2026-11-28, Go 1.27.4, darwin/arm64: the gateway unit suite passes with `-race`. It covers config, routing, proxy errors, middleware, readiness, and graceful shutdown with an in-flight request.
+- 2026-11-29, Go 1.27.4, otelhttp v0.72.0, otel v1.47.0: gateway tracing tests pass with `-race`. A client `traceparent` does not become the parent of the server span. It is kept as a link, and the upstream receives the gateway's trace. The span name is the route prefix. Probes produce no spans, and `trace_id` / `span_id` appear in logs only inside a span.
 - 2026-11-29, Node 22.13.1, darwin/arm64, `mongo:8.0.4` in Docker Desktop: `make test-catalog-it` passed all 26 catalog tests, 4 of them integration against real MongoDB, with none skipped. Those 4 prove:
   - BSON dates round-trip;
   - 10 concurrent creates with one slug give exactly 1 success and 9 `ConflictError`;
