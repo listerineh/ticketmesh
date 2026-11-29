@@ -1,0 +1,75 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: gateway } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: gateway/go.mod, cache-dependency-path: gateway/go.mod }
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  catalog:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: catalog } }
+    services:
+      mongo:
+        image: mongo:8.0.4
+        ports: ["27017:27017"]
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand(\"ping\").ok'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      MONGO_TEST_URL: mongodb://localhost:27017/?retryWrites=false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: catalog/package-lock.json }
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - name: tests (real MongoDB)
+        run: npx vitest run --reporter=verbose 2>&1 | tee test.log
+      - name: integration tests must not be skipped in CI
+        run: "! grep -Eq '(↓|skipped)' test.log"
+      - run: npm audit --omit=dev --audit-level=high
+
+  e2e:
+    runs-on: ubuntu-latest
+    needs: [gateway, catalog]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: e2e/go.mod, cache-dependency-path: e2e/go.mod }
+      - name: start the stack
+        run: docker compose up -d --build --wait --wait-timeout 180
+      - name: e2e through the gateway
+        working-directory: e2e
+        env: { GATEWAY_URL: "http://localhost:8080" }
+        run: go test -count=1 -v ./... 2>&1 | tee test.log
+      - name: e2e tests must not be skipped in CI
+        run: "! grep -q -- '--- SKIP' e2e/test.log"
+      - name: graceful stop
+        run: docker compose stop -t 20 && docker compose logs --no-color gateway catalog | grep -E '"(draining|stopped)"'
+      - name: logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+      - if: always()
+        run: docker compose down -v
