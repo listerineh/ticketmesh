@@ -22,4 +22,5 @@ COPY --from=build /app/dist ./dist
 COPY package.json ./
 USER nonroot:nonroot
 EXPOSE 3000
-CMD ["dist/server.js"]
+# --import loads the OpenTelemetry SDK before any instrumented module.
+CMD ["--import", "./dist/telemetry.js", "dist/server.js"]

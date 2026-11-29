@@ -3,6 +3,7 @@ import { MongoClient } from 'mongodb';
 import { buildApp } from './app.js';
 import { loadConfig } from './config.js';
 import { MongoEventsRepo } from './repo.js';
+import { shutdownTelemetry } from './telemetry.js';
 
 const cfg = loadConfig(process.env);
 
@@ -35,6 +36,7 @@ async function shutdown(signal: string): Promise<void> {
   await app.close(); // stops accepting, waits for in-flight requests
   await mongo.close();
   app.log.info('stopped');
+  await shutdownTelemetry(); // last, so the shutdown logs and spans are flushed
 }
 
 for (const sig of ['SIGTERM', 'SIGINT'] as const) {
