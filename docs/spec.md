@@ -25,6 +25,10 @@ A distributed ticketing backend for flash sales: many buyers compete for the sam
 
 ## Non-functional requirements
 
+- **Cost:** as cheap as possible, free by default.
+  - Local runs use only open-source software.
+  - Cloud choices prefer scale-to-zero and free tiers.
+  - Every paid component needs an ADR with its monthly cost and a cheaper alternative considered (see ADR 0001 and ADR 0003).
 - **No overselling:** proven with a concurrency test (N buyers on one seat → exactly 1 sale).
 - **At-least-once delivery, exactly-once effects:**
   - a transactional outbox in every producer;
