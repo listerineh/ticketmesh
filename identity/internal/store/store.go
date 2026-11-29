@@ -139,3 +139,32 @@ func isUniqueViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
+
+// ErrClientNotFound means no OAuth client has that id.
+var ErrClientNotFound = errors.New("store: client not found")
+
+// Client is an OAuth 2.0 confidential client (a service).
+type Client struct {
+	ID         string
+	SecretHash string
+	Roles      []string
+}
+
+// ClientByID finds a client.
+func (s *Store) ClientByID(ctx context.Context, id string) (Client, error) {
+	var c Client
+	err := s.pool.QueryRow(ctx, `SELECT id, secret_hash, roles FROM clients WHERE id = $1`, id).Scan(&c.ID, &c.SecretHash, &c.Roles)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Client{}, ErrClientNotFound
+	}
+	return c, err
+}
+
+// UpsertClient creates a client or rotates its secret and roles. Used by the
+// dev seed; never exposed over HTTP.
+func (s *Store) UpsertClient(ctx context.Context, id, hash string, roles []string) error {
+	_, err := s.pool.Exec(ctx,
+		`INSERT INTO clients (id, secret_hash, roles) VALUES ($1, $2, $3)
+		 ON CONFLICT (id) DO UPDATE SET secret_hash = EXCLUDED.secret_hash, roles = EXCLUDED.roles`, id, hash, roles)
+	return err
+}

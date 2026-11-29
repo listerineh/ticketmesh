@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/mail"
 	"strings"
@@ -21,6 +22,7 @@ import (
 type Users interface {
 	Create(ctx context.Context, email, hash string, roles []string) (string, error)
 	ByEmail(ctx context.Context, email string) (store.User, error)
+	ClientByID(ctx context.Context, id string) (store.Client, error)
 	Ping(ctx context.Context) error
 }
 
@@ -32,13 +34,16 @@ type Keys interface {
 
 // Config of the API.
 type Config struct {
-	Issuer    string // also the base URL other services reach auth at
-	Audience  string
-	TokenTTL  time.Duration
-	Hashing   password.Params
-	Now       func() time.Time
-	Lifecycle *httpx.Lifecycle
-	Logger    *slog.Logger
+	Issuer   string // also the base URL other services reach auth at
+	Audience string
+	TokenTTL time.Duration
+	// ServiceTokenTTL is shorter than TokenTTL: services fetch a new token
+	// cheaply and often, so a leaked one is useful for less time.
+	ServiceTokenTTL time.Duration
+	Hashing         password.Params
+	Now             func() time.Time
+	Lifecycle       *httpx.Lifecycle
+	Logger          *slog.Logger
 }
 
 const maxBody = 16 << 10
@@ -116,6 +121,12 @@ func (a *api) register(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) token(w http.ResponseWriter, r *http.Request) {
+	// OAuth 2.0 (RFC 6749 §4.4): services send a form-encoded
+	// grant_type=client_credentials. User login stays JSON.
+	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt == "application/x-www-form-urlencoded" {
+		a.clientCredentials(w, r)
+		return
+	}
 	var c credentials
 	if err := httpx.DecodeJSON(w, r, maxBody, &c); err != nil {
 		httpx.WriteError(w, r, http.StatusBadRequest, "bad_request", err.Error())
@@ -164,6 +175,74 @@ func (a *api) token(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// oauthError writes an RFC 6749 §5.2 error. This endpoint answers OAuth
+// clients, so it uses their format instead of the ticketmesh envelope.
+func oauthError(w http.ResponseWriter, status int, code, desc string) {
+	if status == http.StatusUnauthorized {
+		w.Header().Set("WWW-Authenticate", `Basic realm="ticketmesh"`)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	httpx.WriteJSON(w, status, map[string]string{"error": code, "error_description": desc})
+}
+
+func (a *api) clientCredentials(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+	if err := r.ParseForm(); err != nil {
+		oauthError(w, http.StatusBadRequest, "invalid_request", "malformed form body")
+		return
+	}
+	if gt := r.PostForm.Get("grant_type"); gt != "client_credentials" {
+		oauthError(w, http.StatusBadRequest, "unsupported_grant_type", "only client_credentials is accepted as a form")
+		return
+	}
+	// RFC 6749 §2.3.1: HTTP Basic is the method servers must support;
+	// client_secret_post (form params) is the allowed alternative.
+	id, secret, basic := r.BasicAuth()
+	if !basic {
+		id, secret = r.PostForm.Get("client_id"), r.PostForm.Get("client_secret")
+	}
+	if id == "" || secret == "" || len(secret) > password.MaxLength*4 {
+		oauthError(w, http.StatusUnauthorized, "invalid_client", "client authentication failed")
+		return
+	}
+	client, err := a.users.ClientByID(r.Context(), id)
+	switch {
+	case errors.Is(err, store.ErrClientNotFound):
+		_ = password.VerifyDummy(secret) // same cost as a real check
+		oauthError(w, http.StatusUnauthorized, "invalid_client", "client authentication failed")
+		return
+	case err != nil:
+		a.internal(w, r, err)
+		return
+	}
+	if err := password.Verify(secret, client.SecretHash); err != nil {
+		oauthError(w, http.StatusUnauthorized, "invalid_client", "client authentication failed")
+		return
+	}
+
+	ttl := a.cfg.ServiceTokenTTL
+	if ttl == 0 {
+		ttl = 5 * time.Minute
+	}
+	now := a.cfg.Now()
+	signer := a.keys.Signer()
+	raw, err := token.Sign(signer.Key, signer.Kid, token.Claims{
+		Issuer:   a.cfg.Issuer,
+		Subject:  "svc:" + client.ID, // never collides with a user id
+		Audience: token.Audience{a.cfg.Audience},
+		IssuedAt: now.Unix(), NotBefore: now.Unix(), ExpiresAt: now.Add(ttl).Unix(),
+		ID:    token.NewID(),
+		Roles: client.Roles,
+	})
+	if err != nil {
+		a.internal(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"access_token": raw, "token_type": "Bearer", "expires_in": int(ttl.Seconds())})
+}
+
 func (a *api) jwks(w http.ResponseWriter, _ *http.Request) {
 	// Short cache: verifiers pick up a rotated key within minutes.
 	w.Header().Set("Cache-Control", "public, max-age=300")
@@ -181,7 +260,8 @@ func (a *api) discovery(w http.ResponseWriter, _ *http.Request) {
 		"jwks_uri":                              base + "/.well-known/jwks.json",
 		"token_endpoint":                        base + "/v1/auth/token",
 		"id_token_signing_alg_values_supported": []string{token.AlgRS256},
-		"token_endpoint_auth_methods_supported": []string{"none"},
+		"grant_types_supported":                 []string{"client_credentials"},
+		"token_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post"},
 		"subject_types_supported":               []string{"public"},
 		"claims_supported":                      []string{"iss", "sub", "aud", "exp", "nbf", "iat", "jti", "roles"},
 	})

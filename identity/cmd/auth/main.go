@@ -87,6 +87,8 @@ func serve(logger *slog.Logger) error {
 	drain := env.Duration("AUTH_DRAIN_DELAY", 0)
 	shutdown := env.Duration("AUTH_SHUTDOWN_TIMEOUT", 15*time.Second)
 	seed := env.String("AUTH_DEV_SEED_ORGANIZER", "")
+	seedClients := env.String("AUTH_DEV_SEED_CLIENTS", "")
+	serviceTTL := env.Duration("AUTH_SERVICE_TOKEN_TTL", 5*time.Minute)
 	if err := env.Err(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -128,10 +130,15 @@ func serve(logger *slog.Logger) error {
 			return err
 		}
 	}
+	if seedClients != "" {
+		if err := seedServiceClients(ctx, users, seedClients, logger); err != nil {
+			return err
+		}
+	}
 
 	lc := &httpx.Lifecycle{}
 	api := authapi.New(users, keys, authapi.Config{
-		Issuer: strings.TrimRight(issuer.String(), "/"), Audience: audience, TokenTTL: ttl,
+		Issuer: strings.TrimRight(issuer.String(), "/"), Audience: audience, TokenTTL: ttl, ServiceTokenTTL: serviceTTL,
 		Hashing: password.Default, Lifecycle: lc, Logger: logger,
 	})
 	handler := otelhttp.NewHandler(api, "auth",
@@ -162,6 +169,27 @@ func seedOrganizer(ctx context.Context, users *store.Store, seed string, logger 
 		return fmt.Errorf("seed organizer: %w", err)
 	}
 	logger.Warn("dev seed: organizer account ensured; never set AUTH_DEV_SEED_ORGANIZER outside local/e2e", "email", email)
+	return nil
+}
+
+// seedServiceClients creates or rotates OAuth clients from
+// "id:secret;id:secret", all with the "service" role. Local/e2e only; a real
+// deployment provisions clients from Secret Manager instead.
+func seedServiceClients(ctx context.Context, users *store.Store, seed string, logger *slog.Logger) error {
+	for _, entry := range strings.Split(seed, ";") {
+		id, secret, ok := strings.Cut(strings.TrimSpace(entry), ":")
+		if !ok || id == "" || len(secret) < 24 {
+			return errors.New("AUTH_DEV_SEED_CLIENTS: want id:secret;… with 24+ character secrets")
+		}
+		hash, err := password.Hash(secret, password.Default)
+		if err != nil {
+			return err
+		}
+		if err := users.UpsertClient(ctx, id, hash, []string{"service"}); err != nil {
+			return fmt.Errorf("seed client %s: %w", id, err)
+		}
+		logger.Warn("dev seed: service client ensured; never set AUTH_DEV_SEED_CLIENTS outside local/e2e", "client_id", id)
+	}
 	return nil
 }
 

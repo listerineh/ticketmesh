@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"sync"
 	"testing"
@@ -24,7 +25,7 @@ func testPool(t *testing.T) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS users, schema_migrations`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS users, clients, schema_migrations`); err != nil {
 		t.Fatal(err)
 	}
 	return pool
@@ -49,8 +50,9 @@ func TestMigrateIsIdempotentAndConcurrent(t *testing.T) {
 		}
 		total += results[i]
 	}
-	if total != 1 {
-		t.Fatalf("5 concurrent migrators applied %d migrations in total, want exactly 1", total)
+	entries, _ := fs.ReadDir(migrationFiles, "migrations")
+	if total != len(entries) {
+		t.Fatalf("5 concurrent migrators applied %d migrations in total, want exactly %d (each once)", total, len(entries))
 	}
 }
 
@@ -135,5 +137,30 @@ func TestUpsertResetsRoles(t *testing.T) {
 	u, _ := s.ByEmail(ctx, "org@example.com")
 	if u.PasswordHash != "h2" || len(u.Roles) != 2 {
 		t.Fatalf("after upsert: %+v", u)
+	}
+}
+
+func TestClientUpsertAndLookup(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	if _, err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	s := New(pool)
+	if _, err := s.ClientByID(ctx, "orders"); !errors.Is(err, ErrClientNotFound) {
+		t.Fatalf("before upsert: %v", err)
+	}
+	if err := s.UpsertClient(ctx, "orders", "h1", []string{"service"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertClient(ctx, "orders", "h2", []string{"service"}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.ClientByID(ctx, "orders")
+	if err != nil || c.SecretHash != "h2" || len(c.Roles) != 1 {
+		t.Fatalf("after rotation: %+v %v", c, err)
+	}
+	if err := s.UpsertClient(ctx, "Bad Id!", "h", nil); err == nil {
+		t.Fatal("client id check constraint not enforced")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -18,8 +19,17 @@ import (
 )
 
 type memUsers struct {
-	mu    sync.Mutex
-	users map[string]store.User
+	mu      sync.Mutex
+	users   map[string]store.User
+	clients map[string]store.Client
+}
+
+func (m *memUsers) ClientByID(_ context.Context, id string) (store.Client, error) {
+	c, ok := m.clients[id]
+	if !ok {
+		return store.Client{}, store.ErrClientNotFound
+	}
+	return c, nil
 }
 
 func (m *memUsers) Create(_ context.Context, email, hash string, roles []string) (string, error) {
@@ -48,6 +58,8 @@ func (m *memUsers) Ping(context.Context) error { return nil }
 
 var now = time.Unix(1_800_000_000, 0)
 
+const ordersSecret = "test-orders-client-secret-0123456789"
+
 func setup(t *testing.T) (http.Handler, *memUsers, *token.KeySet) {
 	t.Helper()
 	dir := t.TempDir()
@@ -58,9 +70,15 @@ func setup(t *testing.T) (http.Handler, *memUsers, *token.KeySet) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	users := &memUsers{users: map[string]store.User{}}
+	secretHash, err := password.Hash(ordersSecret, password.Params{MemoryKiB: 1024, Time: 1, Threads: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	users := &memUsers{users: map[string]store.User{}, clients: map[string]store.Client{
+		"orders": {ID: "orders", SecretHash: secretHash, Roles: []string{"service"}},
+	}}
 	h := New(users, ks, Config{
-		Issuer: "http://auth:8081", Audience: "ticketmesh", TokenTTL: 15 * time.Minute,
+		Issuer: "http://auth:8081", Audience: "ticketmesh", TokenTTL: 15 * time.Minute, ServiceTokenTTL: 5 * time.Minute,
 		Hashing: password.Params{MemoryKiB: 1024, Time: 1, Threads: 1},
 		Now:     func() time.Time { return now },
 		Logger:  slog.New(slog.DiscardHandler),
@@ -190,5 +208,87 @@ func TestJWKSAndDiscovery(t *testing.T) {
 	}
 	if _, ok := d["authorization_endpoint"]; ok {
 		t.Error("advertises an authorization endpoint that does not exist")
+	}
+}
+
+func form(t *testing.T, h http.Handler, values url.Values, basicUser, basicPass string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/v1/auth/token", strings.NewReader(values.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if basicUser != "" {
+		req.SetBasicAuth(basicUser, basicPass)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func oauthCode(rec *httptest.ResponseRecorder) string {
+	var e struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &e)
+	return e.Error
+}
+
+func TestClientCredentials(t *testing.T) {
+	h, _, ks := setup(t)
+	grant := url.Values{"grant_type": {"client_credentials"}}
+
+	for name, rec := range map[string]*httptest.ResponseRecorder{
+		"client_secret_basic": form(t, h, grant, "orders", ordersSecret),
+		"client_secret_post":  form(t, h, url.Values{"grant_type": {"client_credentials"}, "client_id": {"orders"}, "client_secret": {ordersSecret}}, "", ""),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("got %d %s", rec.Code, rec.Body)
+			}
+			var tok struct {
+				AccessToken string `json:"access_token"`
+				ExpiresIn   int    `json:"expires_in"`
+			}
+			_ = json.Unmarshal(rec.Body.Bytes(), &tok)
+			if tok.ExpiresIn != 300 {
+				t.Fatalf("service token lives %ds, want 300", tok.ExpiresIn)
+			}
+			c, err := token.Verifier{Keys: ks.Lookup, Issuer: "http://auth:8081", Audience: "ticketmesh", Now: func() time.Time { return now }}.Verify(tok.AccessToken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.Subject != "svc:orders" || !c.HasRole("service") || c.HasRole("buyer") {
+				t.Fatalf("claims %+v", c)
+			}
+		})
+	}
+}
+
+func TestClientCredentialsRejects(t *testing.T) {
+	h, _, _ := setup(t)
+	grant := url.Values{"grant_type": {"client_credentials"}}
+	tests := []struct {
+		name       string
+		rec        *httptest.ResponseRecorder
+		status     int
+		code       string
+		authHeader bool
+	}{
+		{"wrong secret", form(t, h, grant, "orders", "not-the-secret"), 401, "invalid_client", true},
+		{"unknown client", form(t, h, grant, "ghost", "whatever-secret"), 401, "invalid_client", true},
+		{"no credentials", form(t, h, grant, "", ""), 401, "invalid_client", true},
+		{"wrong grant", form(t, h, url.Values{"grant_type": {"password"}}, "orders", ordersSecret), 400, "unsupported_grant_type", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.rec.Code != tc.status || oauthCode(tc.rec) != tc.code {
+				t.Fatalf("got %d %s", tc.rec.Code, tc.rec.Body)
+			}
+			if tc.authHeader && tc.rec.Header().Get("WWW-Authenticate") == "" {
+				t.Error("401 without WWW-Authenticate")
+			}
+		})
+	}
+	// Unknown client and wrong secret must be indistinguishable.
+	if a, b := tests[0].rec.Body.String(), tests[1].rec.Body.String(); a != b {
+		t.Errorf("unknown client and wrong secret differ:\n%s\n%s", a, b)
 	}
 }
