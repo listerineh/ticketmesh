@@ -1,0 +1,236 @@
+# ticketmesh
+
+[![ci](https://github.com/listerineh/ticketmesh/actions/workflows/ci.yml/badge.svg)](https://github.com/listerineh/ticketmesh/actions/workflows/ci.yml)
+[![commitlint](https://github.com/listerineh/ticketmesh/actions/workflows/commitlint.yml/badge.svg)](https://github.com/listerineh/ticketmesh/actions/workflows/commitlint.yml)
+![Go](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)
+![Node](https://img.shields.io/badge/Node-22-339933?logo=nodedotjs&logoColor=white)
+![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-OTLP-425CC7?logo=opentelemetry&logoColor=white)
+
+[English](README.md) · **Español**
+
+Backend distribuido de venta de entradas para **flash sales**: miles de compradores compiten por los mismos asientos en poco tiempo, y el sistema nunca debe vender un asiento dos veces.
+
+Es un proyecto de aprendizaje y portfolio, construido desde cero en slices verticales delgados. El gateway, el servicio de auth y su sidecar, los eventos y las sagas y el pipeline de observabilidad se construyen aquí, sin frameworks que escondan cómo funcionan. Cada fase corre de punta a punta en Docker Compose y trae tests contra dependencias reales.
+
+> **Estado:** fases 0 a 3 de 10 listas (gateway, catálogo, observabilidad y auth). Ver el [roadmap](#roadmap).
+
+## Arquitectura
+
+```mermaid
+flowchart LR
+    client([Cliente])
+
+    subgraph edge[Borde]
+        gw[gateway<br/><sub>Go</sub>]
+    end
+
+    subgraph identity[Identidad]
+        auth[auth<br/><sub>Go</sub>]
+        authdb[(Postgres)]
+        auth --- authdb
+    end
+
+    subgraph catalogpod[catálogo · mismo namespace de red]
+        sc[sidecar<br/><sub>Go · :4000</sub>]
+        cat[catalog<br/><sub>Node/TS · 127.0.0.1:3000</sub>]
+        sc -->|loopback| cat
+    end
+    mongo[(API de MongoDB)]
+    cat --- mongo
+
+    subgraph planned[Planificado]
+        nats{{NATS JetStream}}
+        inv[inventory<br/><sub>Go · Postgres + Redis</sub>]
+        ord[orders<br/><sub>Python · Postgres</sub>]
+        pay[payments<br/><sub>Python · Postgres</sub>]
+        notif[notifier<br/><sub>Node/TS · WebSocket</sub>]
+    end
+
+    subgraph obs[Observabilidad]
+        otel[OTel Collector]
+        jaeger[Jaeger]
+        prom[Prometheus]
+        graf[Grafana]
+        otel --> jaeger & prom
+        graf --> jaeger & prom
+    end
+
+    client -->|HTTPS| gw
+    gw -->|/v1/events| sc
+    gw -->|/v1/auth, /.well-known| auth
+    sc -.->|JWKS, en caché| auth
+
+    cat -.->|outbox| nats
+    nats -.-> inv
+    ord -.->|gRPC| inv
+    ord -.-> nats
+    nats -.-> pay & notif
+
+    gw & sc & cat & auth -.->|OTLP| otel
+
+    classDef plannedNode stroke-dasharray: 5 5,opacity:0.7
+    class nats,inv,ord,pay,notif plannedNode
+```
+
+Las cajas y flechas punteadas son fases planificadas. [docs/architecture.md](docs/architecture.md) explica cada componente, y los ADRs explican por qué.
+
+### Una request de punta a punta
+
+Crear un evento es hoy la ruta más protegida. El gateway rutea, el sidecar autoriza, y el servicio solo ve una identidad verificada.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor C as Cliente
+    participant G as gateway
+    participant A as auth
+    participant S as sidecar del catálogo
+    participant K as catalog
+    participant M as MongoDB
+
+    C->>G: POST /v1/auth/token {email, password}
+    G->>A: reenvía
+    A-->>C: 200 {access_token (RS256, 15 min)}
+
+    C->>G: POST /v1/events + token Bearer
+    Note over G: traza nueva (el traceparent del cliente queda como link)<br/>borra X-User-*, pone X-Request-Id
+    G->>S: reenvía con el traceparent del gateway
+    Note over S: política: POST /v1/events = role:organizer<br/>verifica alg, kid, firma y luego iss/aud/exp
+    alt sin token, falsificado, alterado o expirado
+        S-->>C: 401 + WWW-Authenticate
+    else token válido, rol incorrecto
+        S-->>C: 403 insufficient_role
+    else organizador
+        S->>K: X-User-Id, X-User-Roles (sin Authorization)
+        K->>M: inserta el evento (createdBy = sub del token)
+        K-->>C: 201 Created + Location, X-Trace-Id
+    end
+```
+
+## Qué contiene
+
+| Componente | Lenguaje | Store | Responsabilidades | Estado |
+|---|---|---|---|---|
+| [`gateway`](gateway/) | Go (stdlib) | ninguno | Ruteo por prefijo, request IDs, timeouts, límite de body, readiness que agrega la de los upstreams, drain ordenado. Inicia sus propias trazas como raíz pública. | listo |
+| [`identity`](identity/) · auth | Go | Postgres | Registro, contraseñas argon2id, tokens RS256, JWKS, discovery OIDC, rotación de llaves | listo |
+| [`identity`](identity/) · sidecar | Go | caché de JWKS | Política por ruta que niega por defecto, verificación de token y rol, headers de identidad confiables | listo |
+| [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | API de MongoDB | Eventos y layout del mapa de asientos, paginación por cursor | listo |
+| inventory | Go | Postgres + Redis | Estado de asientos, holds atómicos, gRPC `Hold/Confirm/Release` | fase 4–5 |
+| orders | Python · FastAPI | Postgres | Órdenes con `Idempotency-Key`, orquestador de la saga | fase 6–7 |
+| payments | Python · FastAPI | Postgres | Proveedor simulado con inyección de fallos | fase 7 |
+| notifier | Node · TypeScript | API de MongoDB | Notificaciones de tickets en tiempo real por WebSocket | fase 8 |
+
+## Prácticas de ingeniería
+
+- **Zero trust entre servicios.**
+  - Cada servicio escucha en loopback detrás de un sidecar de auth.
+  - Los headers de identidad los pone solo el sidecar, y solo después de verificar el token.
+  - Ver el [ADR 0004](docs/adr/0004-auth-tokens-and-sidecar.md).
+- **Seguridad probada contra ataques conocidos:**
+  - `alg=none`;
+  - confusión de algoritmo HS256/RS256;
+  - payload alterado después de firmar;
+  - una llave ajena que reclama nuestro `kid`;
+  - headers `X-User-*` falsificados;
+  - enumeración de usuarios por el tiempo de respuesta del login.
+- **Observabilidad desde el día uno.**
+  - Trazas OpenTelemetry y métricas RED en cada servicio; los logs llevan `trace_id`.
+  - El e2e verifica que una sola traza cubre gateway → sidecar → catálogo → MongoDB.
+- **Tests en todos los niveles, contra dependencias reales.** CI corre Postgres y MongoDB reales y **falla si un test de integración o e2e se salta**. El e2e recorre todo el stack de Compose solo a través del gateway.
+- **Operabilidad.**
+  - La configuración es env 12-factor, validada al arrancar, y reporta todos los errores juntos.
+  - `/healthz` y `/readyz` son endpoints separados.
+  - Con SIGTERM, la readiness falla primero, luego el servicio espera un tiempo de drain y después terminan las requests en curso.
+- **Contenedores:** builds multi-stage, runtime distroless, usuario no root, imágenes base fijadas.
+- **Cadena de suministro:**
+  - `govulncheck` y `npm audit` corren en CI;
+  - los lockfiles se verifican;
+  - las llaves de firma viven en volúmenes o Secret Manager, nunca en el repo.
+- **El costo es un requisito:** en local solo se usa software open source, y en la nube se apunta a free tiers ([ADR 0001](docs/adr/0001-document-store-mongodb-api-on-firestore.md), [ADR 0003](docs/adr/0003-observability-backends-at-zero-cost.md)).
+- **Conventional Commits**, validados con commitlint en local y en CI.
+- **Solo números medidos.** [docs/verified-facts.md](docs/verified-facts.md) registra cada resultado con el comando que lo produjo y sus condiciones.
+
+## Inicio rápido
+
+Requiere Docker, Go 1.27 y Node 22.
+
+```bash
+git clone https://github.com/listerineh/ticketmesh && cd ticketmesh
+git config core.hooksPath .githooks   # validación de mensajes de commit
+make up                               # todo el stack, healthy
+make e2e                              # suite e2e a través del gateway
+```
+
+Pruébalo:
+
+```bash
+# Una lectura pública
+curl -s localhost:8080/v1/events | jq
+
+# Login como el organizador local (credenciales de prueba que crea compose)
+TOKEN=$(curl -s localhost:8080/v1/auth/token \
+  -d '{"email":"organizer@ticketmesh.test","password":"local-organizer-pass"}' | jq -r .access_token)
+
+# Crear un evento; la respuesta trae X-Trace-Id
+curl -si localhost:8080/v1/events -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{
+  "slug":"demo-night","name":"Demo Night","venue":{"name":"Teatro Sucre","city":"Quito"},
+  "startsAt":"2027-06-01T20:00:00-05:00","currency":"USD",
+  "seatMap":{"sections":[{"id":"platea","name":"Platea","priceCents":5000,"rows":[{"label":"A","seats":20}]}]}}'
+```
+
+Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus** está en <http://localhost:9090> y **Grafana** en <http://localhost:3000>. Todas las UIs escuchan solo en `127.0.0.1`.
+
+### Targets de make
+
+| Target | Qué hace |
+|---|---|
+| `make up` / `make down` | Levanta el stack y espera a que esté healthy / lo baja y borra sus volúmenes |
+| `make e2e` | Levanta el stack y corre el e2e a través del gateway |
+| `make test` | Tests unitarios de todos los servicios |
+| `make test-identity-it` | Integración de identity con un Postgres desechable |
+| `make test-catalog-it` | Integración del catálogo con un MongoDB desechable |
+| `make rotate-keys` | Agrega una llave de firma nueva; los tokens firmados con la anterior siguen siendo válidos |
+| `make logs` | Sigue los logs de la aplicación |
+
+## Estructura del repo
+
+```
+gateway/      proxy de borde en Go
+identity/     servicio auth + sidecar en Go (un módulo, dos binarios)
+catalog/      servicio de eventos en Node/TS
+e2e/          suite e2e en Go, habla solo con el gateway
+observability/  configuración del collector, Prometheus y Grafana
+docs/         spec, arquitectura, plan, ADRs, hechos verificados
+```
+
+## Roadmap
+
+| Fase | Slice | Estado |
+|---|---|---|
+| 0 | Base: spec, arquitectura, plan, Conventional Commits | ✅ |
+| 1 | Gateway + catálogo sobre MongoDB, Compose, CI | ✅ |
+| 2 | Observabilidad: OpenTelemetry, Jaeger, Prometheus, Grafana | ✅ |
+| 3 | Servicio de auth + sidecar: JWT RS256, JWKS, rotación de llaves | ✅ |
+| 4 | NATS JetStream, outbox del catálogo, consumidor idempotente en inventario | 🚧 siguiente |
+| 5 | Holds de asientos: Redis + Postgres, gRPC, prueba de no sobreventa | ⏳ |
+| 6 | Órdenes (FastAPI) con claves de idempotencia | ⏳ |
+| 7 | Pagos + saga con compensaciones | ⏳ |
+| 8 | Notifier (WebSocket), rate limiting, circuit breaker, pruebas de carga | ⏳ |
+| 9 | Terraform para GCP, solo plan en CI | ⏳ |
+
+Plan completo: [docs/plan.md](docs/plan.md).
+
+## Documentación
+
+- [Spec](docs/spec.md): objetivos, flujos, requisitos no funcionales
+- [Arquitectura](docs/architecture.md): servicios, datos, comunicación, estrategia de tests
+- [Plan](docs/plan.md): fases como slices verticales
+- [Decisiones (ADRs)](docs/adr/):
+  - [0001](docs/adr/0001-document-store-mongodb-api-on-firestore.md) API de MongoDB sobre Firestore, elegida por costo;
+  - [0003](docs/adr/0003-observability-backends-at-zero-cost.md) observabilidad a costo cero;
+  - [0004](docs/adr/0004-auth-tokens-and-sidecar.md) access tokens y el sidecar.
+- [Hechos verificados](docs/verified-facts.md): solo resultados medidos
+
+## Licencia
+
+[MIT](LICENSE)
