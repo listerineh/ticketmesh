@@ -53,12 +53,12 @@ type jaegerTrace struct {
 
 // TestOneTraceSpansGatewayCatalogAndMongo proves context propagation end to
 // end: the trace ID the gateway returns finds spans from the gateway, the
-// catalog and the catalog's MongoDB query in Jaeger.
+// catalog's sidecar, the catalog and its MongoDB query in Jaeger.
 func TestOneTraceSpansGatewayCatalogAndMongo(t *testing.T) {
 	base := gatewayURL(t)
 	jaeger := envOrSkip(t, "JAEGER_URL")
 
-	resp, body := do(t, http.MethodPost, base+"/v1/events", event("e2e-trace-"+suffix()), nil)
+	resp, body := do(t, http.MethodPost, base+"/v1/events", event("e2e-trace-"+suffix()), asOrganizer(t))
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create: %d %s", resp.StatusCode, body)
 	}
@@ -94,6 +94,8 @@ func TestOneTraceSpansGatewayCatalogAndMongo(t *testing.T) {
 		switch {
 		case !services["gateway"]:
 			return "no gateway span"
+		case !services["catalog-sidecar"]:
+			return "no catalog-sidecar span"
 		case !services["catalog"]:
 			return "no catalog span (traceparent not propagated?)"
 		case !mongo:

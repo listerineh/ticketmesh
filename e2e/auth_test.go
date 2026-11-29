@@ -1,0 +1,176 @@
+package e2e
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// The organizer is seeded by compose (AUTH_DEV_SEED_ORGANIZER). These are
+// test credentials for the local stack only.
+func organizerCreds() map[string]string {
+	email := os.Getenv("E2E_ORGANIZER_EMAIL")
+	if email == "" {
+		email = "organizer@ticketmesh.test"
+	}
+	pw := os.Getenv("E2E_ORGANIZER_PASSWORD")
+	if pw == "" {
+		pw = "local-organizer-pass"
+	}
+	return map[string]string{"email": email, "password": pw}
+}
+
+func login(t *testing.T, base string, creds map[string]string) string {
+	t.Helper()
+	resp, body := do(t, http.MethodPost, base+"/v1/auth/token", creds, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login %s: %d %s", creds["email"], resp.StatusCode, body)
+	}
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Errorf("token response is cacheable: %q", resp.Header.Get("Cache-Control"))
+	}
+	var tok struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.Unmarshal(body, &tok)
+	return tok.AccessToken
+}
+
+var (
+	orgOnce  sync.Once
+	orgToken string
+)
+
+// asOrganizer returns headers that authenticate as the seeded organizer.
+func asOrganizer(t *testing.T) map[string]string {
+	t.Helper()
+	base := gatewayURL(t)
+	orgOnce.Do(func() { orgToken = login(t, base, organizerCreds()) })
+	return map[string]string{"Authorization": "Bearer " + orgToken}
+}
+
+func bearer(tok string) map[string]string { return map[string]string{"Authorization": "Bearer " + tok} }
+
+func claimsOf(t *testing.T, tok string) map[string]any {
+	t.Helper()
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		t.Fatalf("not a JWT: %q", tok)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c map[string]any
+	_ = json.Unmarshal(raw, &c)
+	return c
+}
+
+// TestAuthzThroughGatewayAndSidecar walks the access matrix of POST
+// /v1/events end to end: gateway → catalog sidecar → catalog.
+func TestAuthzThroughGatewayAndSidecar(t *testing.T) {
+	base := gatewayURL(t)
+
+	buyerCreds := map[string]string{"email": "buyer-" + suffix() + "@ticketmesh.test", "password": "a-long-buyer-password"}
+	if resp, body := do(t, http.MethodPost, base+"/v1/auth/register", buyerCreds, nil); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register: %d %s", resp.StatusCode, body)
+	}
+	buyer := login(t, base, buyerCreds)
+	org := asOrganizer(t)
+
+	// alg=none forgery claiming the organizer role.
+	noneToken := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." +
+		base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"http://auth:8081","sub":"x","aud":"ticketmesh","exp":4102444800,"roles":["organizer"]}`)) + "."
+
+	// A real token with its payload swapped for one claiming organizer.
+	parts := strings.Split(buyer, ".")
+	escalated := parts[0] + "." + base64.RawURLEncoding.EncodeToString([]byte(
+		`{"iss":"http://auth:8081","sub":"x","aud":"ticketmesh","exp":4102444800,"roles":["organizer"]}`)) + "." + parts[2]
+
+	tests := []struct {
+		name    string
+		headers map[string]string
+		status  int
+		code    string
+	}{
+		{"no token", nil, http.StatusUnauthorized, "unauthorized"},
+		{"spoofed identity headers", map[string]string{"X-User-Id": "admin", "X-User-Roles": "organizer"}, http.StatusUnauthorized, "unauthorized"},
+		{"alg none forgery", bearer(noneToken), http.StatusUnauthorized, "unauthorized"},
+		{"tampered payload", bearer(escalated), http.StatusUnauthorized, "unauthorized"},
+		{"buyer lacks the role", bearer(buyer), http.StatusForbidden, "insufficient_role"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, body := do(t, http.MethodPost, base+"/v1/events", event("e2e-authz-"+suffix()), tc.headers)
+			var e struct {
+				Error struct{ Code string } `json:"error"`
+			}
+			_ = json.Unmarshal(body, &e)
+			if resp.StatusCode != tc.status || e.Error.Code != tc.code {
+				t.Fatalf("got %d %s", resp.StatusCode, body)
+			}
+			if resp.StatusCode == http.StatusUnauthorized && resp.Header.Get("WWW-Authenticate") == "" {
+				t.Error("401 without WWW-Authenticate")
+			}
+		})
+	}
+
+	t.Run("organizer creates, createdBy is the token subject", func(t *testing.T) {
+		resp, body := do(t, http.MethodPost, base+"/v1/events", event("e2e-authz-"+suffix()), org)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("got %d %s", resp.StatusCode, body)
+		}
+		var ev struct {
+			CreatedBy string `json:"createdBy"`
+		}
+		_ = json.Unmarshal(body, &ev)
+		if sub := claimsOf(t, orgToken)["sub"]; ev.CreatedBy == "" || ev.CreatedBy != sub {
+			t.Fatalf("createdBy %q, token sub %v", ev.CreatedBy, sub)
+		}
+	})
+
+	t.Run("reads stay public", func(t *testing.T) {
+		if resp, body := do(t, http.MethodGet, base+"/v1/events?limit=1", nil, nil); resp.StatusCode != http.StatusOK {
+			t.Fatalf("got %d %s", resp.StatusCode, body)
+		}
+	})
+}
+
+func TestTokenClaimsAndDiscovery(t *testing.T) {
+	base := gatewayURL(t)
+	c := claimsOf(t, strings.TrimPrefix(asOrganizer(t)["Authorization"], "Bearer "))
+	if c["iss"] != "http://auth:8081" || c["aud"] != "ticketmesh" || c["jti"] == "" {
+		t.Errorf("claims %v", c)
+	}
+	if exp, iat := c["exp"].(float64), c["iat"].(float64); exp-iat != 900 {
+		t.Errorf("token lifetime %vs, want 900s", exp-iat)
+	}
+
+	resp, body := do(t, http.MethodGet, base+"/.well-known/openid-configuration", nil, nil)
+	var d map[string]any
+	_ = json.Unmarshal(body, &d)
+	if resp.StatusCode != http.StatusOK || d["jwks_uri"] != "http://auth:8081/.well-known/jwks.json" {
+		t.Fatalf("discovery: %d %s", resp.StatusCode, body)
+	}
+	resp, body = do(t, http.MethodGet, base+"/.well-known/jwks.json", nil, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"kty":"RSA"`) || strings.Contains(string(body), `"d":`) {
+		t.Fatalf("jwks: %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestLoginFailuresAreUniform(t *testing.T) {
+	base := gatewayURL(t)
+	for name, creds := range map[string]map[string]string{
+		"wrong password": {"email": organizerCreds()["email"], "password": "definitely-not-it"},
+		"unknown user":   {"email": "ghost-" + suffix() + "@ticketmesh.test", "password": "definitely-not-it"},
+	} {
+		resp, body := do(t, http.MethodPost, base+"/v1/auth/token", creds, nil)
+		if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(body), "invalid_credentials") {
+			t.Errorf("%s: %d %s", name, resp.StatusCode, body)
+		}
+	}
+}

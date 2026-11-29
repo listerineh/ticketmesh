@@ -92,7 +92,9 @@ func TestCreateThenReadThroughGateway(t *testing.T) {
 	slug := "e2e-" + suffix()
 	reqID := "e2e-req-" + suffix()
 
-	resp, body := do(t, http.MethodPost, base+"/v1/events", event(slug), map[string]string{"X-Request-Id": reqID})
+	headers := asOrganizer(t)
+	headers["X-Request-Id"] = reqID
+	resp, body := do(t, http.MethodPost, base+"/v1/events", event(slug), headers)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create: %d %s", resp.StatusCode, body)
 	}
@@ -118,7 +120,7 @@ func TestCreateThenReadThroughGateway(t *testing.T) {
 		t.Fatalf("fetched %+v, want %+v", fetched, created)
 	}
 
-	resp, body = do(t, http.MethodPost, base+"/v1/events", event(slug), nil)
+	resp, body = do(t, http.MethodPost, base+"/v1/events", event(slug), asOrganizer(t))
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("duplicate slug: %d %s", resp.StatusCode, body)
 	}
@@ -127,7 +129,7 @@ func TestCreateThenReadThroughGateway(t *testing.T) {
 func TestListPaginatesThroughGateway(t *testing.T) {
 	base := gatewayURL(t)
 	for range 3 {
-		if resp, body := do(t, http.MethodPost, base+"/v1/events", event("e2e-page-"+suffix()), nil); resp.StatusCode != http.StatusCreated {
+		if resp, body := do(t, http.MethodPost, base+"/v1/events", event("e2e-page-"+suffix()), asOrganizer(t)); resp.StatusCode != http.StatusCreated {
 			t.Fatalf("seed: %d %s", resp.StatusCode, body)
 		}
 	}
@@ -173,10 +175,15 @@ func TestErrorEnvelopes(t *testing.T) {
 		{"unknown route (gateway)", http.MethodGet, "/v1/nope", nil, http.StatusNotFound, "route_not_found"},
 		{"unknown event (catalog)", http.MethodGet, "/v1/events/does-not-exist", nil, http.StatusNotFound, "not_found"},
 		{"invalid body (catalog)", http.MethodPost, "/v1/events", map[string]any{"slug": "Bad Slug"}, http.StatusBadRequest, "validation_failed"},
+		{"write without token (sidecar)", http.MethodPost, "/v1/events", map[string]any{"slug": "x"}, http.StatusUnauthorized, "unauthorized"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, body := do(t, tc.method, base+tc.path, tc.body, nil)
+			headers := map[string]string(nil)
+			if tc.code == "validation_failed" {
+				headers = asOrganizer(t)
+			}
+			resp, body := do(t, tc.method, base+tc.path, tc.body, headers)
 			var e struct {
 				Error struct {
 					Code      string `json:"code"`
