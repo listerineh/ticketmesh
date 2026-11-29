@@ -137,9 +137,45 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
+  orders:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: orders } }
+    services:
+      postgres:
+        image: postgres:17.6-alpine
+        env: { POSTGRES_USER: orders, POSTGRES_PASSWORD: orders, POSTGRES_DB: orders_test }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U orders -d orders_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      ORDERS_TEST_DATABASE_URL: postgresql+asyncpg://orders:orders@localhost:5432/orders_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v10.3.3
+        with: { version: 0.13.1, enable-cache: true, cache-dependency-glob: orders/uv.lock }
+      - name: install exactly what is locked
+        run: uv sync --frozen
+      - run: uv run ruff check src tests
+      - run: uv run ruff format --check src tests
+      - run: uv run mypy
+      - name: generated gRPC stubs are up to date
+        working-directory: .
+        run: |
+          make gen-python
+          test -z "$(git status --porcelain -- orders/gen)" || (git status --porcelain -- orders/gen && echo "run make gen-python and commit" && exit 1)
+      - name: tests (real Postgres, real gRPC sockets)
+        run: uv run pytest -v -rs 2>&1 | tee test.log
+      - name: integration tests must not be skipped in CI
+        run: "! grep -q SKIPPED test.log"
+      - name: known vulnerabilities in locked dependencies
+        run: |
+          uv export --frozen --no-dev --no-hashes --no-emit-project > requirements.lock.txt
+          uvx --from pip-audit==2.10.1 pip-audit --strict --disable-pip --requirement requirements.lock.txt
+
   e2e:
     runs-on: ubuntu-latest
-    needs: [contracts, gateway, identity, catalog, inventory]
+    needs: [contracts, gateway, identity, catalog, inventory, orders]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -153,7 +189,7 @@ jobs:
       - name: e2e tests must not be skipped in CI
         run: "! grep -q -- '--- SKIP' e2e/test.log"
       - name: graceful stop
-        run: docker compose stop -t 20 && docker compose logs --no-color gateway catalog auth catalog-sidecar inventory inventory-sidecar | grep -E '"(draining|stopped)"'
+        run: docker compose stop -t 20 && docker compose logs --no-color gateway catalog auth catalog-sidecar inventory inventory-sidecar orders orders-sidecar | grep -E '"(draining|stopped)"'
       - name: logs on failure
         if: failure()
         run: docker compose logs --no-color
