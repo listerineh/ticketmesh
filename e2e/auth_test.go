@@ -174,3 +174,40 @@ func TestLoginFailuresAreUniform(t *testing.T) {
 		}
 	}
 }
+
+// TestServiceTokenThroughGateway: the client_credentials grant (RFC 6749
+// §4.4) that services use to call each other.
+func TestServiceTokenThroughGateway(t *testing.T) {
+	base := gatewayURL(t)
+	post := func(user, pass string) (*http.Response, map[string]any) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, base+"/v1/auth/token", strings.NewReader("grant_type=client_credentials"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.SetBasicAuth(user, pass)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var body map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		return resp, body
+	}
+
+	resp, body := post("orders", "local-orders-client-secret-0001")
+	if resp.StatusCode != http.StatusOK || body["expires_in"] != 300.0 {
+		t.Fatalf("got %d %v", resp.StatusCode, body)
+	}
+	c := claimsOf(t, body["access_token"].(string))
+	if c["sub"] != "svc:orders" {
+		t.Errorf("sub %v", c["sub"])
+	}
+	if roles, _ := c["roles"].([]any); len(roles) != 1 || roles[0] != "service" {
+		t.Errorf("roles %v", c["roles"])
+	}
+
+	resp, body = post("orders", "wrong-secret-wrong-secret")
+	if resp.StatusCode != http.StatusUnauthorized || body["error"] != "invalid_client" {
+		t.Fatalf("wrong secret: %d %v", resp.StatusCode, body)
+	}
+}
