@@ -10,13 +10,18 @@ A distributed ticketing backend for flash sales, built from scratch as a learnin
 
 ### Status
 
-Phases 1 and 2 are done.
+Phases 1 to 3 are done.
 - **gateway (Go):**
   - prefix routing, request IDs, timeouts, body limits;
   - JSON logs with `trace_id`;
   - health and readiness, graceful shutdown;
   - OpenTelemetry traces and metrics; the gateway starts its own trace and links the client's.
-- **catalog (Node/TS + MongoDB):** create, get and list events with keyset pagination, instrumented with OpenTelemetry.
+- **identity (Go):**
+  - **auth** service (Postgres): registration, argon2id passwords, RS256 access tokens, JWKS, OIDC discovery, key rotation by adding a key file;
+  - **sidecar:** default-deny route policy, token and role checks, identity headers it sets itself.
+
+  See [ADR 0004](docs/adr/0004-auth-tokens-and-sidecar.md).
+- **catalog (Node/TS + MongoDB):** events with keyset pagination, instrumented with OpenTelemetry. It listens on loopback behind its sidecar: reads are public, creating an event needs the `organizer` role.
 - **Observability (local, free):** OTel Collector → Jaeger ([localhost:16686](http://localhost:16686)), Prometheus ([localhost:9090](http://localhost:9090)) and Grafana ([localhost:3000](http://localhost:3000)). [ADR 0003](docs/adr/0003-observability-backends-at-zero-cost.md) covers keeping cloud costs at zero.
 
 ### Run it
@@ -26,6 +31,8 @@ make up                 # gateway on http://localhost:8080
 make e2e                # e2e tests through the gateway
 make test               # unit tests
 make test-catalog-it    # catalog integration tests on a throwaway MongoDB
+make test-identity-it   # identity integration tests on a throwaway Postgres
+make rotate-keys        # add a new signing key (old tokens stay valid)
 make down
 ```
 
@@ -41,13 +48,18 @@ Backend distribuido de venta de entradas con flash sales, construido desde cero 
 
 ### Estado
 
-Las fases 1 y 2 están listas.
+Las fases 1 a 3 están listas.
 - **gateway (Go):**
   - ruteo por prefijo, request IDs, timeouts, límite de body;
   - logs JSON con `trace_id`;
   - health y readiness, apagado ordenado;
   - trazas y métricas OpenTelemetry; el gateway inicia su propia traza y enlaza la del cliente.
-- **catalog (Node/TS + MongoDB):** crear, obtener y listar eventos con paginación por cursor, instrumentado con OpenTelemetry.
+- **identity (Go):**
+  - servicio **auth** (Postgres): registro, contraseñas con argon2id, access tokens RS256, JWKS, discovery OIDC, rotación de llaves agregando un archivo;
+  - **sidecar:** política por ruta que niega por defecto, verificación de token y rol, y headers de identidad que pone él mismo.
+
+  Ver [ADR 0004](docs/adr/0004-auth-tokens-and-sidecar.md).
+- **catalog (Node/TS + MongoDB):** eventos con paginación por cursor, instrumentado con OpenTelemetry. Escucha solo en loopback detrás de su sidecar: leer es público, crear un evento exige el rol `organizer`.
 - **Observabilidad (local, gratis):** OTel Collector → Jaeger ([localhost:16686](http://localhost:16686)), Prometheus ([localhost:9090](http://localhost:9090)) y Grafana ([localhost:3000](http://localhost:3000)). El [ADR 0003](docs/adr/0003-observability-backends-at-zero-cost.md) explica cómo mantener el costo en la nube en cero.
 
 ### Correrlo
@@ -57,6 +69,8 @@ make up                 # gateway en http://localhost:8080
 make e2e                # tests e2e a través del gateway
 make test               # tests unitarios
 make test-catalog-it    # integración del catálogo con un MongoDB desechable
+make test-identity-it   # integración de identity con un Postgres desechable
+make rotate-keys        # agrega una llave de firma nueva (los tokens viejos siguen siendo válidos)
 make down
 ```
 

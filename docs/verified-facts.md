@@ -13,6 +13,22 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   - the `X-Trace-Id` the gateway returns finds one trace in Jaeger, with spans from `gateway`, from `catalog`, and a MongoDB span under `catalog`. It appeared in Jaeger 6.05 s after the request: batch export delay, not request latency;
   - `http.server.request.duration` series reach Prometheus for both `gateway` and `catalog`, through the collector.
 
+- 2026-11-29, darwin/arm64, Docker Desktop: phase 3 `make e2e` brought 18 containers to healthy. That count includes `auth-keygen` exiting successfully and `postgres:17.6-alpine` for auth. It passed 11 e2e tests (21 cases) through the gateway. On `POST /v1/events`:
+  - 401 with no token, with spoofed `X-User-*` headers, with an `alg=none` forgery, and with a payload tampered after signing; 401 responses carry `WWW-Authenticate`;
+  - 403 `insufficient_role` for a buyer;
+  - 201 for the seeded organizer, with `createdBy` equal to the token `sub`.
+
+  Also:
+  - `GET /v1/events` stays public;
+  - a wrong password and an unknown user both get 401 `invalid_credentials`;
+  - tokens carry `iss`, `aud` and `jti` and live 900 s;
+  - JWKS has no private members;
+  - the Jaeger trace now includes `catalog-sidecar`.
+- 2026-11-29, darwin/arm64, `postgres:17.6-alpine` in Docker Desktop: `make test-identity-it` passed:
+  - 5 concurrent migrators applied exactly 1 migration in total;
+  - 20 concurrent registrations of one email, alternating case, gave 1 success and 19 `ErrEmailTaken`;
+  - upsert resets password and roles.
+
 ## Facts about the code (not performance claims)
 
 - 2026-11-28, Go 1.27.4, darwin/arm64: the gateway unit suite passes with `-race`. It covers config, routing, proxy errors, middleware, readiness, and graceful shutdown with an in-flight request.
@@ -22,6 +38,20 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   - 10 concurrent creates with one slug give exactly 1 success and 9 `ConflictError`;
   - keyset pagination covers ties on `startsAt`;
   - the status query uses the `status_startsAt` index.
+
+- 2026-11-29, Go 1.27.4: the `identity/internal/token` suite rejects every case with the expected error:
+  - `alg=none`, with and without a signature;
+  - HS256 signed with the RSA public key as the HMAC secret;
+  - lowercase `rs256`;
+  - an unknown kid;
+  - a valid signature from another key that claims our kid;
+  - a payload swapped after signing;
+  - expired beyond the 30 s leeway, not yet valid, wrong issuer, wrong audience, missing subject;
+  - 1024-bit keys, for signing and in JWKS.
+
+  A token signed before a key rotation still verifies after it.
+- 2026-11-29: 100 lookups of unknown kids within 30 s cause exactly 1 JWKS fetch from the sidecar cache.
+- 2026-11-29: `golang.org/x/net` v0.59.0 → v0.62.0 in the gateway after `govulncheck` failed CI. The findings were GO-2026-6603, 6610, 6611, 6612 and 6617, reachable through the OTLP gRPC exporters. OSV lists no vulnerabilities for v0.62.0.
 
 ## Pending runs
 
