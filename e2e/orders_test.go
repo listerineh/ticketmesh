@@ -10,21 +10,66 @@ import (
 )
 
 type orderOut struct {
-	OrderID          string   `json:"orderId"`
-	Status           string   `json:"status"`
-	HoldID           string   `json:"holdId"`
-	TotalCents       int      `json:"totalCents"`
-	Currency         string   `json:"currency"`
-	RejectionReason  string   `json:"rejectionReason"`
-	UnavailableSeats []string `json:"unavailableSeats"`
+	OrderID            string   `json:"orderId"`
+	Status             string   `json:"status"`
+	HoldID             string   `json:"holdId"`
+	TotalCents         int      `json:"totalCents"`
+	Currency           string   `json:"currency"`
+	RejectionReason    string   `json:"rejectionReason"`
+	UnavailableSeats   []string `json:"unavailableSeats"`
+	PaymentID          string   `json:"paymentId"`
+	CancellationReason string   `json:"cancellationReason"`
 }
 
+// placeOrder pays with tok_ok, the simulated provider's "approved" token.
 func placeOrder(t *testing.T, base, token, key, event string, seats ...string) (*http.Response, orderOut) {
 	t.Helper()
-	resp, body := do(t, http.MethodPost, base+"/v1/orders", map[string]any{"eventId": event, "seatIds": seats}, holdHeaders(token, key))
+	return placeOrderPaying(t, base, token, key, event, "tok_ok", seats...)
+}
+
+// placeOrderPaying sends paymentToken (omitted when empty).
+func placeOrderPaying(t *testing.T, base, token, key, event, paymentToken string, seats ...string) (*http.Response, orderOut) {
+	t.Helper()
+	body := map[string]any{"eventId": event, "seatIds": seats}
+	if paymentToken != "" {
+		body["paymentToken"] = paymentToken
+	}
+	resp, raw := do(t, http.MethodPost, base+"/v1/orders", body, holdHeaders(token, key))
 	var o orderOut
-	_ = json.Unmarshal(body, &o)
+	_ = json.Unmarshal(raw, &o)
 	return resp, o
+}
+
+type seatCounts struct {
+	Available int `json:"available"`
+	Held      int `json:"held"`
+	Sold      int `json:"sold"`
+}
+
+func seats(t *testing.T, base, event string) seatCounts {
+	t.Helper()
+	_, b := do(t, http.MethodGet, base+"/v1/inventory/events/"+event+"/seats", nil, nil)
+	var sum seatCounts
+	if err := json.Unmarshal(b, &sum); err != nil {
+		t.Fatalf("seat summary: %v: %s", err, b)
+	}
+	return sum
+}
+
+// orderEventually polls the order until it reaches want (the saga is async).
+func orderEventually(t *testing.T, base, token, orderID, want string, timeout time.Duration) orderOut {
+	t.Helper()
+	var o orderOut
+	eventually(t, timeout, func() string {
+		_, b := do(t, http.MethodGet, base+"/v1/orders/"+orderID, nil, bearer(token))
+		o = orderOut{}
+		_ = json.Unmarshal(b, &o)
+		if o.Status != want {
+			return fmt.Sprintf("order is %q, want %q", o.Status, want)
+		}
+		return ""
+	})
+	return o
 }
 
 // TestOrderHoldsSeatsOverGRPC is the phase 6 flow, through the gateway only:
@@ -44,12 +89,10 @@ func TestOrderHoldsSeatsOverGRPC(t *testing.T) {
 	}
 	traceID := resp.Header.Get("X-Trace-Id")
 
-	t.Run("the hold exists in inventory", func(t *testing.T) {
-		_, b := do(t, http.MethodGet, base+"/v1/inventory/events/"+ev+"/seats", nil, nil)
-		var sum map[string]any
-		_ = json.Unmarshal(b, &sum)
-		if sum["held"] != 2.0 {
-			t.Fatalf("inventory after the order: %s", b)
+	t.Run("the seats are taken in inventory", func(t *testing.T) {
+		// Held, or already sold if the payment saga was faster than us.
+		if sum := seats(t, base, ev); sum.Held+sum.Sold != 2 {
+			t.Fatalf("inventory after the order: %+v", sum)
 		}
 	})
 
@@ -84,7 +127,7 @@ func TestOrderHoldsSeatsOverGRPC(t *testing.T) {
 		}
 	})
 
-	t.Run("one trace spans gateway, orders, inventory gRPC and the outbox relay", func(t *testing.T) {
+	t.Run("one trace spans gateway, orders, inventory gRPC, payments and back", func(t *testing.T) {
 		jaeger := envOrSkip(t, "JAEGER_URL")
 		eventually(t, 30*time.Second, func() string {
 			r, err := client.Get(jaeger + "/api/traces/" + traceID)
@@ -103,12 +146,16 @@ func TestOrderHoldsSeatsOverGRPC(t *testing.T) {
 			for _, want := range []string{
 				"inventory ticketmesh.inventory.v1.InventoryService/HoldSeats",
 				"orders orders.order.placed publish",
+				// The saga continues the same trace through the broker, twice.
+				"payments orders.order.placed process",
+				"payments payments.payment.succeeded publish",
+				"orders payments.payment.succeeded process",
 			} {
 				if !ops[want] {
 					return fmt.Sprintf("missing span %q", want)
 				}
 			}
-			for _, svc := range []string{"gateway", "orders-sidecar", "orders", "inventory-sidecar", "inventory"} {
+			for _, svc := range []string{"gateway", "orders-sidecar", "orders", "inventory-sidecar", "inventory", "payments"} {
 				found := false
 				for k := range ops {
 					found = found || len(k) > len(svc) && k[:len(svc)+1] == svc+" "
@@ -161,10 +208,7 @@ func TestConcurrentRetriesMakeOneOrder(t *testing.T) {
 	if len(unique) != 1 || created != 1 {
 		t.Fatalf("%d concurrent retries: %d distinct orders, %d created; want 1 and 1", n, len(unique), created)
 	}
-	_, b := do(t, http.MethodGet, base+"/v1/inventory/events/"+ev+"/seats", nil, nil)
-	var sum map[string]any
-	_ = json.Unmarshal(b, &sum)
-	if sum["held"] != 1.0 {
-		t.Fatalf("one seat should be held once: %s", b)
+	if sum := seats(t, base, ev); sum.Held+sum.Sold != 1 {
+		t.Fatalf("one seat should be taken once: %+v", sum)
 	}
 }
