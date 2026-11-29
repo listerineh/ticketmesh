@@ -146,7 +146,7 @@ func (s *sidecar) serve(w http.ResponseWriter, r *http.Request) {
 	span.SetAttributes(attribute.String("http.route", rule.Prefix))
 	if rule.Access.Public {
 		span.SetAttributes(attribute.String("ticketmesh.authz.decision", "public"))
-		s.proxy.ServeHTTP(w, r)
+		s.forward(w, r)
 		return
 	}
 	if rule.Access.Google {
@@ -176,7 +176,7 @@ func (s *sidecar) serve(w http.ResponseWriter, r *http.Request) {
 	r.Header.Set("X-User-Roles", strings.Join(claims.Roles, ","))
 	// The token has done its job; the service never needs to parse it.
 	r.Header.Del("Authorization")
-	s.proxy.ServeHTTP(w, r)
+	s.forward(w, r)
 }
 
 func (s *sidecar) unauthorized(w http.ResponseWriter, r *http.Request, msg string, err error) {

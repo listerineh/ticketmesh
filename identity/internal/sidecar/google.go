@@ -76,7 +76,7 @@ func (s *sidecar) google(w http.ResponseWriter, r *http.Request) {
 	r.Header.Set("X-User-Id", "google:"+claims.Email)
 	r.Header.Set("X-User-Roles", "google")
 	r.Header.Del("Authorization")
-	s.proxy.ServeHTTP(w, r)
+	s.forward(w, r)
 }
 
 // ByProtocol serves HTTP and gRPC on one listener (Cloud Run gives a service
