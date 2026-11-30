@@ -23,6 +23,7 @@ type Store interface {
 	Ping(ctx context.Context) error
 	PlaceHold(ctx context.Context, r store.HoldRequest, now time.Time) (store.Hold, bool, error)
 	GetHold(ctx context.Context, id, buyerID string, now time.Time) (store.Hold, error)
+	ActiveHolds(ctx context.Context, buyerID string, now time.Time) ([]store.Hold, error)
 	ReleaseHold(ctx context.Context, id, buyerID string, now time.Time) error
 }
 
@@ -59,6 +60,7 @@ func New(s Store, cfg Config) http.Handler {
 	mux.HandleFunc("GET /v1/inventory/events/{id}/seats", a.seats)
 	mux.HandleFunc("GET /v1/inventory/events/{id}/availability", a.availability)
 	mux.HandleFunc("POST /v1/inventory/holds", a.placeHold)
+	mux.HandleFunc("GET /v1/inventory/holds", a.activeHolds)
 	mux.HandleFunc("GET /v1/inventory/holds/{id}", a.getHold)
 	mux.HandleFunc("DELETE /v1/inventory/holds/{id}", a.releaseHold)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -188,6 +190,30 @@ func validateHold(b holdBody) string {
 		}
 	}
 	return ""
+}
+
+// activeHolds lists the caller's active holds (phase 12, TicketStudio's C6):
+// a reload or a new tab finds the hold again. Only status=held is offered;
+// the list is the caller's alone (X-User-Id from the sidecar).
+func (a *api) activeHolds(w http.ResponseWriter, r *http.Request) {
+	buyer, ok := caller(w, r)
+	if !ok {
+		return
+	}
+	if r.URL.Query().Get("status") != "held" {
+		httpx.WriteError(w, r, http.StatusBadRequest, "validation_failed", "status: only held is supported")
+		return
+	}
+	hs, err := a.s.ActiveHolds(r.Context(), buyer, a.cfg.Now())
+	if err != nil {
+		a.internal(w, r, err)
+		return
+	}
+	if hs == nil {
+		hs = []store.Hold{}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": hs})
 }
 
 func (a *api) getHold(w http.ResponseWriter, r *http.Request) {

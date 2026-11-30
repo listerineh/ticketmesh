@@ -233,6 +233,39 @@ func (s *Store) GetHold(ctx context.Context, id, buyerID string, now time.Time) 
 	return h, fillPricing(ctx, s.pool, &h)
 }
 
+// ActiveHolds returns the buyer's holds that are still active, newest first:
+// what a client resumes after a reload. Expired holds are left out even before
+// the sweeper marks them. The (buyer_id, idempotency_key) index serves the
+// buyer filter.
+func (s *Store) ActiveHolds(ctx context.Context, buyerID string, now time.Time) ([]Hold, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT id::text, event_id::text, buyer_id, seat_ids, status, expires_at FROM holds
+		 WHERE buyer_id = $1 AND status = 'held' AND expires_at > $2
+		 ORDER BY created_at DESC, id`, buyerID, now)
+	if err != nil {
+		return nil, err
+	}
+	var out []Hold
+	for rows.Next() {
+		var h Hold
+		if err := rows.Scan(&h.ID, &h.EventID, &h.BuyerID, &h.SeatIDs, &h.Status, &h.ExpiresAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if err := fillPricing(ctx, s.pool, &out[i]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // ReleaseHold gives an active hold's seats back. Releasing twice, or after
 // expiry, returns ErrHoldNotActive.
 func (s *Store) ReleaseHold(ctx context.Context, id, buyerID string, now time.Time) error {

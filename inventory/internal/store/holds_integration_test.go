@@ -290,3 +290,44 @@ func TestSweepFreesExpiredHoldsOnly(t *testing.T) {
 	}
 	assertInvariants(t, pool, ev, t0.Add(10*time.Minute))
 }
+
+// Phase 12 (TicketStudio's C6): a buyer's active holds, newest first; never
+// someone else's, never an expired or released one.
+func TestActiveHolds(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	ev, ids := withEvent(t, s, 5)
+	place := func(buyer, key, seat string, ttl time.Duration, at time.Time) Hold {
+		t.Helper()
+		r := req(ev, buyer, key, seat)
+		r.TTL = ttl
+		h, _, err := s.PlaceHold(ctx, r, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	older := place("buyer-1", "key-active-01", ids[0], 10*time.Minute, t0)
+	newer := place("buyer-1", "key-active-02", ids[1], 10*time.Minute, t0.Add(time.Second))
+	released := place("buyer-1", "key-active-03", ids[2], 10*time.Minute, t0)
+	if err := s.ReleaseHold(ctx, released.ID, "buyer-1", t0); err != nil {
+		t.Fatal(err)
+	}
+	place("buyer-1", "key-active-04", ids[3], time.Second, t0) // lapses before the read
+	place("buyer-2", "key-active-05", ids[4], 10*time.Minute, t0)
+
+	got, err := s.ActiveHolds(ctx, "buyer-1", t0.Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != newer.ID || got[1].ID != older.ID {
+		t.Fatalf("active holds = %+v, want [newer, older]", got)
+	}
+	if got[0].Currency != "USD" || got[0].TotalCents != 5000 {
+		t.Fatalf("pricing not filled: %+v", got[0])
+	}
+	none, err := s.ActiveHolds(ctx, "buyer-3", t0)
+	if err != nil || len(none) != 0 {
+		t.Fatalf("a buyer without holds got %+v, %v", none, err)
+	}
+}

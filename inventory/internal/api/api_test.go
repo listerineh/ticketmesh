@@ -14,17 +14,20 @@ import (
 )
 
 type fakeStore struct {
-	avail    store.Availability
-	availErr error
-	sum      store.Summary
-	sumErr   error
-	pingErr  error
-	holdErr  error
-	replayed bool
-	got      store.HoldRequest
-	hold     store.Hold
-	getErr   error
-	relErr   error
+	active    []store.Hold
+	activeErr error
+	activeFor string
+	avail     store.Availability
+	availErr  error
+	sum       store.Summary
+	sumErr    error
+	pingErr   error
+	holdErr   error
+	replayed  bool
+	got       store.HoldRequest
+	hold      store.Hold
+	getErr    error
+	relErr    error
 }
 
 func (f *fakeStore) Summary(context.Context, string, time.Time) (store.Summary, error) {
@@ -32,6 +35,10 @@ func (f *fakeStore) Summary(context.Context, string, time.Time) (store.Summary, 
 }
 func (f *fakeStore) Availability(context.Context, string, time.Time) (store.Availability, error) {
 	return f.avail, f.availErr
+}
+func (f *fakeStore) ActiveHolds(_ context.Context, buyer string, _ time.Time) ([]store.Hold, error) {
+	f.activeFor = buyer
+	return f.active, f.activeErr
 }
 func (f *fakeStore) Ping(context.Context) error { return f.pingErr }
 func (f *fakeStore) PlaceHold(_ context.Context, r store.HoldRequest, now time.Time) (store.Hold, bool, error) {
@@ -211,5 +218,47 @@ func TestAvailabilityStoreFailure(t *testing.T) {
 	rec := do(handler(&fakeStore{availErr: errors.New("db down")}), "GET", "/v1/inventory/events/"+eventID+"/availability", "", nil)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status %d", rec.Code)
+	}
+}
+
+func TestActiveHolds(t *testing.T) {
+	f := &fakeStore{active: []store.Hold{{ID: holdID, EventID: eventID, SeatIDs: []string{"platea-A-2"}, Status: "held"}}}
+	rec := do(handler(f), "GET", "/v1/inventory/holds?status=held", "", map[string]string{"X-User-Id": "buyer-1"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if f.activeFor != "buyer-1" {
+		t.Errorf("listed holds for %q, want the caller", f.activeFor)
+	}
+	if !strings.Contains(rec.Body.String(), `"items":[{"holdId":"`+holdID) {
+		t.Errorf("body %s", rec.Body)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("Cache-Control = %q", rec.Header().Get("Cache-Control"))
+	}
+}
+
+func TestActiveHoldsEmptyIsAList(t *testing.T) {
+	rec := do(handler(&fakeStore{}), "GET", "/v1/inventory/holds?status=held", "", map[string]string{"X-User-Id": "buyer-1"})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"items":[]`) {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+}
+
+func TestActiveHoldsRefusals(t *testing.T) {
+	for name, c := range map[string]struct {
+		path    string
+		headers map[string]string
+		code    int
+	}{
+		"no caller identity": {"/v1/inventory/holds?status=held", nil, http.StatusUnauthorized},
+		"another status":     {"/v1/inventory/holds?status=sold", map[string]string{"X-User-Id": "b"}, http.StatusBadRequest},
+		"no status":          {"/v1/inventory/holds", map[string]string{"X-User-Id": "b"}, http.StatusBadRequest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if rec := do(handler(&fakeStore{}), "GET", c.path, "", c.headers); rec.Code != c.code {
+				t.Fatalf("status %d, want %d: %s", rec.Code, c.code, rec.Body)
+			}
+		})
 	}
 }
