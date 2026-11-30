@@ -137,7 +137,7 @@ load:
 	  docker compose -f docker-compose.yml up -d --wait >/dev/null; exit $$status
 
 TF_DIRS    := infra/terraform/bootstrap infra/terraform/prod infra/terraform/modules/network infra/terraform/modules/data infra/terraform/modules/service infra/terraform/modules/messaging
-TF_TESTED  := infra/terraform/modules/network infra/terraform/modules/data infra/terraform/modules/service infra/terraform/modules/messaging
+TF_TESTED  := infra/terraform/modules/network infra/terraform/modules/data infra/terraform/modules/service infra/terraform/modules/messaging infra/terraform/prod
 
 # Downloads providers (and tflint's bundled ruleset); no backend, no credentials.
 tf-init:

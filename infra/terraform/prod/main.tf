@@ -1,14 +1,18 @@
-# ticketmesh on GCP (ADR 0009). This step: the network and Postgres. Cloud Run
-# services, Pub/Sub, Scheduler and Firestore come next.
+# ticketmesh on GCP (ADR 0009): the network, Postgres and the registries.
+# Services are in services.tf, events in messaging.tf, Mongo in firestore.tf.
 
 locals {
   name = "ticketmesh"
 
   apis = toset([
     "artifactregistry.googleapis.com",
+    "cloudscheduler.googleapis.com",
     "compute.googleapis.com",
+    "firestore.googleapis.com",
     "iam.googleapis.com",
     "logging.googleapis.com",
+    "pubsub.googleapis.com",
+    "run.googleapis.com",
     "secretmanager.googleapis.com",
     "storage.googleapis.com",
   ])
@@ -49,6 +53,36 @@ resource "google_artifact_registry_repository" "dockerhub" {
 
     condition {
       older_than = "2592000s"
+    }
+  }
+
+  depends_on = [google_project_service.api]
+}
+
+# The service images (pushed by CI). Cost: $0 under 0.5 GB of storage, so only
+# the two newest versions of each image are kept.
+resource "google_artifact_registry_repository" "images" {
+  project       = var.project_id
+  location      = var.region
+  repository_id = local.name
+  format        = "DOCKER"
+  description   = "ticketmesh service images"
+
+  cleanup_policy_dry_run = false
+  cleanup_policies {
+    id     = "keep-two-newest"
+    action = "KEEP"
+
+    most_recent_versions {
+      keep_count = 2
+    }
+  }
+  cleanup_policies {
+    id     = "delete-the-rest"
+    action = "DELETE"
+
+    condition {
+      older_than = "86400s"
     }
   }
 

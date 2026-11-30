@@ -1,3 +1,13 @@
+variable "image_tag" {
+  description = "Tag of every service image in the registry (the commit SHA CI pushed)"
+  type        = string
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_.-]{1,128}$", var.image_tag))
+    error_message = "image_tag must be a valid Docker tag."
+  }
+}
+
 variable "password_version" {
   description = "Bump to rotate every Postgres password"
   type        = string
