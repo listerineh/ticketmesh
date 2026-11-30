@@ -1,0 +1,31 @@
+{
+  "specversion": "1.0",
+  "id": "5f1d2a8e-6c3b-4d7a-9e21-0b8c4f6a2d19",
+  "type": "ticketmesh.catalog.event.published.v2",
+  "source": "/catalog",
+  "time": "2027-01-10T15:04:05Z",
+  "subject": "7c9e6679-7425-40de-944b-e07fc1f90ae8",
+  "datacontenttype": "application/json",
+  "data": {
+    "eventId": "7c9e6679-7425-40de-944b-e07fc1f90ae8",
+    "slug": "sample-band-live",
+    "startsAt": "2027-03-07T01:30:00.000Z",
+    "currency": "USD",
+    "capacity": 142,
+    "seatMap": {
+      "blocks": [
+        {
+          "kind": "seated",
+          "id": "platea",
+          "priceCents": 3500,
+          "rows": [
+            { "label": "A", "seats": 12, "gaps": [6], "removed": [1, 12] },
+            { "label": "B", "seats": 12, "gaps": [6] }
+          ]
+        },
+        { "kind": "standing", "id": "pista", "priceCents": 1500, "capacity": 120 }
+      ]
+    },
+    "limits": { "maxPerOrder": 6 }
+  }
+}
