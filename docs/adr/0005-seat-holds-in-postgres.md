@@ -52,7 +52,7 @@ The rule agreed before measuring was: no Redis in front of the holds while, at 2
 
 Caveats, so the number is not over-read:
 
-- this is a laptop, not Cloud SQL; phase 9 sizes the instance, and the test should be rerun there before a real sale;
+- this is a laptop, not the deployed database. On GCP, Postgres runs on a free `e2-micro` (2 shared vCPUs, 1 GB, [ADR 0009](0009-gcp-cloud-run-and-pubsub.md)), far smaller than this laptop: rerun the test there before a real sale, and revisit this ADR if it misses the rule;
 - one event, 5,100 seats; the slo and ramp scenarios hold and release random floor seats, so contention there is low by design (the flash scenario is the contention test);
 - the k6 client ran on the same machine and used about 11% CPU.
 

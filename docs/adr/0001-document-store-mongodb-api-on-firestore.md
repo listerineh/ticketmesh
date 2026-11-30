@@ -7,7 +7,7 @@
 
 `catalog` and `notifier` need a document store. The access pattern is read-heavy, with rare writes, spiky reads during a flash sale, and documents of a few KiB.
 
-Per-seat state does not live here: it lives in inventory (Postgres + Redis), so an event document only holds the seat-map layout, not 50k seat states. The candidates on GCP are:
+Per-seat state does not live here: it lives in inventory (Postgres; Redis was dropped by ADR 0005), so an event document only holds the seat-map layout, not 50k seat states. The candidates on GCP are:
 
 1. MongoDB Atlas (third-party, its own Terraform provider);
 2. Firestore Standard, using the native Firestore API;

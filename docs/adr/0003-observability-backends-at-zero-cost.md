@@ -1,6 +1,6 @@
 # ADR 0003 — Observability backends at zero cost
 
-- Status: accepted for local; proposed for GCP (phase 9)
+- Status: accepted for local; open for GCP (telemetry is off there until phase 10, see [ADR 0009](0009-gcp-cloud-run-and-pubsub.md))
 - Date: 2026-11-29
 
 ## Context
