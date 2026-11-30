@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it test-payments test-payments-it test-notifier test-notifier-it gen-python up down e2e load logs rotate-keys tf-init tf-check
+.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it test-payments test-payments-it test-notifier test-notifier-it gen-python up down e2e load load-availability logs rotate-keys tf-init tf-check
 
 MONGO_IT_IMAGE := mongo:8.0.4
 K6_IMAGE       := grafana/k6:1.8.2
@@ -134,6 +134,16 @@ load:
 	  $(K6_IMAGE) run --summary-export=/load/results/summary.json /load/holds.js 2>&1 | tee load/results/k6.txt; \
 	  status=$${PIPESTATUS[0]}; \
 	  docker compose logs --no-color --no-log-prefix gateway inventory inventory-sidecar > load/results/services.log 2>&1; \
+	  docker compose -f docker-compose.yml up -d --wait >/dev/null; exit $$status
+
+# Load test of the seat-map read (load/availability.js, phase 12): 200 availability reads/s
+# for 60 s on a 2,000-seat event, inside the Compose network, rate limits off.
+load-availability:
+	docker compose -f docker-compose.yml -f load/compose.load.yml up -d --build --wait
+	@mkdir -p load/results
+	docker run --rm -i --network ticketmesh_default -v "$(CURDIR)/load:/load" -e BASE_URL=http://gateway:8080 \
+	  $(K6_IMAGE) run --summary-export=/load/results/availability-summary.json /load/availability.js 2>&1 | tee load/results/availability-k6.txt; \
+	  status=$${PIPESTATUS[0]}; \
 	  docker compose -f docker-compose.yml up -d --wait >/dev/null; exit $$status
 
 TF_DIRS    := infra/terraform/bootstrap infra/terraform/prod infra/terraform/modules/network infra/terraform/modules/data infra/terraform/modules/service infra/terraform/modules/messaging
