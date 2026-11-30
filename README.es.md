@@ -347,6 +347,64 @@ stateDiagram-v2
 
 A unos 400 holds/s el contenedor más ocupado era el sidecar verificando JWTs (26% de CPU), no Postgres (21%). Por eso, según el [ADR 0005](docs/adr/0005-seat-holds-in-postgres.md), **no hay Redis** delante de los holds.
 
+### En GCP: escala a cero, unos $0,12 al mes
+
+[`infra/terraform`](infra/terraform/) describe el mismo sistema en GCP, dimensionado para los free tiers ([ADR 0009](docs/adr/0009-gcp-cloud-run-and-pubsub.md)). Está escrito y probado con providers simulados en CI; todavía no se ha aplicado.
+
+```mermaid
+flowchart LR
+    user([comprador]) -->|HTTPS| gw[gateway<br/><sub>Cloud Run, el único servicio público</sub>]
+    subgraph run[Cloud Run · ingress interno · escala a cero]
+        auth[auth]
+        cat[catalog + sidecar]
+        inv[inventory + sidecar<br/><sub>HTTP + gRPC en un puerto h2c</sub>]
+        ord[orders + sidecar]
+        pay[payments + sidecar]
+        notif[notifier + sidecar<br/><sub>una instancia</sub>]
+    end
+    gw --> auth & cat & inv & ord & notif
+    ord -->|gRPC, TLS| inv
+    subgraph vpc[VPC · Direct VPC egress, sin NAT]
+        vm[(Postgres en la e2-micro gratis<br/><sub>sin IP pública</sub>)]
+    end
+    auth & inv & ord & pay -->|5432| vm
+    cat & notif -->|MONGODB-OIDC| fs[(Firestore Enterprise<br/><sub>compatible con MongoDB</sub>)]
+    cat & ord & pay -.->|publican| ps{{Pub/Sub<br/><sub>catalog · orders · payments</sub>}}
+    ps -.->|push, OIDC| inv & ord & pay & notif
+    sch[Cloud Scheduler<br/><sub>3 jobs gratis</sub>] -.->|POST /internal/tick| ord & cat & pay
+    vm -->|pg_dumpall cada noche| gcs[(Cloud Storage)]
+```
+
+En local el transporte es NATS; en GCP cada servicio corre con `*_BUS=pubsub`. Nada corre entre requests: Pub/Sub empuja cada evento, el outbox se vacía antes de responder y Cloud Scheduler dispara el trabajo periódico.
+
+```mermaid
+sequenceDiagram
+    participant ps as Pub/Sub
+    participant sc as sidecar
+    participant svc as servicio
+    ps->>sc: POST /internal/pubsub/{suscripción}<br/>token OIDC de la cuenta invoker
+    sc->>sc: ¿firma de Google, audience = este servicio, email permitido?
+    sc->>svc: reenvía (X-User-Id google:{email})
+    svc->>svc: inbox + efecto en una transacción
+    alt procesado, o un duplicado
+        svc-->>ps: 204
+    else falla transitoria
+        svc-->>ps: 503 → reintento con backoff de 1 a 30 s
+    else mensaje envenenado
+        svc-->>ps: 422 → tras 5 intentos, topic de dead-letter
+    end
+```
+
+| Pieza | Free tier en el que cabe | Esperado |
+|---|---|---|
+| Cloud Run, 7 servicios (1 vCPU por instancia, app + sidecar) | 180k vCPU-s, 360k GiB-s, 2M requests al mes | $0 |
+| Postgres en una `e2-micro`, 20 GB de disco estándar | 1 VM, 30 GB-mes | $0 |
+| Pub/Sub · Cloud Scheduler (3 jobs) · Cloud Storage | 10 GiB al mes · 3 jobs · 5 GB-mes | $0 |
+| Firestore Enterprise | 1 GiB, 50k lecturas, 40k escrituras al día | ≈ $0 (borrados por TTL: centavos) |
+| Secret Manager, 8 versiones | 6 versiones | ≈ $0,12 |
+
+Las validaciones de Terraform rechazan una región de pago, un disco que pase los 30 GB gratis y un cuarto job de Scheduler. Ninguna contraseña llega al state: los secretos se escriben con `secret_data_wo` a partir de valores efímeros.
+
 ## Qué contiene
 
 | Componente | Lenguaje | Store | Responsabilidades | Estado |
@@ -359,6 +417,7 @@ A unos 400 holds/s el contenedor más ocupado era el sidecar verificando JWTs (2
 | [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Colocación idempotente de órdenes (`Idempotency-Key`) sobre holds por gRPC, token de servicio, outbox → NATS. La saga de pagos: confirmar, liberar, reembolsar, expirar. | listo |
 | [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Cobros y reembolsos a partir de eventos de órdenes, idempotentes por orden y por pago. Proveedor simulado elegido por token, con fallos transitorios. | listo |
 | [`notifier`](notifier/) | Node 22 · TypeScript · Fastify | API de MongoDB | El resultado de cada orden al comprador por WebSocket (ticket de un solo uso), API de historial, reparto entre réplicas por NATS core. | listo |
+| [`infra/terraform`](infra/terraform/) | Terraform | state en GCS | GCP: red, VM con Postgres, siete servicios en Cloud Run con sidecars, ruteo de Pub/Sub, Scheduler, Firestore, secretos. `terraform test` con providers simulados. | escrito, sin aplicar |
 
 ## Prácticas de ingeniería
 
@@ -408,7 +467,8 @@ A unos 400 holds/s el contenedor más ocupado era el sidecar verificando JWTs (2
   - `govulncheck`, `npm audit` y `pip-audit` (sobre un export del lock con hashes) corren en CI;
   - los lockfiles se verifican;
   - las llaves de firma viven en volúmenes o Secret Manager, nunca en el repo.
-- **El costo es un requisito:** en local solo se usa software open source, y en la nube se apunta a free tiers ([ADR 0001](docs/adr/0001-document-store-mongodb-api-on-firestore.md), [ADR 0003](docs/adr/0003-observability-backends-at-zero-cost.md)).
+- **El costo es un requisito:** en local solo se usa software open source, y el despliegue en GCP cabe en los free tiers, unos $0,12 al mes ([ADR 0001](docs/adr/0001-document-store-mongodb-api-on-firestore.md), [ADR 0003](docs/adr/0003-observability-backends-at-zero-cost.md), [ADR 0009](docs/adr/0009-gcp-cloud-run-and-pubsub.md)).
+- **Infraestructura como código, revisada como código.** El CI corre `terraform fmt`, `validate`, tflint, trivy (0 hallazgos; cada excepción dice su razón de costo) y `terraform test` con providers simulados. Las contraseñas y claves nunca llegan al state de Terraform.
 - **Conventional Commits**, validados con commitlint en local y en CI.
 - **Solo números medidos.** [docs/verified-facts.md](docs/verified-facts.md) registra cada resultado con el comando que lo produjo y sus condiciones.
 
@@ -459,6 +519,7 @@ Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus*
 | `make test-catalog-it` | Integración del catálogo con un MongoDB desechable |
 | `make rotate-keys` | Agrega una llave de firma nueva; los tokens firmados con la anterior siguen siendo válidos |
 | `make logs` | Sigue los logs de la aplicación |
+| `make tf-init` / `make tf-check` | Instala los providers de Terraform / fmt, validate, tflint, trivy y `terraform test` con mocks (sin acceso a GCP) |
 
 ## Estructura del repo
 
@@ -474,6 +535,7 @@ load/         prueba de carga k6 de los holds y su override de Compose
 contracts/    schemas de eventos versionados, compartidos por productores y consumidores
 e2e/          suite e2e en Go, habla solo con el gateway
 observability/  configuración del collector, Prometheus y Grafana
+infra/terraform/  GCP: bootstrap (bucket del state), prod, módulos network · data · service · messaging
 docs/         spec, arquitectura, plan, ADRs, hechos verificados
 ```
 
@@ -490,7 +552,8 @@ docs/         spec, arquitectura, plan, ADRs, hechos verificados
 | 6 | Órdenes (FastAPI) con claves de idempotencia, holds por gRPC, tokens de servicio | ✅ |
 | 7 | Pagos + saga con compensaciones | ✅ |
 | 8 | Notifier (WebSocket), rate limiting, circuit breaker, deadlines, pruebas de carga | ✅ |
-| 9 | Terraform para GCP, solo plan en CI | 🚧 siguiente |
+| 9 | GCP en Terraform: Cloud Run a cero, push de Pub/Sub, Postgres en la VM gratis, Firestore; `terraform test` en CI | ✅ escrito y probado con mocks |
+| 10 | Primer apply: build de imágenes en CI (Workload Identity Federation), `plan` en CI, un e2e con el emulador de Pub/Sub, telemetría en GCP | 🚧 siguiente |
 
 Plan completo: [docs/plan.md](docs/plan.md).
 
@@ -501,13 +564,14 @@ Plan completo: [docs/plan.md](docs/plan.md).
 - [Plan](docs/plan.md): fases como slices verticales
 - [Decisiones (ADRs)](docs/adr/):
   - [0001](docs/adr/0001-document-store-mongodb-api-on-firestore.md) API de MongoDB sobre Firestore, elegida por costo;
-  - [0002](docs/adr/0002-message-broker-nats-jetstream.md) NATS JetStream y dónde corre en GCP;
+  - [0002](docs/adr/0002-message-broker-nats-jetstream.md) NATS JetStream en local (en GCP lo reemplaza el 0009);
   - [0003](docs/adr/0003-observability-backends-at-zero-cost.md) observabilidad a costo cero;
   - [0004](docs/adr/0004-auth-tokens-and-sidecar.md) access tokens y el sidecar;
   - [0005](docs/adr/0005-seat-holds-in-postgres.md) holds de asientos en Postgres; la prueba de carga dejó a Redis fuera;
   - [0006](docs/adr/0006-orders-grpc-and-service-identity.md) orders: idempotencia a través de gRPC, identidad de servicio, gRPC por el sidecar;
   - [0007](docs/adr/0007-payment-saga-by-events.md) la saga de pagos sobre eventos, las compensaciones y la deuda de Python duplicado;
   - [0008](docs/adr/0008-notifier-and-gateway-resilience.md) notificaciones por WebSocket con tickets de un solo uso, y el rate limit, los breakers y los deadlines del gateway.
+  - [0009](docs/adr/0009-gcp-cloud-run-and-pubsub.md) GCP: Cloud Run que escala a cero, push de Pub/Sub en vez de NATS, la tabla de costos y las limitaciones conocidas.
 - [Hechos verificados](docs/verified-facts.md): solo resultados medidos
 
 ## Licencia
