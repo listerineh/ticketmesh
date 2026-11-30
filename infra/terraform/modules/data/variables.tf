@@ -21,13 +21,23 @@ variable "data_disk_gb" {
 }
 
 variable "databases" {
-  description = "One database and one role per service"
-  type        = set(string)
-  default     = ["auth", "inventory", "orders", "payments"]
+  description = "One database and role per service => the driver whose DSN format its secret uses (pgx or asyncpg)"
+  type        = map(string)
+  default = {
+    auth      = "pgx"
+    inventory = "pgx"
+    orders    = "asyncpg"
+    payments  = "asyncpg"
+  }
 
   validation {
-    condition     = alltrue([for d in var.databases : can(regex("^[a-z][a-z0-9_]{1,30}$", d))])
+    condition     = alltrue([for d, _ in var.databases : can(regex("^[a-z][a-z0-9_]{1,30}$", d))])
     error_message = "Database names must be lowercase identifiers (they are used unquoted in SQL)."
+  }
+
+  validation {
+    condition     = alltrue([for _, drv in var.databases : contains(["pgx", "asyncpg"], drv)])
+    error_message = "Driver must be pgx or asyncpg."
   }
 }
 

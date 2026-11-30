@@ -30,12 +30,16 @@ write_files:
   permissions: "0644"
   content: |
     set -eu
-    . /var/lib/ticketmesh/lib.sh
-    pw=$(secret ${admin_secret})
-    [ -n "$pw" ] || { echo "cannot read ${admin_secret}" >&2; exit 1; }
+    # The superuser password only matters to initdb on first boot, and only
+    # `docker exec` (local socket, trust) uses the superuser: generate it here,
+    # keep it on the data disk, never send it anywhere.
+    f=/mnt/disks/pgdata/.superuser-password
+    if [ ! -s "$f" ]; then
+      (umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+=' > "$f")
+    fi
     install -d -m 700 /run/ticketmesh
     umask 077
-    printf 'POSTGRES_PASSWORD=%s\nPGDATA=/var/lib/postgresql/data/pgdata\n' "$pw" > /run/ticketmesh/postgres.env
+    printf 'POSTGRES_PASSWORD=%s\nPGDATA=/var/lib/postgresql/data/pgdata\n' "$(cat "$f")" > /run/ticketmesh/postgres.env
 
 - path: /var/lib/ticketmesh/roles.sh
   permissions: "0644"
@@ -51,7 +55,7 @@ write_files:
     for pair in ${url_secrets}; do
       db=$${pair%%:*}
       name=$${pair#*:}
-      pw=$(secret "$name" | sed -n 's#^postgres://[^:]*:\([A-Za-z0-9]*\)@.*#\1#p')
+      pw=$(secret "$name" | sed -n 's#^[a-z+]*://[^:]*:\([A-Za-z0-9]*\)@.*#\1#p')
       [ -n "$pw" ] || { echo "cannot read $name" >&2; exit 1; }
       printf '%s\n' \
         "SELECT 'CREATE ROLE $db LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '$db')\gexec" \

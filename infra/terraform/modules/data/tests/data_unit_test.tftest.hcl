@@ -75,8 +75,8 @@ run "one_dsn_secret_per_database" {
     error_message = "Each service needs its own DSN secret."
   }
   assert {
-    condition     = length(google_secret_manager_secret_iam_member.postgres_reads) == 5
-    error_message = "The VM reads exactly its 5 secrets (admin + 4 DSNs)."
+    condition     = length(google_secret_manager_secret_iam_member.postgres_reads) == 4
+    error_message = "The VM reads exactly its 4 DSN secrets; the superuser password never leaves it."
   }
 }
 

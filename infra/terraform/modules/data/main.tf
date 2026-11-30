@@ -6,13 +6,19 @@
 #   e2-micro VM ............ 1 per month free in us-west1/us-central1/us-east1
 #   boot 10 GB + data 10 GB  30 GB-month of standard disk free
 #   backups bucket ......... 5 GB-month free in those regions
-#   5 secret versions ...... 6 active versions free (each new one: $0.06/month)
+#   4 secret versions ...... 6 active versions free (each new one: $0.06/month)
 #   internal static IP ..... free
 # Not free if exceeded: a second e2-micro, more than 30 GB of disk, egress.
 
 locals {
-  admin_secret = "${var.name}-pg-admin-password"
-  url_secrets  = { for d in var.databases : d => "${var.name}-${d}-database-url" }
+  url_secrets = { for d, _ in var.databases : d => "${var.name}-${d}-database-url" }
+
+  # The DSN each driver accepts: pgx (Go) wants sslmode, SQLAlchemy+asyncpg
+  # (Python) wants its dialect in the scheme and rejects sslmode.
+  dsn_format = {
+    pgx     = "postgres://%s:%s@%s:5432/%s?sslmode=disable"
+    asyncpg = "postgresql+asyncpg://%s:%s@%s:5432/%s"
+  }
 }
 
 # ---- service account: reads its own secrets, writes backups, writes logs ----
@@ -30,37 +36,14 @@ resource "google_project_iam_member" "postgres_logs" {
 }
 
 # ---- passwords: generated at apply, never written to state ----
-
-ephemeral "random_password" "admin" {
-  length  = 32
-  special = false
-}
+# The superuser password is not here: it is generated on the VM and never
+# leaves it (only `docker exec` over the local socket uses the superuser).
 
 ephemeral "random_password" "database" {
   for_each = var.databases
 
   length  = 32
   special = false # alphanumeric: safe in a URL and in the role SQL on the VM
-}
-
-#trivy:ignore:GCP-0068 Google-managed encryption; a CMEK key is billed monthly.
-resource "google_secret_manager_secret" "admin" {
-  project   = var.project_id
-  secret_id = local.admin_secret
-
-  replication {
-    user_managed {
-      replicas {
-        location = var.region
-      }
-    }
-  }
-}
-
-resource "google_secret_manager_secret_version" "admin" {
-  secret                 = google_secret_manager_secret.admin.id
-  secret_data_wo         = ephemeral.random_password.admin.result
-  secret_data_wo_version = var.password_version
 }
 
 # Each service reads its whole DSN from one secret; the VM reads the same
@@ -84,16 +67,16 @@ resource "google_secret_manager_secret" "database_url" {
 resource "google_secret_manager_secret_version" "database_url" {
   for_each = local.url_secrets
 
-  secret                 = google_secret_manager_secret.database_url[each.key].id
-  secret_data_wo         = "postgres://${each.key}:${ephemeral.random_password.database[each.key].result}@${google_compute_address.postgres.address}:5432/${each.key}?sslmode=disable"
+  secret = google_secret_manager_secret.database_url[each.key].id
+  secret_data_wo = format(
+    local.dsn_format[var.databases[each.key]],
+    each.key, ephemeral.random_password.database[each.key].result, google_compute_address.postgres.address, each.key,
+  )
   secret_data_wo_version = var.password_version
 }
 
 resource "google_secret_manager_secret_iam_member" "postgres_reads" {
-  for_each = merge(
-    { admin = google_secret_manager_secret.admin.id },
-    { for d, s in google_secret_manager_secret.database_url : d => s.id },
-  )
+  for_each = { for d, s in google_secret_manager_secret.database_url : d => s.id }
 
   project   = var.project_id
   secret_id = each.value
@@ -174,12 +157,11 @@ resource "google_compute_instance" "postgres" {
     google-logging-enabled = "true"
     # Secret NAMES only; values are fetched on the VM at every boot.
     user-data = templatefile("${path.module}/cloud-init.yaml.tftpl", {
-      project      = var.project_id
-      region       = var.region
-      image        = var.postgres_image
-      bucket       = google_storage_bucket.backups.name
-      admin_secret = local.admin_secret
-      url_secrets  = join(" ", [for d, s in local.url_secrets : "${d}:${s}"])
+      project     = var.project_id
+      region      = var.region
+      image       = var.postgres_image
+      bucket      = google_storage_bucket.backups.name
+      url_secrets = join(" ", [for d, s in local.url_secrets : "${d}:${s}"])
     })
   }
 
@@ -230,7 +212,6 @@ resource "google_compute_instance" "postgres" {
 
   depends_on = [
     google_secret_manager_secret_iam_member.postgres_reads,
-    google_secret_manager_secret_version.admin,
     google_secret_manager_secret_version.database_url,
   ]
 }
