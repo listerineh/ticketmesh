@@ -20,6 +20,14 @@ from orders.errors import (
 from orders.tokens import ServiceTokenProvider
 
 
+def open_channel(target: str, *, tls: bool) -> grpc.aio.Channel:
+    """Plaintext h2c to the sidecar locally; TLS on Cloud Run, where
+    inventory is reached at <service>.run.app:443 (ADR 0009)."""
+    if tls:
+        return grpc.aio.secure_channel(target, grpc.ssl_channel_credentials())
+    return grpc.aio.insecure_channel(target)
+
+
 @dataclass(frozen=True)
 class HeldSeats:
     hold_id: uuid.UUID

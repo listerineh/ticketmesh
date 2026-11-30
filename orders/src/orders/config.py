@@ -25,6 +25,8 @@ class Settings(BaseSettings):
 
     # Inventory gRPC, through the inventory sidecar's h2c listener.
     inventory_grpc_target: str = "inventory:4001"
+    # TLS with the system roots: on Cloud Run the target is <inventory>.run.app:443.
+    inventory_grpc_tls: bool = False
     inventory_deadline_s: float = Field(default=2.0, gt=0)
 
     # OAuth 2.0 client_credentials against the auth service.

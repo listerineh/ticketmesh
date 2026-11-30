@@ -15,7 +15,6 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
-import grpc
 import httpx
 import nats
 import structlog
@@ -30,7 +29,7 @@ from orders.api import install_error_handlers, router
 from orders.config import Settings, settings
 from orders.consumer import Runner
 from orders.deadline import DeadlineMiddleware
-from orders.inventory import GrpcInventory
+from orders.inventory import GrpcInventory, open_channel
 from orders.outbox import JetStreamPublisher, Relay, ensure_stream
 from orders.saga import ExpirySweeper, PaymentSaga
 from orders.service import OrderService
@@ -72,7 +71,7 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
         sessions = db.sessions(st.engine)
         http = httpx.AsyncClient()
         tokens = ServiceTokenProvider(http, cfg.auth_token_url, cfg.client_id, cfg.client_secret.get_secret_value())
-        channel = grpc.aio.insecure_channel(cfg.inventory_grpc_target)
+        channel = open_channel(cfg.inventory_grpc_target, tls=cfg.inventory_grpc_tls)
         inventory = GrpcInventory(channel, tokens, cfg.inventory_deadline_s)
         st.service = OrderService(sessions, inventory)
 
