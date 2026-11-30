@@ -1,13 +1,6 @@
 # Mock Google provider: no credentials, nothing created. The routing below is
 # the real one (consumer subjects as in the NATS consumers).
 mock_provider "google" {
-  override_resource {
-    target = google_service_account.invoker
-    values = {
-      email  = "tm-invoker@p.iam.gserviceaccount.com"
-      member = "serviceAccount:tm-invoker@p.iam.gserviceaccount.com"
-    }
-  }
   override_data {
     target = data.google_project.this
     values = { number = "123456789" }
@@ -15,10 +8,11 @@ mock_provider "google" {
 }
 
 variables {
-  name       = "tm"
-  project_id = "p"
-  region     = "us-central1"
-  topics     = ["catalog", "orders", "payments"]
+  name          = "tm"
+  invoker_email = "tm-invoker@p.iam.gserviceaccount.com"
+  project_id    = "p"
+  region        = "us-central1"
+  topics        = ["catalog", "orders", "payments"]
   subscriptions = {
     inventory-catalog = { topic = "catalog", service_uri = "https://inventory.run.app", subjects = ["catalog.event.published"] }
     payments-charges  = { topic = "orders", service_uri = "https://payments.run.app", subjects = ["orders.order.placed"] }

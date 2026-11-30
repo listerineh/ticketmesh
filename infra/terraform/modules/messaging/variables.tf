@@ -1,5 +1,10 @@
+variable "invoker_email" {
+  description = "Service account that signs push and tick OIDC tokens (created by the caller, so services can trust it without a cycle)"
+  type        = string
+}
+
 variable "name" {
-  description = "Prefix for the dead-letter topic and the invoker service account"
+  description = "Prefix for the dead-letter topic and the scheduler jobs"
   type        = string
 }
 

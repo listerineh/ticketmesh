@@ -28,15 +28,6 @@ locals {
   pubsub_agent = "serviceAccount:service-${data.google_project.this.number}@gcp-sa-pubsub.iam.gserviceaccount.com"
 }
 
-# ---- who calls the services: one identity for push and ticks ----
-
-# The sidecars admit it through SIDECAR_GOOGLE_INVOKERS; it holds no roles.
-resource "google_service_account" "invoker" {
-  project      = var.project_id
-  account_id   = "${var.name}-invoker"
-  display_name = "Pub/Sub push and Cloud Scheduler"
-}
-
 # ---- topics ----
 
 resource "google_pubsub_topic" "stream" {
@@ -81,7 +72,7 @@ resource "google_pubsub_subscription" "push" {
     # The sidecar verifies this token (issuer Google, audience the service URL,
     # email in SIDECAR_GOOGLE_INVOKERS) before the push reaches the service.
     oidc_token {
-      service_account_email = google_service_account.invoker.email
+      service_account_email = var.invoker_email
       audience              = each.value.service_uri
     }
   }
@@ -140,7 +131,7 @@ resource "google_cloud_scheduler_job" "tick" {
     uri         = "${each.value.service_uri}/internal/tick"
 
     oidc_token {
-      service_account_email = google_service_account.invoker.email
+      service_account_email = var.invoker_email
       audience              = each.value.service_uri
     }
   }
