@@ -1,6 +1,6 @@
 # ADR 0002 — Message broker: NATS JetStream, and where it runs on GCP
 
-- Status: accepted for local and CI; proposed for GCP (confirm in phase 9)
+- Status: accepted for local and CI; superseded for GCP by [ADR 0009](0009-gcp-cloud-run-and-pubsub.md) (Pub/Sub push)
 - Date: 2026-11-29
 
 ## Context
