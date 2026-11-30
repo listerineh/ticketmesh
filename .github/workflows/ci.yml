@@ -30,6 +30,24 @@ jobs:
           git status --porcelain -- inventory/gen
           test -z "$(git status --porcelain -- inventory/gen)" || (echo "run buf generate and commit the result" && exit 1)
 
+  # The same checks as `make tf-check`: no GCP credentials, nothing planned or
+  # applied (terraform test runs on mock providers).
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: 1.17.2, terraform_wrapper: false }
+      - uses: terraform-linters/setup-tflint@v4
+        with: { tflint_version: v0.64.0 }
+      - name: install trivy 0.76.0 (release .deb, checksum verified)
+        run: |
+          base=https://github.com/aquasecurity/trivy/releases/download/v0.76.0
+          curl -fsSLO "$base/trivy_0.76.0_Linux-64bit.deb"
+          curl -fsSL "$base/trivy_0.76.0_checksums.txt" | grep ' trivy_0.76.0_Linux-64bit.deb$' | sha256sum -c -
+          sudo dpkg -i trivy_0.76.0_Linux-64bit.deb
+      - run: make tf-init tf-check
+
   gateway:
     runs-on: ubuntu-latest
     defaults: { run: { working-directory: gateway } }
