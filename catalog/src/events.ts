@@ -1,56 +1,104 @@
 import { randomUUID } from 'node:crypto';
-import type { CatalogEvent } from './domain.js';
+import { type CatalogEvent, type Limits, isV2 } from './domain.js';
 
-// Shape of contracts/events/catalog.event.published.v1.schema.json. The
-// contract test validates buildPublishedEnvelope's output against that file.
+// Shapes of contracts/events/catalog.event.published.v{1,2}.schema.json. The
+// contract tests validate buildPublishedEnvelope's output against those files.
+// An event with layout v1 (sections) is published as v1, so consumers that
+// only know v1 keep working; an event with blocks is published as v2.
 
 export const EVENT_PUBLISHED_SUBJECT = 'catalog.event.published';
 export const EVENT_PUBLISHED_TYPE = 'ticketmesh.catalog.event.published.v1';
+export const EVENT_PUBLISHED_V2_TYPE = 'ticketmesh.catalog.event.published.v2';
 
-export interface EventPublishedEnvelope {
+interface Envelope<T extends string, D> {
   specversion: '1.0';
   id: string;
-  type: typeof EVENT_PUBLISHED_TYPE;
+  type: T;
   source: '/catalog';
   time: string;
   subject: string;
   datacontenttype: 'application/json';
-  data: {
-    eventId: string;
-    slug: string;
-    startsAt: string;
-    currency: string;
-    capacity: number;
-    seatMap: { sections: Array<{ id: string; priceCents: number; rows: Array<{ label: string; seats: number }> }> };
-  };
+  data: D;
 }
+
+interface CommonData {
+  eventId: string;
+  slug: string;
+  startsAt: string;
+  currency: string;
+  capacity: number;
+}
+
+type V1Row = { label: string; seats: number };
+type V2Row = V1Row & { gaps?: number[]; removed?: number[] };
+type V2Block =
+  | { kind: 'seated'; id: string; priceCents: number; rows: V2Row[] }
+  | { kind: 'standing'; id: string; priceCents: number; capacity: number };
+
+export type EventPublishedV1 = Envelope<
+  typeof EVENT_PUBLISHED_TYPE,
+  CommonData & { seatMap: { sections: Array<{ id: string; priceCents: number; rows: V1Row[] }> } }
+>;
+export type EventPublishedV2 = Envelope<
+  typeof EVENT_PUBLISHED_V2_TYPE,
+  CommonData & { seatMap: { blocks: V2Block[] }; limits?: Limits }
+>;
+export type EventPublishedEnvelope = EventPublishedV1 | EventPublishedV2;
 
 /**
  * Builds the integration event for a published catalog event. Only what
  * consumers need crosses the boundary: no names, venue or createdBy.
  */
 export function buildPublishedEnvelope(ev: CatalogEvent, now: Date, id: string = randomUUID()): EventPublishedEnvelope {
-  return {
-    specversion: '1.0',
+  const head = {
+    specversion: '1.0' as const,
     id,
-    type: EVENT_PUBLISHED_TYPE,
-    source: '/catalog',
+    source: '/catalog' as const,
     time: now.toISOString(),
     subject: ev.id,
-    datacontenttype: 'application/json',
-    data: {
-      eventId: ev.id,
-      slug: ev.slug,
-      startsAt: ev.startsAt,
-      currency: ev.currency,
-      capacity: ev.capacity,
-      seatMap: {
-        sections: ev.seatMap.sections.map((s) => ({
-          id: s.id,
-          priceCents: s.priceCents,
-          rows: s.rows.map((r) => ({ label: r.label, seats: r.seats })),
-        })),
+    datacontenttype: 'application/json' as const,
+  };
+  const common: CommonData = {
+    eventId: ev.id,
+    slug: ev.slug,
+    startsAt: ev.startsAt,
+    currency: ev.currency,
+    capacity: ev.capacity,
+  };
+  if (!isV2(ev.seatMap)) {
+    return {
+      ...head,
+      type: EVENT_PUBLISHED_TYPE,
+      data: {
+        ...common,
+        seatMap: {
+          sections: ev.seatMap.sections.map((s) => ({
+            id: s.id,
+            priceCents: s.priceCents,
+            rows: s.rows.map((r) => ({ label: r.label, seats: r.seats })),
+          })),
+        },
       },
-    },
+    };
+  }
+  const blocks: V2Block[] = ev.seatMap.blocks.map((b) =>
+    b.kind === 'standing'
+      ? { kind: 'standing', id: b.id, priceCents: b.priceCents, capacity: b.capacity }
+      : {
+          kind: 'seated',
+          id: b.id,
+          priceCents: b.priceCents,
+          rows: b.rows.map((r) => ({
+            label: r.label,
+            seats: r.seats,
+            ...(r.gaps?.length ? { gaps: r.gaps } : {}),
+            ...(r.removed?.length ? { removed: r.removed } : {}),
+          })),
+        },
+  );
+  return {
+    ...head,
+    type: EVENT_PUBLISHED_V2_TYPE,
+    data: { ...common, seatMap: { blocks }, ...(ev.limits ? { limits: ev.limits } : {}) },
   };
 }

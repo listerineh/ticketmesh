@@ -21,6 +21,8 @@ export interface Page {
 export interface EventsRepo {
   create(input: EventCreate, createdBy: string): Promise<CatalogEvent>;
   get(id: string): Promise<CatalogEvent | null>;
+  /** The public URL is /events/{slug}; slugs are unique (index slug_unique). */
+  getBySlug(slug: string): Promise<CatalogEvent | null>;
   list(q: ListQuery): Promise<Page>;
   /**
    * draft -> published, by its creator only, and queues the integration
@@ -124,6 +126,11 @@ export class MongoEventsRepo implements EventsRepo {
     return doc ? fromDoc(doc) : null;
   }
 
+  async getBySlug(slug: string): Promise<CatalogEvent | null> {
+    const doc = await this.events.findOne({ slug });
+    return doc ? fromDoc(doc) : null;
+  }
+
   async list(q: ListQuery): Promise<Page> {
     const filter: Filter<EventDoc> = {};
     if (q.status) filter.status = q.status;
@@ -188,6 +195,10 @@ export class MemoryEventsRepo implements EventsRepo {
 
   async get(id: string): Promise<CatalogEvent | null> {
     return this.byId.get(id) ?? null;
+  }
+
+  async getBySlug(slug: string): Promise<CatalogEvent | null> {
+    return [...this.byId.values()].find((e) => e.slug === slug) ?? null;
   }
 
   async list(q: ListQuery): Promise<Page> {

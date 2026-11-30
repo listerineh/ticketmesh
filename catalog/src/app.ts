@@ -114,6 +114,13 @@ export function buildApp(deps: AppDeps): App {
 
   if (deps.tick) registerTick(app, deps.tick);
 
+  // Public event pages use the slug (TicketStudio's /events/{slug}).
+  app.get<{ Params: { slug: string } }>('/v1/events/slug/:slug', async (req, reply) => {
+    const ev = await deps.repo.getBySlug(req.params.slug);
+    if (!ev) return sendError(reply, req, 404, 'not_found', `event ${req.params.slug} not found`);
+    return ev;
+  });
+
   app.get<{ Params: { id: string } }>('/v1/events/:id', async (req, reply) => {
     const ev = await deps.repo.get(req.params.id);
     if (!ev) return sendError(reply, req, 404, 'not_found', `event ${req.params.id} not found`);

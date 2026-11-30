@@ -7,12 +7,54 @@ const Row = z.object({
   seats: z.number().int().min(1).max(200),
 });
 
+const blockId = z.string().regex(/^[a-z0-9-]{1,32}$/, 'lowercase letters, digits and dashes');
+const price = z.number().int().min(0).max(10_000_000);
+
+// Layout v1: sections of rows x seats (the events seeded and published so far).
 const Section = z.object({
-  id: z.string().regex(/^[a-z0-9-]{1,32}$/, 'lowercase letters, digits and dashes'),
+  id: blockId,
   name: z.string().trim().min(1).max(80),
-  priceCents: z.number().int().min(0).max(10_000_000),
+  priceCents: price,
   rows: z.array(Row).min(1).max(100),
 });
+const SeatMapV1 = z.object({ sections: z.array(Section).min(1).max(50) }).strict();
+
+// Layout v2 (phase 12): blocks, seated or standing, mixed in one venue.
+// Seat numbers never change: a removed seat is skipped, an aisle is a gap
+// after a seat, so inventory's seat ids (block-row-number) stay stable.
+const SeatedRow = Row.extend({
+  gaps: z.array(z.number().int().min(1)).max(50).optional(),
+  removed: z.array(z.number().int().min(1)).max(200).optional(),
+}).strict();
+const SeatedBlock = z.object({
+  kind: z.literal('seated'),
+  id: blockId,
+  name: z.string().trim().min(1).max(80),
+  priceCents: price,
+  rows: z.array(SeatedRow).min(1).max(100),
+}).strict();
+const StandingBlock = z.object({
+  kind: z.literal('standing'),
+  id: blockId,
+  name: z.string().trim().min(1).max(80),
+  priceCents: price,
+  capacity: z.number().int().min(1).max(100_000),
+}).strict();
+const Block = z.discriminatedUnion('kind', [SeatedBlock, StandingBlock]);
+const SeatMapV2 = z.object({ blocks: z.array(Block).min(1).max(50) }).strict();
+
+export const SeatMap = z.union([SeatMapV1, SeatMapV2]);
+export type SeatMap = z.infer<typeof SeatMap>;
+export type SeatMapBlock = z.infer<typeof Block>;
+
+/** Purchase limit (R2): a maximum per order, or one purchase per buyer account. */
+export const Limits = z.union([
+  z.object({ maxPerOrder: z.number().int().min(1).max(50) }).strict(),
+  z.object({ onePerAccount: z.literal(true) }).strict(),
+]);
+export type Limits = z.infer<typeof Limits>;
+
+export const isV2 = (m: SeatMap): m is z.infer<typeof SeatMapV2> => 'blocks' in m;
 
 export const EventCreate = z
   .object({
@@ -24,24 +66,35 @@ export const EventCreate = z
     }),
     startsAt: z.iso.datetime({ offset: true }),
     currency: z.string().regex(/^[A-Z]{3}$/, 'ISO 4217 code'),
-    seatMap: z.object({ sections: z.array(Section).min(1).max(50) }),
+    seatMap: SeatMap,
+    limits: Limits.optional(),
   })
   .strict()
   .superRefine((ev, ctx) => {
+    const groups = isV2(ev.seatMap)
+      ? ev.seatMap.blocks.map((b, i) => ({ id: b.id, path: ['seatMap', 'blocks', i], rows: b.kind === 'seated' ? b.rows : [] }))
+      : ev.seatMap.sections.map((s, i) => ({ id: s.id, path: ['seatMap', 'sections', i], rows: s.rows }));
     const ids = new Set<string>();
-    ev.seatMap.sections.forEach((s, i) => {
-      if (ids.has(s.id)) {
-        ctx.addIssue({ code: 'custom', path: ['seatMap', 'sections', i, 'id'], message: 'duplicate section id' });
-      }
-      ids.add(s.id);
+    for (const g of groups) {
+      if (ids.has(g.id)) ctx.addIssue({ code: 'custom', path: [...g.path, 'id'], message: 'duplicate block id' });
+      ids.add(g.id);
       const labels = new Set<string>();
-      s.rows.forEach((r, j) => {
-        if (labels.has(r.label)) {
-          ctx.addIssue({ code: 'custom', path: ['seatMap', 'sections', i, 'rows', j, 'label'], message: 'duplicate row label' });
-        }
+      g.rows.forEach((r: { label: string; seats: number; gaps?: number[] | undefined; removed?: number[] | undefined }, j) => {
+        const rowPath = [...g.path, 'rows', j];
+        if (labels.has(r.label)) ctx.addIssue({ code: 'custom', path: [...rowPath, 'label'], message: 'duplicate row label' });
         labels.add(r.label);
+        if ((r.gaps ?? []).some((n) => n >= r.seats)) {
+          ctx.addIssue({ code: 'custom', path: [...rowPath, 'gaps'], message: 'an aisle must follow a seat before the last one' });
+        }
+        const removed = new Set(r.removed ?? []);
+        if ([...removed].some((n) => n > r.seats)) {
+          ctx.addIssue({ code: 'custom', path: [...rowPath, 'removed'], message: 'removed seat beyond the row' });
+        }
+        if (removed.size >= r.seats) {
+          ctx.addIssue({ code: 'custom', path: [...rowPath, 'removed'], message: 'a row needs at least one seat' });
+        }
       });
-    });
+    }
   });
 
 export type EventCreate = z.infer<typeof EventCreate>;
@@ -59,8 +112,16 @@ export interface CatalogEvent extends EventCreate {
   updatedAt: string;
 }
 
-export function capacityOf(seatMap: EventCreate['seatMap']): number {
-  return seatMap.sections.reduce((sum, s) => sum + s.rows.reduce((n, r) => n + r.seats, 0), 0);
+/** Places on sale: seats that exist (removed ones excluded) plus standing capacity. */
+export function capacityOf(seatMap: SeatMap): number {
+  const rowSeats = (r: { seats: number; removed?: number[] | undefined }) => r.seats - new Set(r.removed ?? []).size;
+  if (!isV2(seatMap)) {
+    return seatMap.sections.reduce((sum, s) => sum + s.rows.reduce((n, r) => n + rowSeats(r), 0), 0);
+  }
+  return seatMap.blocks.reduce(
+    (sum, b) => sum + (b.kind === 'standing' ? b.capacity : b.rows.reduce((n, r) => n + rowSeats(r), 0)),
+    0,
+  );
 }
 
 export const ListQuery = z

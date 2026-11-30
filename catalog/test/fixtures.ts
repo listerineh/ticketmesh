@@ -16,3 +16,31 @@ export function eventInput(overrides: Partial<EventCreate> = {}): EventCreate {
     ...overrides,
   };
 }
+
+/** Layout v2: two seated blocks (an aisle, removed seats) and a standing zone. */
+export function eventInputV2(overrides: Partial<EventCreate> = {}): EventCreate {
+  return {
+    slug: 'sample-band-live',
+    name: 'Sample band live',
+    venue: { name: 'Sample theatre', city: 'Cuenca' },
+    startsAt: '2027-03-06T20:30:00-05:00',
+    currency: 'USD',
+    seatMap: {
+      blocks: [
+        {
+          kind: 'seated',
+          id: 'platea',
+          name: 'Platea',
+          priceCents: 3_500,
+          rows: [
+            { label: 'A', seats: 12, gaps: [6], removed: [1, 12] },
+            { label: 'B', seats: 12, gaps: [6] },
+          ],
+        },
+        { kind: 'standing', id: 'pista', name: 'Pista', priceCents: 1_500, capacity: 120 },
+      ],
+    },
+    limits: { maxPerOrder: 6 },
+    ...overrides,
+  };
+}
