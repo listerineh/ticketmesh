@@ -554,9 +554,14 @@ docs/         spec, architecture, plan, ADRs, verified facts
 | 8 | Notifier (WebSocket), rate limiting, circuit breaker, deadlines, load tests | ✅ |
 | 9 | GCP in Terraform: Cloud Run to zero, Pub/Sub push, Postgres on the free VM, Firestore; `terraform test` in CI | ✅ written and tested on mocks |
 | 10 | First apply: image build in CI (Workload Identity Federation), `plan` in CI, a Pub/Sub emulator e2e, telemetry on GCP | 🚧 next |
-| 11 | A real payment gateway (hosted checkout, signed webhooks, 3-D Secure) behind a provider port | 🗓 planned |
-| 12 | Reporting: organizer read models (sales, revenue, occupancy) and the organizer role | 🗓 planned |
-| 13 | Data model and analytics: data contracts, a dimensional model, DuckDB / BigQuery, PII rules | 🗓 planned |
+| 11 | Accounts and roles: buyer, business, admin; business accounts created by an admin; email verification; refresh tokens | 🗓 planned |
+| 12 | Venues and mixed inventory: a reusable venue library, seated blocks and standing zones, purchase limits (max per order, one per account), live seat changes | 🗓 planned |
+| 13 | Event lifecycle and admin controls: unpublish to draft, cancel with refunds, audit log | 🗓 planned |
+| 14 | Discovery: by city and by distance, public event data cached at the edge | 🗓 planned |
+| 15 | Referrals and discounts, fixed or percentage, free tickets included (new `promotions` service) | 🗓 planned |
+| 16 | Reporting: sales, occupancy, referrals, platform revenue (new `reporting` service) | 🗓 planned |
+| 17 | A real payment gateway (hosted checkout, signed webhooks, 3-D Secure) behind a provider port | 🗓 planned |
+| 18 | Data model and analytics: data contracts, a dimensional model, DuckDB / BigQuery, PII rules | 🗓 planned |
 
 Full plan: [docs/plan.md](docs/plan.md).
 
