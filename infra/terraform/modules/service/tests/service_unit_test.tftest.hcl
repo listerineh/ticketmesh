@@ -124,3 +124,31 @@ run "timeout_over_an_hour_is_refused" {
 
   expect_failures = [var.timeout_seconds]
 }
+
+run "auth_reads_its_signing_key_from_a_mounted_secret" {
+  variables {
+    name        = "tm-auth"
+    port        = 8080
+    sidecar     = null
+    secret_env  = {}
+    command     = ["/auth"]
+    secret_file = { mount_path = "/keys", file = "signing.pem", secret = "tm-auth-signing-key" }
+  }
+
+  assert {
+    condition     = google_cloud_run_v2_service.service.template[0].containers[0].command == tolist(["/auth"])
+    error_message = "The identity image holds two binaries: the entrypoint must be selectable."
+  }
+  assert {
+    condition     = google_cloud_run_v2_service.service.template[0].containers[0].volume_mounts[0].mount_path == "/keys"
+    error_message = "The key must appear under AUTH_KEYS_DIR."
+  }
+  assert {
+    condition     = google_cloud_run_v2_service.service.template[0].volumes[0].secret[0].items[0].path == "signing.pem"
+    error_message = "The file must end in .pem: auth loads every *.pem in the directory."
+  }
+  assert {
+    condition     = keys(google_secret_manager_secret_iam_member.reads) == ["tm-auth-signing-key"]
+    error_message = "The service must be allowed to read the mounted secret."
+  }
+}

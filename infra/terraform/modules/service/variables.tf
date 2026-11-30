@@ -1,3 +1,9 @@
+variable "command" {
+  description = "Entrypoint override of the app container (one image can hold several binaries)"
+  type        = list(string)
+  default     = null
+}
+
 variable "concurrency" {
   description = "Requests one instance serves at once"
   type        = number
@@ -75,11 +81,22 @@ variable "secret_env" {
   default     = {}
 }
 
+variable "secret_file" {
+  description = "One secret mounted as a file in the app container: <mount_path>/<file> (a Cloud Run secret volume holds one secret)"
+  type = object({
+    mount_path = string
+    file       = string
+    secret     = string
+  })
+  default = null
+}
+
 variable "sidecar" {
   description = "The auth sidecar in front of the app; null when the app is the ingress itself"
   type = object({
-    image = string
-    env   = optional(map(string), {})
+    image   = string
+    command = optional(list(string))
+    env     = optional(map(string), {})
     # Cloud Run's single port speaks HTTP/1.1 and h2c (gRPC) when true.
     http2 = optional(bool, false)
   })

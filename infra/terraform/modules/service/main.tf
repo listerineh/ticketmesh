@@ -23,8 +23,12 @@ resource "google_service_account" "service" {
   display_name = "Cloud Run ${var.name}"
 }
 
+locals {
+  secret_ids = toset(concat(values(var.secret_env), var.secret_file == null ? [] : [var.secret_file.secret]))
+}
+
 resource "google_secret_manager_secret_iam_member" "reads" {
-  for_each = toset(values(var.secret_env))
+  for_each = local.secret_ids
 
   project   = var.project_id
   secret_id = each.value
@@ -65,12 +69,31 @@ resource "google_cloud_run_v2_service" "service" {
       }
     }
 
+    dynamic "volumes" {
+      for_each = var.secret_file == null ? [] : [var.secret_file]
+
+      content {
+        name = "secret-file"
+
+        secret {
+          secret       = volumes.value.secret
+          default_mode = 288 # 0440
+
+          items {
+            path    = volumes.value.file
+            version = "latest"
+          }
+        }
+      }
+    }
+
     dynamic "containers" {
       for_each = local.has_sidecar ? [var.sidecar] : []
 
       content {
         name       = "sidecar"
         image      = containers.value.image
+        command    = containers.value.command
         depends_on = ["app"]
 
         ports {
@@ -96,8 +119,18 @@ resource "google_cloud_run_v2_service" "service" {
     }
 
     containers {
-      name  = "app"
-      image = var.image
+      name    = "app"
+      image   = var.image
+      command = var.command
+
+      dynamic "volume_mounts" {
+        for_each = var.secret_file == null ? [] : [var.secret_file.mount_path]
+
+        content {
+          name       = "secret-file"
+          mount_path = volume_mounts.value
+        }
+      }
 
       # Without a sidecar the app is the ingress container.
       dynamic "ports" {
