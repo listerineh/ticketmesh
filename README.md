@@ -554,6 +554,9 @@ docs/         spec, architecture, plan, ADRs, verified facts
 | 8 | Notifier (WebSocket), rate limiting, circuit breaker, deadlines, load tests | ✅ |
 | 9 | GCP in Terraform: Cloud Run to zero, Pub/Sub push, Postgres on the free VM, Firestore; `terraform test` in CI | ✅ written and tested on mocks |
 | 10 | First apply: image build in CI (Workload Identity Federation), `plan` in CI, a Pub/Sub emulator e2e, telemetry on GCP | 🚧 next |
+| 11 | A real payment gateway (hosted checkout, signed webhooks, 3-D Secure) behind a provider port | 🗓 planned |
+| 12 | Reporting: organizer read models (sales, revenue, occupancy) and the organizer role | 🗓 planned |
+| 13 | Data model and analytics: data contracts, a dimensional model, DuckDB / BigQuery, PII rules | 🗓 planned |
 
 Full plan: [docs/plan.md](docs/plan.md).
 
