@@ -14,6 +14,8 @@ import (
 )
 
 type fakeStore struct {
+	avail    store.Availability
+	availErr error
 	sum      store.Summary
 	sumErr   error
 	pingErr  error
@@ -27,6 +29,9 @@ type fakeStore struct {
 
 func (f *fakeStore) Summary(context.Context, string, time.Time) (store.Summary, error) {
 	return f.sum, f.sumErr
+}
+func (f *fakeStore) Availability(context.Context, string, time.Time) (store.Availability, error) {
+	return f.avail, f.availErr
 }
 func (f *fakeStore) Ping(context.Context) error { return f.pingErr }
 func (f *fakeStore) PlaceHold(_ context.Context, r store.HoldRequest, now time.Time) (store.Hold, bool, error) {
@@ -161,5 +166,50 @@ func TestReadyzRequiresConsumerAndDatabase(t *testing.T) {
 	dbDown := New(&fakeStore{pingErr: errors.New("down")}, Config{Logger: slog.New(slog.DiscardHandler), Consuming: func() bool { return true }})
 	if rec := do(dbDown, "GET", "/readyz", "", nil); rec.Code != 503 {
 		t.Fatalf("database down: %d", rec.Code)
+	}
+}
+
+func TestAvailability(t *testing.T) {
+	f := &fakeStore{avail: store.Availability{
+		EventID: eventID, Version: 42,
+		Seats: map[string]string{"platea-A-2": "available", "platea-A-3": "held"},
+		Zones: map[string]store.ZoneAvailability{"pista": {Available: 90}},
+	}}
+	rec := do(handler(f), "GET", "/v1/inventory/events/"+eventID+"/availability", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "public, max-age=1" {
+		t.Errorf("Cache-Control = %q", cc)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{`"version":42`, `"platea-A-3":"held"`, `"pista":{"available":90}`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body %s lacks %s", body, want)
+		}
+	}
+}
+
+func TestAvailabilityNotFound(t *testing.T) {
+	for name, c := range map[string]struct {
+		path string
+		err  error
+	}{
+		"not a uuid":       {"/v1/inventory/events/nope/availability", nil},
+		"not materialised": {"/v1/inventory/events/" + eventID + "/availability", store.ErrNotFound},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := do(handler(&fakeStore{availErr: c.err}), "GET", c.path, "", nil)
+			if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), `"not_found"`) {
+				t.Fatalf("status %d: %s", rec.Code, rec.Body)
+			}
+		})
+	}
+}
+
+func TestAvailabilityStoreFailure(t *testing.T) {
+	rec := do(handler(&fakeStore{availErr: errors.New("db down")}), "GET", "/v1/inventory/events/"+eventID+"/availability", "", nil)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status %d", rec.Code)
 	}
 }

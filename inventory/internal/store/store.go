@@ -6,6 +6,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io/fs"
 	"slices"
 	"strconv"
@@ -86,6 +87,7 @@ type Event struct {
 	Currency string
 	StartsAt time.Time
 	Seats    []seats.Seat
+	Zones    []seats.Zone
 }
 
 // Materialize records messageID in the inbox and creates the event's seats,
@@ -130,6 +132,20 @@ func (s *Store) Materialize(ctx context.Context, consumer, messageID string, ev 
 		 ON CONFLICT (event_id, seat_id) DO NOTHING`,
 		ev.ID, ids, sections, rows, numbers, prices); err != nil {
 		return false, fmt.Errorf("seats: %w", err)
+	}
+	if len(ev.Zones) > 0 {
+		m := len(ev.Zones)
+		zids, zprices, zcaps := make([]string, m), make([]int32, m), make([]int32, m)
+		for i, z := range ev.Zones {
+			zids[i], zprices[i], zcaps[i] = z.ID, int32(z.PriceCents), int32(z.Capacity)
+		}
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO zones (event_id, zone_id, price_cents, capacity, available)
+			 SELECT $1, z.id, z.price, z.cap, z.cap FROM unnest($2::text[], $3::int[], $4::int[]) AS z(id, price, cap)
+			 ON CONFLICT (event_id, zone_id) DO NOTHING`,
+			ev.ID, zids, zprices, zcaps); err != nil {
+			return false, fmt.Errorf("zones: %w", err)
+		}
 	}
 	return false, tx.Commit(ctx)
 }
@@ -187,4 +203,70 @@ func (s *Store) Summary(ctx context.Context, eventID string, now time.Time) (Sum
 		out.Sections = append(out.Sections, ss)
 	}
 	return out, rows.Err()
+}
+
+// ZoneAvailability is the free places left in a standing zone.
+type ZoneAvailability struct {
+	Available int `json:"available"`
+}
+
+// Availability is every seat's state and every zone's free places: what a
+// seat map paints. Version is a checksum of that state, so it changes
+// whenever any seat or zone does (a lapsed hold included) and clients can
+// skip repainting when it has not.
+type Availability struct {
+	EventID string                      `json:"eventId"`
+	Version uint32                      `json:"version"`
+	Seats   map[string]string           `json:"seats"`
+	Zones   map[string]ZoneAvailability `json:"zones"`
+}
+
+// Availability returns the event's per-seat state, or ErrNotFound. Like
+// Summary, a seat whose hold lapsed is available before the sweeper runs.
+func (s *Store) Availability(ctx context.Context, eventID string, now time.Time) (Availability, error) {
+	out := Availability{EventID: eventID, Seats: map[string]string{}, Zones: map[string]ZoneAvailability{}}
+	var exists bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM event_inventory WHERE event_id = $1)`, eventID).Scan(&exists); err != nil {
+		return out, err
+	}
+	if !exists {
+		return out, ErrNotFound
+	}
+	h := fnv.New32a()
+	rows, err := s.pool.Query(ctx,
+		`SELECT seat_id,
+		        CASE WHEN status = 'held' AND held_until <= $2 THEN 'available' ELSE status END
+		 FROM seats WHERE event_id = $1 ORDER BY seat_id`, eventID, now)
+	if err != nil {
+		return out, err
+	}
+	for rows.Next() {
+		var id, state string
+		if err := rows.Scan(&id, &state); err != nil {
+			rows.Close()
+			return out, err
+		}
+		out.Seats[id] = state
+		_, _ = fmt.Fprintf(h, "%s=%s;", id, state)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	zrows, err := s.pool.Query(ctx, `SELECT zone_id, available FROM zones WHERE event_id = $1 ORDER BY zone_id`, eventID)
+	if err != nil {
+		return out, err
+	}
+	defer zrows.Close()
+	for zrows.Next() {
+		var id string
+		var available int
+		if err := zrows.Scan(&id, &available); err != nil {
+			return out, err
+		}
+		out.Zones[id] = ZoneAvailability{Available: available}
+		_, _ = fmt.Fprintf(h, "%s:%d;", id, available)
+	}
+	out.Version = h.Sum32()
+	return out, zrows.Err()
 }

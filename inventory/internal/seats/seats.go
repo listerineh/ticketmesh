@@ -17,20 +17,55 @@ type Seat struct {
 	PriceCents int
 }
 
-// Expand returns every seat in the map, in layout order.
+// Zone is a standing area sold by quantity (v2 layouts).
+type Zone struct {
+	ID         string
+	PriceCents int
+	Capacity   int
+}
+
+// Expand returns every seat in the map, in layout order: v1 sections, or the
+// seated blocks of a v2 layout. Removed seats are skipped and the others keep
+// their numbers, so a seat id never changes when the layout loses a seat.
 func Expand(m events.SeatMap) []Seat {
 	var out []Seat
-	for _, s := range m.Sections {
-		for _, r := range s.Rows {
+	add := func(block string, price int, rows []events.Row) {
+		for _, r := range rows {
+			removed := map[int]bool{}
+			for _, n := range r.Removed {
+				removed[n] = true
+			}
 			for n := 1; n <= r.Seats; n++ {
+				if removed[n] {
+					continue
+				}
 				out = append(out, Seat{
-					ID:         fmt.Sprintf("%s-%s-%d", s.ID, r.Label, n),
-					Section:    s.ID,
+					ID:         fmt.Sprintf("%s-%s-%d", block, r.Label, n),
+					Section:    block,
 					Row:        r.Label,
 					Number:     n,
-					PriceCents: s.PriceCents,
+					PriceCents: price,
 				})
 			}
+		}
+	}
+	for _, s := range m.Sections {
+		add(s.ID, s.PriceCents, s.Rows)
+	}
+	for _, b := range m.Blocks {
+		if b.Kind == "seated" {
+			add(b.ID, b.PriceCents, b.Rows)
+		}
+	}
+	return out
+}
+
+// Zones returns the standing zones of a v2 layout.
+func Zones(m events.SeatMap) []Zone {
+	var out []Zone
+	for _, b := range m.Blocks {
+		if b.Kind == "standing" {
+			out = append(out, Zone{ID: b.ID, PriceCents: b.PriceCents, Capacity: b.Capacity})
 		}
 	}
 	return out

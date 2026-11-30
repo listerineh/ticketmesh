@@ -31,3 +31,24 @@ func TestExpand(t *testing.T) {
 		t.Error("seat ids are not unique")
 	}
 }
+
+func TestExpandV2SkipsRemovedSeatsAndKeepsNumbers(t *testing.T) {
+	m := events.SeatMap{Blocks: []events.Block{
+		{Kind: "seated", ID: "platea", PriceCents: 3500, Rows: []events.Row{
+			{Label: "A", Seats: 4, Gaps: []int{2}, Removed: []int{1, 4}},
+		}},
+		{Kind: "standing", ID: "pista", PriceCents: 1500, Capacity: 120},
+	}}
+	got := Expand(m)
+	want := []Seat{
+		{"platea-A-2", "platea", "A", 2, 3500},
+		{"platea-A-3", "platea", "A", 3, 3500},
+	}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	zones := Zones(m)
+	if len(zones) != 1 || zones[0] != (Zone{ID: "pista", PriceCents: 1500, Capacity: 120}) {
+		t.Fatalf("zones = %+v", zones)
+	}
+}

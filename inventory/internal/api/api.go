@@ -19,6 +19,7 @@ import (
 // Store is what the API needs.
 type Store interface {
 	Summary(ctx context.Context, eventID string, now time.Time) (store.Summary, error)
+	Availability(ctx context.Context, eventID string, now time.Time) (store.Availability, error)
 	Ping(ctx context.Context) error
 	PlaceHold(ctx context.Context, r store.HoldRequest, now time.Time) (store.Hold, bool, error)
 	GetHold(ctx context.Context, id, buyerID string, now time.Time) (store.Hold, error)
@@ -56,6 +57,7 @@ func New(s Store, cfg Config) http.Handler {
 	a := &api{s: s, cfg: cfg}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/inventory/events/{id}/seats", a.seats)
+	mux.HandleFunc("GET /v1/inventory/events/{id}/availability", a.availability)
 	mux.HandleFunc("POST /v1/inventory/holds", a.placeHold)
 	mux.HandleFunc("GET /v1/inventory/holds/{id}", a.getHold)
 	mux.HandleFunc("DELETE /v1/inventory/holds/{id}", a.releaseHold)
@@ -95,6 +97,27 @@ func (a *api) seats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, sum)
+}
+
+// availability is every seat's state for a seat map. Public and small; the
+// short max-age absorbs a burst of identical polls during an on-sale.
+func (a *api) availability(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !uuidRe.MatchString(id) {
+		httpx.WriteError(w, r, http.StatusNotFound, "not_found", "no inventory for event "+id)
+		return
+	}
+	av, err := a.s.Availability(r.Context(), id, a.cfg.Now())
+	if errors.Is(err, store.ErrNotFound) {
+		httpx.WriteError(w, r, http.StatusNotFound, "not_found", "no inventory for event "+id+" (not published yet?)")
+		return
+	}
+	if err != nil {
+		a.internal(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "public, max-age=1")
+	httpx.WriteJSON(w, http.StatusOK, av)
 }
 
 type holdBody struct {

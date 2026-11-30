@@ -31,7 +31,7 @@ func TestEndToEndOverJetStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS seats, holds, event_inventory, inbox, schema_migrations`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS zones, seats, holds, event_inventory, inbox, schema_migrations`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Migrate(ctx, pool); err != nil {

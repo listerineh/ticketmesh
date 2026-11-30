@@ -58,6 +58,7 @@ func (p Processor) Process(ctx context.Context, body []byte) Result {
 		Currency: ev.Data.Currency,
 		StartsAt: ev.Data.StartsAt,
 		Seats:    seats.Expand(ev.Data.SeatMap),
+		Zones:    seats.Zones(ev.Data.SeatMap),
 	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
