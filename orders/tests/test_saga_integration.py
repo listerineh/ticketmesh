@@ -48,7 +48,10 @@ class FakeSettlement:
 
 
 async def awaiting(
-    sessions: async_sessionmaker[AsyncSession], *, expires_in: timedelta = timedelta(minutes=10)
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    expires_in: timedelta = timedelta(minutes=10),
+    from_hold: bool = False,
 ) -> Order:
     order = Order(
         id=uuid.uuid4(),
@@ -62,6 +65,7 @@ async def awaiting(
         total_cents=5000,
         currency="USD",
         hold_expires_at=datetime.now(UTC) + expires_in,
+        from_hold=from_hold,
     )
     async with sessions.begin() as s:
         s.add(order)
@@ -158,6 +162,21 @@ async def test_failed_releases_the_hold_and_cancels(sessions: async_sessionmaker
     [cancelled_event] = await outbox(sessions)
     assert cancelled_event.subject == "orders.order.cancelled"
     assert cancelled_event.payload["data"]["reason"] == "invalid_token"
+
+
+async def test_a_declined_card_on_an_order_from_a_hold_keeps_the_hold(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    # Owner's decision (TicketStudio slice c): the buyer may try another card
+    # while the countdown lasts, so only Release or the lapse frees the seats.
+    inv = FakeSettlement()
+    saga, order = PaymentSaga(sessions, inv), await awaiting(sessions, from_hold=True)
+    await saga.process(FAILED, event(FAILED, order))
+    cancelled = await reload(sessions, order)
+    assert cancelled.status == OrderStatus.CANCELLED and cancelled.cancellation_reason == "declined"
+    assert inv.released == [] and inv.confirmed == []
+    [cancelled_event] = await outbox(sessions)
+    assert cancelled_event.subject == "orders.order.cancelled"
 
 
 async def test_inventory_outage_retries_with_nothing_written(sessions: async_sessionmaker[AsyncSession]) -> None:

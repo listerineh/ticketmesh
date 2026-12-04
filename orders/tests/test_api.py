@@ -9,13 +9,22 @@ import pytest
 from fastapi import FastAPI
 
 from orders.api import install_error_handlers, router
-from orders.errors import DependencyUnavailableError, IdempotencyKeyReusedError, OrderNotFoundError
+from orders.errors import (
+    DependencyUnavailableError,
+    HoldNotActiveError,
+    HoldNotFoundError,
+    IdempotencyKeyReusedError,
+    OrderInProgressError,
+    OrderNotFoundError,
+)
 from orders.models import Order, OrderStatus
-from orders.service import REJECTED_NOT_ON_SALE, REJECTED_SEATS, Placed, PlaceOrder
+from orders.service import REJECTED_NOT_ON_SALE, REJECTED_SEATS, Placed, PlaceOrder, PlaceOrderFromHold
 
 EVENT = uuid.UUID("7c9e6679-7425-40de-944b-e07fc1f90ae7")
 BUYER = {"X-User-Id": "buyer-1", "Idempotency-Key": "checkout-0001"}
 BODY = {"eventId": str(EVENT), "seatIds": ["main-A-1", "main-A-2"]}
+HOLD = uuid.UUID("0b8f5c1e-2f4a-4d7e-9c3b-6a1d2e3f4a5b")
+FROM_HOLD = {"holdId": str(HOLD), "paymentToken": "tok_ok"}
 
 
 def order(status: str = OrderStatus.AWAITING_PAYMENT, **kw: Any) -> Order:
@@ -41,9 +50,16 @@ class FakeService:
     def __init__(self, result: Placed | Exception) -> None:
         self.result = result
         self.got: PlaceOrder | None = None
+        self.got_hold: PlaceOrderFromHold | None = None
 
     async def place(self, req: PlaceOrder) -> Placed:
         self.got = req
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+    async def place_from_hold(self, req: PlaceOrderFromHold) -> Placed:
+        self.got_hold = req
         if isinstance(self.result, Exception):
             raise self.result
         return self.result
@@ -168,3 +184,49 @@ async def test_after_write_runs_only_when_an_order_awaits_payment() -> None:
             r = await c.post("/v1/orders", json=BODY, headers=BUYER)
         assert r.status_code in (201, 409)
         assert calls == expected
+
+
+# ── C5: an order from the buyer's own hold ──────────────────────────────────────────────
+
+
+async def test_an_order_from_a_hold_reaches_its_own_path() -> None:
+    svc = FakeService(Placed(order(hold_id=HOLD), created=True))
+    async with client(svc) as c:
+        r = await c.post("/v1/orders", json=FROM_HOLD, headers=BUYER)
+    assert r.status_code == 201, r.text
+    assert r.json()["holdId"] == str(HOLD)
+    assert svc.got_hold == PlaceOrderFromHold("buyer-1", "checkout-0001", HOLD, "tok_ok")
+    assert svc.got is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"holdId": str(HOLD)},  # from a hold, the card is what the order is for
+        {**FROM_HOLD, "seatIds": ["main-A-1"]},  # one shape or the other, never both
+        {**FROM_HOLD, "eventId": str(EVENT)},
+        {"paymentToken": "tok_ok"},  # neither
+        {**FROM_HOLD, "holdId": "not-a-uuid"},
+    ],
+)
+async def test_an_order_is_one_shape_or_the_other(body: dict[str, Any]) -> None:
+    async with client(FakeService(Placed(order(), created=True))) as c:
+        r = await c.post("/v1/orders", json=body, headers=BUYER)
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["code"] == "validation_failed"
+
+
+@pytest.mark.parametrize(
+    ("exc", "status", "code"),
+    [
+        (HoldNotFoundError("x"), 404, "hold_not_found"),
+        (HoldNotActiveError(expired=True), 409, "hold_expired"),
+        (HoldNotActiveError(expired=False), 409, "hold_not_active"),
+        (OrderInProgressError("x"), 409, "order_in_progress"),
+        (IdempotencyKeyReusedError("x"), 422, "idempotency_key_reused"),
+    ],
+)
+async def test_hold_errors(exc: Exception, status: int, code: str) -> None:
+    async with client(FakeService(exc)) as c:
+        r = await c.post("/v1/orders", json=FROM_HOLD, headers=BUYER)
+    assert r.status_code == status and r.json()["error"]["code"] == code

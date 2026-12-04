@@ -38,10 +38,26 @@ class HeldSeats:
     replayed: bool
 
 
+@dataclass(frozen=True)
+class HoldView:
+    """A hold as inventory reads it now (GetHold): what an order from it takes."""
+
+    hold_id: uuid.UUID
+    event_id: uuid.UUID
+    seat_ids: list[str]
+    total_cents: int
+    currency: str
+    expires_at: datetime
+    # inventory_pb2.HOLD_STATUS_*; a hold past its expiry already reads EXPIRED.
+    status: int
+
+
 class Inventory(Protocol):
     async def hold_seats(
         self, *, event_id: uuid.UUID, buyer_id: str, seat_ids: list[str], idempotency_key: str
     ) -> HeldSeats: ...
+
+    async def get_hold(self, *, hold_id: uuid.UUID, buyer_id: str) -> HoldView | None: ...
 
 
 class HoldSettlement(Protocol):
@@ -133,6 +149,27 @@ class GrpcInventory:
         except grpc.aio.AioRpcError as err:
             if err.code() != grpc.StatusCode.FAILED_PRECONDITION:
                 raise _unexpected("ReleaseHold", err) from err
+
+    async def get_hold(self, *, hold_id: uuid.UUID, buyer_id: str) -> HoldView | None:
+        """The buyer's hold, or None when it is unknown or someone else's."""
+        try:
+            resp: inventory_pb2.GetHoldResponse = await self._rpc(
+                "GetHold", inventory_pb2.GetHoldRequest(hold_id=str(hold_id), buyer_id=buyer_id)
+            )
+        except grpc.aio.AioRpcError as err:
+            if err.code() == grpc.StatusCode.NOT_FOUND:
+                return None
+            raise _unexpected("GetHold", err) from err
+        hold = resp.hold
+        return HoldView(
+            hold_id=uuid.UUID(hold.hold_id),
+            event_id=uuid.UUID(hold.event_id),
+            seat_ids=[s.seat_id for s in hold.seats],
+            total_cents=hold.total_cents,
+            currency=hold.currency,
+            expires_at=hold.expires_at.ToDatetime(tzinfo=UTC),
+            status=int(hold.status),
+        )
 
     async def hold_status(self, *, hold_id: uuid.UUID, buyer_id: str) -> int:
         try:

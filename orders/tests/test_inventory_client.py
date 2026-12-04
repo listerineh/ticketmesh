@@ -38,6 +38,7 @@ class FakeInventory(inventory_pb2_grpc.InventoryServiceServicer):
         self.mode = "ok"
         self.seen_auth: list[str] = []
         self.seen: inventory_pb2.HoldSeatsRequest | None = None
+        self.seen_get: inventory_pb2.GetHoldRequest | None = None
 
     async def HoldSeats(self, request, context):  # type: ignore[no-untyped-def]
         self.seen = request
@@ -71,6 +72,27 @@ class FakeInventory(inventory_pb2_grpc.InventoryServiceServicer):
                 expires_at=ts,
                 currency="USD",
                 total_cents=5000 * len(request.seat_ids),
+            )
+        )
+
+    async def GetHold(self, request, context):  # type: ignore[no-untyped-def]
+        self.seen_get = request
+        if self.mode == "not_found":
+            await context.abort(grpc.StatusCode.NOT_FOUND, "hold not found")
+        if self.mode == "down":
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "database down")
+        ts = Timestamp()
+        ts.FromDatetime(datetime(2027, 1, 1, 12, 10, tzinfo=UTC))
+        return inventory_pb2.GetHoldResponse(
+            hold=inventory_pb2.Hold(
+                hold_id=request.hold_id,
+                event_id=str(EVENT),
+                buyer_id=request.buyer_id,
+                seats=[inventory_pb2.HeldSeat(seat_id=s, price_cents=5000) for s in ("main-A-1", "main-A-2")],
+                status=inventory_pb2.HOLD_STATUS_EXPIRED if self.mode == "expired" else inventory_pb2.HOLD_STATUS_HELD,
+                expires_at=ts,
+                currency="USD",
+                total_cents=10000,
             )
         )
 
@@ -141,3 +163,25 @@ async def test_rejected_token_is_refreshed_once(env: tuple[FakeInventory, GrpcIn
     fake.mode = "unauth_once"
     await hold(client)
     assert fake.seen_auth == ["Bearer token-1", "Bearer token-2"]
+
+
+async def test_get_hold_maps_the_hold_for_an_order(env: tuple[FakeInventory, GrpcInventory]) -> None:
+    fake, client = env
+    hold = await client.get_hold(hold_id=uuid.UUID(HOLD), buyer_id="buyer-1")
+    assert hold is not None
+    assert (hold.hold_id, hold.event_id, hold.seat_ids) == (uuid.UUID(HOLD), EVENT, ["main-A-1", "main-A-2"])
+    assert (hold.total_cents, hold.currency, hold.status) == (10000, "USD", inventory_pb2.HOLD_STATUS_HELD)
+    assert hold.expires_at == datetime(2027, 1, 1, 12, 10, tzinfo=UTC)
+    assert fake.seen_get.buyer_id == "buyer-1"
+    fake.mode = "expired"
+    lapsed = await client.get_hold(hold_id=uuid.UUID(HOLD), buyer_id="buyer-1")
+    assert lapsed is not None and lapsed.status == inventory_pb2.HOLD_STATUS_EXPIRED
+
+
+async def test_get_hold_of_someone_else_is_none(env: tuple[FakeInventory, GrpcInventory]) -> None:
+    fake, client = env
+    fake.mode = "not_found"
+    assert await client.get_hold(hold_id=uuid.UUID(HOLD), buyer_id="buyer-2") is None
+    fake.mode = "down"
+    with pytest.raises(DependencyUnavailableError):
+        await client.get_hold(hold_id=uuid.UUID(HOLD), buyer_id="buyer-1")

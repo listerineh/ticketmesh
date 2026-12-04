@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/listerineh/ticketmesh/contracts/events/orders.order.cancelled.v1.schema.json",
   "title": "orders.order.cancelled v1",
-  "description": "The payment failed; the hold was released and the seats are on sale again. Terminal. Consumer: notifier. CloudEvents 1.0, structured JSON mode; trace context travels in transport headers.",
+  "description": "The payment failed. Terminal. The hold was released and the seats are on sale again, unless the order was placed from the buyer's own hold (C5): then the hold stays the buyer's until it lapses or is released, so another card may pay for it. Consumer: notifier. CloudEvents 1.0, structured JSON mode; trace context travels in transport headers.",
   "type": "object",
   "additionalProperties": false,
   "required": [

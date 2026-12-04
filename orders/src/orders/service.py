@@ -9,6 +9,12 @@ Every step is safe to repeat. If the process dies after the gRPC call, the
 order stays "pending"; the client's retry with the same key finds it, calls
 HoldSeats again with the same derived key, and inventory returns the SAME
 hold. No seats are taken twice and no order is created twice.
+
+An order can also be placed from the buyer's own hold (C5): the buyer held
+seats with a countdown and now pays. Then there is no gRPC side effect to
+recover: the hold is read (GetHold), and one transaction inserts the order
+already awaiting payment, with its outbox row. One open order per hold is a
+unique index, so twenty cards tapped at once make one order.
 """
 
 import hashlib
@@ -20,11 +26,16 @@ from datetime import UTC, datetime
 from opentelemetry import propagate
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from ticketmesh.inventory.v1 import inventory_pb2
 
 from orders.errors import (
     EventNotFoundError,
+    HoldNotActiveError,
+    HoldNotFoundError,
     IdempotencyKeyReusedError,
+    OrderInProgressError,
     OrderNotFoundError,
     SeatsUnavailableError,
 )
@@ -46,6 +57,17 @@ class PlaceOrder:
         # method is a different order attempt.
         canonical = f"{self.event_id}|{','.join(sorted(self.seat_ids))}|{self.payment_token or ''}"
         return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class PlaceOrderFromHold:
+    buyer_id: str
+    idempotency_key: str
+    hold_id: uuid.UUID
+    payment_token: str
+
+    def request_hash(self) -> str:
+        return hashlib.sha256(f"hold|{self.hold_id}|{self.payment_token}".encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -132,6 +154,72 @@ class OrderService:
         # inserted the order", so exactly one response is a 201 whoever wins.
         return Placed(await self._get(order.id), created=inserted)
 
+    async def place_from_hold(self, req: PlaceOrderFromHold) -> Placed:
+        """An order from the buyer's own hold (C5): it takes the hold's seats,
+        total and expiry and waits for the payment; it holds nothing itself."""
+        digest = req.request_hash()
+        # A replay answers with its order whatever the hold has become since
+        # (paid, lapsed), so it is looked up before the hold is read.
+        existing = await self._by_key(req.buyer_id, req.idempotency_key)
+        if existing is not None:
+            return Placed(_same_request(existing, digest), created=False)
+
+        hold = await self._inventory.get_hold(hold_id=req.hold_id, buyer_id=req.buyer_id)
+        if hold is None:
+            raise HoldNotFoundError(str(req.hold_id))
+        if hold.status != inventory_pb2.HOLD_STATUS_HELD:
+            raise HoldNotActiveError(expired=hold.status == inventory_pb2.HOLD_STATUS_EXPIRED)
+
+        try:
+            async with self._sessions.begin() as s:
+                inserted = (
+                    await s.execute(
+                        insert(Order)
+                        .values(
+                            id=uuid.uuid4(),
+                            buyer_id=req.buyer_id,
+                            idempotency_key=req.idempotency_key,
+                            request_hash=digest,
+                            event_id=hold.event_id,
+                            seat_ids=hold.seat_ids,
+                            status=OrderStatus.AWAITING_PAYMENT,
+                            hold_id=hold.hold_id,
+                            total_cents=hold.total_cents,
+                            currency=hold.currency,
+                            hold_expires_at=hold.expires_at,
+                            payment_token=req.payment_token,
+                            from_hold=True,
+                        )
+                        .on_conflict_do_nothing(constraint="orders_buyer_idempotency_key")
+                        .returning(Order)
+                    )
+                ).scalar_one_or_none()
+                if inserted is not None:
+                    envelope = order_placed(inserted, self._clock())
+                    s.add(
+                        OutboxMessage(
+                            id=uuid.UUID(envelope["id"]),
+                            subject=ORDER_PLACED_SUBJECT,
+                            payload=envelope,
+                            traceparent=_traceparent(),
+                        )
+                    )
+                    return Placed(inserted, created=True)
+        except IntegrityError as exc:
+            if "orders_one_open_order_per_hold" in str(exc.orig):
+                raise OrderInProgressError(str(req.hold_id)) from exc
+            raise
+        # The same key raced us and won: answer with its order.
+        winner = await self._by_key(req.buyer_id, req.idempotency_key)
+        assert winner is not None
+        return Placed(_same_request(winner, digest), created=False)
+
+    async def _by_key(self, buyer_id: str, key: str) -> Order | None:
+        async with self._sessions() as s:
+            return (
+                await s.execute(select(Order).where(Order.buyer_id == buyer_id, Order.idempotency_key == key))
+            ).scalar_one_or_none()
+
     async def _claim(self, req: PlaceOrder) -> tuple[Order, bool]:
         """Returns the order for (buyer, key), creating it if needed."""
         digest = req.request_hash()
@@ -189,3 +277,9 @@ class OrderService:
         if order is None:
             raise OrderNotFoundError(str(order_id))
         return order
+
+
+def _same_request(order: Order, digest: str) -> Order:
+    if order.request_hash != digest:
+        raise IdempotencyKeyReusedError("this Idempotency-Key was used for a different order")
+    return order

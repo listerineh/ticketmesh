@@ -6,7 +6,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import BigInteger, DateTime, Index, Text, UniqueConstraint, func, text
+from sqlalchemy import BigInteger, Boolean, DateTime, Index, Text, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -25,7 +25,8 @@ class OrderStatus(StrEnum):
     REJECTED = "rejected"
     # Payment succeeded and inventory sold the seats. Terminal.
     PAID = "paid"
-    # Payment failed; the hold was released. Terminal.
+    # Payment failed. Terminal. The hold was released, unless the order came
+    # from the buyer's own hold: that one stays theirs to pay with another card.
     CANCELLED = "cancelled"
     # Nobody paid before the hold lapsed; the hold was released. Terminal,
     # unless a late payment succeeds: then the order goes to REFUNDING.
@@ -60,6 +61,10 @@ class Order(Base):
     payment_id: Mapped[uuid.UUID | None]
     # Why a payment failed (declined, invalid_token) for CANCELLED orders.
     cancellation_reason: Mapped[str | None] = mapped_column(Text)
+    # Placed from the buyer's own hold (C5) rather than holding seats itself.
+    # A failed payment then leaves the hold to the buyer, who may try another
+    # card before it lapses.
+    from_hold: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

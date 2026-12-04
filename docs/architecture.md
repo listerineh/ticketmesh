@@ -128,7 +128,7 @@ stateDiagram-v2
     direction LR
     [*] --> awaiting_payment: POST /v1/orders<br/>hold over gRPC, outbox orders.order.placed
     awaiting_payment --> paid: payments.payment.succeeded<br/>ConfirmHold
-    awaiting_payment --> cancelled: payments.payment.failed<br/>ReleaseHold
+    awaiting_payment --> cancelled: payments.payment.failed<br/>ReleaseHold (kept if from the buyer's hold)
     awaiting_payment --> expired: hold lapsed (sweeper)
     awaiting_payment --> refunding: succeeded, but the hold was lost
     refunding --> refunded: payments.payment.refunded

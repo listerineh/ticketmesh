@@ -172,7 +172,11 @@ class PaymentSaga:
         match order.status:
             case OrderStatus.AWAITING_PAYMENT:
                 assert order.hold_id
-                await self._inventory.release_hold(hold_id=order.hold_id, buyer_id=order.buyer_id)
+                # An order from the buyer's own hold leaves it to them: they may
+                # try another card before it lapses (C5). Otherwise the seats
+                # the order held go back now.
+                if not order.from_hold:
+                    await self._inventory.release_hold(hold_id=order.hold_id, buyer_id=order.buyer_id)
                 order.status = OrderStatus.CANCELLED
                 order.cancellation_reason = reason
                 return True

@@ -25,3 +25,19 @@ class DependencyUnavailableError(OrdersError):
 
 class OrderNotFoundError(OrdersError):
     pass
+
+
+class HoldNotFoundError(OrdersError):
+    """The hold is unknown or someone else's (reported alike, so ids cannot be probed)."""
+
+
+class HoldNotActiveError(OrdersError):
+    """The hold is no longer held: it lapsed, or was released or paid."""
+
+    def __init__(self, *, expired: bool) -> None:
+        super().__init__("the hold lapsed" if expired else "the hold is released or already paid")
+        self.expired = expired
+
+
+class OrderInProgressError(OrdersError):
+    """Another order is already paying this hold."""

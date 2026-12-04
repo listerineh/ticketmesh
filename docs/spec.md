@@ -18,7 +18,7 @@ A distributed ticketing backend for flash sales: many buyers compete for the sam
 4. A buyer holds N seats. Inventory takes the hold atomically with a TTL, in Postgres (ADR 0005: the load test kept Redis out).
 5. The buyer places an order (`Idempotency-Key`). Orders takes the hold over gRPC and emits `orders.order.placed`; the saga then runs on events (ADR 0007):
    1. Payments charges the buyer (async) and emits the result.
-   2. On success, orders confirms the hold over gRPC; on failure, it releases the seats.
+   2. On success, orders confirms the hold over gRPC; on failure, it releases the seats, except for an order placed from the buyer's own hold (`holdId`, C5): that hold stays theirs, so another card may pay for it before it lapses.
    3. If the money arrived but the hold was lost, orders asks payments for a refund.
 6. Payment succeeds → seats are sold, a ticket is issued, and the buyer is notified in real time over WebSocket.
 7. The hold expires or payment fails → the seats go back to the pool and the order is cancelled.

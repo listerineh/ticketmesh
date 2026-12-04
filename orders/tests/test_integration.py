@@ -11,12 +11,20 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from ticketmesh.inventory.v1 import inventory_pb2
 
-from orders.errors import DependencyUnavailableError, IdempotencyKeyReusedError, SeatsUnavailableError
-from orders.inventory import HeldSeats
+from orders.errors import (
+    DependencyUnavailableError,
+    HoldNotActiveError,
+    HoldNotFoundError,
+    IdempotencyKeyReusedError,
+    OrderInProgressError,
+    SeatsUnavailableError,
+)
+from orders.inventory import HeldSeats, HoldView
 from orders.models import Order, OrderStatus, OutboxMessage
 from orders.outbox import Relay
-from orders.service import REJECTED_SEATS, OrderService, PlaceOrder
+from orders.service import REJECTED_SEATS, OrderService, PlaceOrder, PlaceOrderFromHold
 
 URL = os.environ.get("ORDERS_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not URL, reason="ORDERS_TEST_DATABASE_URL not set")
@@ -33,6 +41,8 @@ class FakeInventory:
         self.holds: dict[str, uuid.UUID] = {}
         self.delays: list[float] = []  # per-call latency, in call order; default 10 ms
         self.called = asyncio.Event()
+        # Holds the buyer placed earlier, by id: what GetHold answers (C5).
+        self.existing: dict[uuid.UUID, tuple[str, HoldView]] = {}
 
     async def hold_seats(
         self, *, event_id: uuid.UUID, buyer_id: str, seat_ids: list[str], idempotency_key: str
@@ -53,6 +63,27 @@ class FakeInventory:
             expires_at=datetime.now(UTC) + timedelta(minutes=10),
             replayed=len(self.calls) > 1,
         )
+
+    async def get_hold(self, *, hold_id: uuid.UUID, buyer_id: str) -> HoldView | None:
+        self.calls.append(f"get-{hold_id}")
+        await asyncio.sleep(0.01)
+        if self.mode == "down":
+            raise DependencyUnavailableError("inventory: UNAVAILABLE")
+        found = self.existing.get(hold_id)
+        return found[1] if found and found[0] == buyer_id else None
+
+    def add_hold(self, *, buyer_id: str = "buyer-1", status: int = inventory_pb2.HOLD_STATUS_HELD) -> HoldView:
+        hold = HoldView(
+            hold_id=uuid.uuid4(),
+            event_id=EVENT,
+            seat_ids=["main-A-1", "main-A-2"],
+            total_cents=10000,
+            currency="USD",
+            expires_at=datetime.now(UTC) + timedelta(minutes=8),
+            status=status,
+        )
+        self.existing[hold.hold_id] = (buyer_id, hold)
+        return hold
 
 
 def req(key: str = "checkout-0001", seats: list[str] | None = None) -> PlaceOrder:
@@ -210,3 +241,110 @@ async def test_failed_publish_leaves_the_row_for_retry(sessions: async_sessionma
     pub = FakePublisher()
     assert await Relay(sessions, pub).run_once() == 1
     assert len(pub.sent) == 1
+
+
+# ── C5: an order from the buyer's own hold ──────────────────────────────────────────────
+
+
+def from_hold(hold: HoldView, key: str = "pay-0001", card: str = "tok_ok") -> PlaceOrderFromHold:
+    return PlaceOrderFromHold(buyer_id="buyer-1", idempotency_key=key, hold_id=hold.hold_id, payment_token=card)
+
+
+async def test_an_order_from_a_hold_takes_it_without_holding_again(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv = FakeInventory()
+    hold = inv.add_hold()
+    svc = OrderService(sessions, inv)
+    placed = await svc.place_from_hold(from_hold(hold))
+    assert placed.created
+    o = placed.order
+    assert (o.status, o.hold_id, o.event_id, o.seat_ids) == (
+        OrderStatus.AWAITING_PAYMENT,
+        hold.hold_id,
+        EVENT,
+        ["main-A-1", "main-A-2"],
+    )
+    assert (o.total_cents, o.currency, o.hold_expires_at, o.payment_token) == (
+        10000,
+        "USD",
+        hold.expires_at,
+        "tok_ok",
+    )
+    assert o.from_hold
+    assert inv.calls == [f"get-{hold.hold_id}"], "no new hold: the buyer already has one"
+    async with sessions() as s:
+        msg = (await s.execute(select(OutboxMessage))).scalar_one()
+    assert msg.subject == "orders.order.placed" and msg.payload["data"]["holdId"] == str(hold.hold_id)
+
+
+async def test_an_order_from_a_hold_replays_its_key(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv = FakeInventory()
+    hold = inv.add_hold()
+    svc = OrderService(sessions, inv)
+    first = await svc.place_from_hold(from_hold(hold))
+    again = await svc.place_from_hold(from_hold(hold))
+    assert not again.created and again.order.id == first.order.id
+    with pytest.raises(IdempotencyKeyReusedError):
+        await svc.place_from_hold(from_hold(hold, card="tok_declined"))
+    assert await count(sessions, Order) == 1 and await count(sessions, OutboxMessage) == 1
+
+
+async def test_a_replay_answers_even_after_the_hold_moved_on(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv = FakeInventory()
+    hold = inv.add_hold()
+    svc = OrderService(sessions, inv)
+    first = await svc.place_from_hold(from_hold(hold))
+    inv.existing.clear()  # paid and confirmed, or lapsed: GetHold no longer says "held"
+    again = await svc.place_from_hold(from_hold(hold))
+    assert again.order.id == first.order.id
+
+
+@pytest.mark.parametrize(
+    ("owner", "status", "error", "expired"),
+    [
+        ("buyer-2", inventory_pb2.HOLD_STATUS_HELD, HoldNotFoundError, None),
+        ("buyer-1", inventory_pb2.HOLD_STATUS_EXPIRED, HoldNotActiveError, True),
+        ("buyer-1", inventory_pb2.HOLD_STATUS_RELEASED, HoldNotActiveError, False),
+        ("buyer-1", inventory_pb2.HOLD_STATUS_CONFIRMED, HoldNotActiveError, False),
+    ],
+)
+async def test_only_the_buyers_own_held_hold_makes_an_order(
+    sessions: async_sessionmaker[AsyncSession], owner: str, status: int, error: type[Exception], expired: bool | None
+) -> None:
+    inv = FakeInventory()
+    hold = inv.add_hold(buyer_id=owner, status=status)
+    with pytest.raises(error) as exc:
+        await OrderService(sessions, inv).place_from_hold(from_hold(hold))
+    if expired is not None:
+        assert exc.value.expired is expired  # type: ignore[attr-defined]
+    assert await count(sessions, Order) == 0 and await count(sessions, OutboxMessage) == 0
+
+
+async def test_twenty_cards_at_once_on_one_hold_make_one_order(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv = FakeInventory()
+    hold = inv.add_hold()
+    svc = OrderService(sessions, inv)
+    results = await asyncio.gather(
+        *(svc.place_from_hold(from_hold(hold, key=f"pay-race-{i:02}")) for i in range(20)), return_exceptions=True
+    )
+    placed = [r for r in results if not isinstance(r, BaseException)]
+    refused = [r for r in results if isinstance(r, BaseException)]
+    assert len(placed) == 1, f"one hold made {len(placed)} orders"
+    assert all(isinstance(r, OrderInProgressError) for r in refused), refused
+    assert await count(sessions, Order) == 1 and await count(sessions, OutboxMessage) == 1
+
+
+async def test_after_a_declined_card_another_card_may_pay_the_same_hold(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    inv = FakeInventory()
+    hold = inv.add_hold()
+    svc = OrderService(sessions, inv)
+    declined = await svc.place_from_hold(from_hold(hold, key="pay-first-01", card="tok_declined"))
+    with pytest.raises(OrderInProgressError):
+        await svc.place_from_hold(from_hold(hold, key="pay-second-1"))
+    async with sessions.begin() as s:
+        o = await s.get(Order, declined.order.id)
+        assert o is not None
+        o.status, o.cancellation_reason = OrderStatus.CANCELLED, "declined"
+    second = await svc.place_from_hold(from_hold(hold, key="pay-second-1"))
+    assert second.created and second.order.status == OrderStatus.AWAITING_PAYMENT

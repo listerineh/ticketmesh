@@ -11,12 +11,19 @@ import structlog
 from fastapi import APIRouter, Depends, FastAPI, Header, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
-from orders.errors import DependencyUnavailableError, IdempotencyKeyReusedError, OrderNotFoundError
+from orders.errors import (
+    DependencyUnavailableError,
+    HoldNotActiveError,
+    HoldNotFoundError,
+    IdempotencyKeyReusedError,
+    OrderInProgressError,
+    OrderNotFoundError,
+)
 from orders.models import Order, OrderStatus
-from orders.service import REJECTED_NOT_ON_SALE, OrderService, PlaceOrder
+from orders.service import REJECTED_NOT_ON_SALE, OrderService, Placed, PlaceOrder, PlaceOrderFromHold
 
 log = structlog.get_logger("orders.api")
 
@@ -29,14 +36,31 @@ class CamelModel(BaseModel):
 
 
 class PlaceOrderBody(CamelModel):
-    event_id: uuid.UUID
-    seat_ids: list[str] = Field(min_length=1, max_length=10)
+    """One of two shapes, never both: {eventId, seatIds, paymentToken?} holds
+    the seats itself; {holdId, paymentToken} pays the buyer's own hold (C5)."""
+
+    event_id: uuid.UUID | None = None
+    seat_ids: list[str] | None = Field(default=None, min_length=1, max_length=10)
+    hold_id: uuid.UUID | None = None
     # A provider token from client-side tokenisation; never card data.
     payment_token: str | None = Field(default=None, pattern=r"^tok_[a-z0-9_]{1,32}$")
 
+    @model_validator(mode="after")
+    def _one_shape(self) -> "PlaceOrderBody":
+        if self.hold_id is not None:
+            if self.event_id is not None or self.seat_ids is not None:
+                raise ValueError("send holdId, or eventId and seatIds, not both")
+            if self.payment_token is None:
+                raise ValueError("an order from a hold needs a paymentToken")
+        elif self.event_id is None or self.seat_ids is None:
+            raise ValueError("send eventId and seatIds, or holdId")
+        return self
+
     @field_validator("seat_ids")
     @classmethod
-    def _seats(cls, v: list[str]) -> list[str]:
+    def _seats(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return v
         if len(set(v)) != len(v):
             raise ValueError("duplicate seat ids")
         for s in v:
@@ -103,16 +127,28 @@ def router(
             return error(
                 request, 400, "idempotency_key_required", "send an Idempotency-Key header (8-128 of A-Z a-z 0-9 . _ -)"
             )
+        svc = get_service()
         try:
-            placed = await get_service().place(
-                PlaceOrder(
-                    buyer_id=buyer,
-                    idempotency_key=idempotency_key,
-                    event_id=body.event_id,
-                    seat_ids=body.seat_ids,
-                    payment_token=body.payment_token,
+            if body.hold_id is not None:
+                placed = await svc.place_from_hold(
+                    PlaceOrderFromHold(
+                        buyer_id=buyer,
+                        idempotency_key=idempotency_key,
+                        hold_id=body.hold_id,
+                        payment_token=body.payment_token or "",  # required with holdId (_one_shape)
+                    )
                 )
-            )
+            else:
+                assert body.event_id is not None and body.seat_ids is not None  # _one_shape
+                placed = await svc.place(
+                    PlaceOrder(
+                        buyer_id=buyer,
+                        idempotency_key=idempotency_key,
+                        event_id=body.event_id,
+                        seat_ids=body.seat_ids,
+                        payment_token=body.payment_token,
+                    )
+                )
         except IdempotencyKeyReusedError:
             return error(request, 422, "idempotency_key_reused", "this Idempotency-Key was used for a different order")
         except DependencyUnavailableError:
@@ -120,7 +156,15 @@ def router(
             resp = error(request, 503, "temporarily_unavailable", "try again with the same Idempotency-Key")
             resp.headers["Retry-After"] = "1"
             return resp
+        except HoldNotFoundError:
+            return error(request, 404, "hold_not_found", "hold not found")
+        except HoldNotActiveError as exc:
+            return error(request, 409, "hold_expired" if exc.expired else "hold_not_active", str(exc))
+        except OrderInProgressError:
+            return error(request, 409, "order_in_progress", "another order is already paying this hold")
+        return await answer(placed)
 
+    async def answer(placed: Placed) -> Response:
         order = placed.order
         if after_write is not None and order.status == OrderStatus.AWAITING_PAYMENT:
             try:
