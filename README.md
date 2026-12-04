@@ -216,6 +216,35 @@ sequenceDiagram
     end
 ```
 
+### Paying a hold the buyer already has (phase 12, C5)
+
+A storefront lets the buyer hold seats first, with a countdown, and pay afterwards. Then the order must not hold again (the buyer's own hold would block it): `POST /v1/orders` takes `{holdId, paymentToken}` instead of `{eventId, seatIds}`. Orders reads the hold over gRPC and writes the order already awaiting payment, in one transaction with its outbox row. A partial unique index allows one open order per hold, so twenty cards tapped at once make one order. A declined card cancels the order but leaves the hold to the buyer, who can try another card before it lapses.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor B as Buyer
+    participant O as orders
+    participant I as inventory (gRPC)
+    participant N as NATS
+
+    B->>O: POST /v1/orders {holdId, paymentToken} + Idempotency-Key
+    O->>I: GetHold(holdId, buyer)
+    alt someone else's or unknown
+        O-->>B: 404 hold_not_found
+    else lapsed, released or paid
+        O-->>B: 409 hold_expired / hold_not_active
+    else held
+        O->>O: one tx: INSERT order(awaiting_payment, from_hold) + outbox row
+        alt another order is already paying it
+            O-->>B: 409 order_in_progress (unique index)
+        else
+            O-->>B: 201 awaiting_payment
+            O-)N: orders.order.placed → the saga below
+        end
+    end
+```
+
 ### Paying: a saga on events, with compensations
 
 Nothing after the order is synchronous. Orders, payments and inventory each own their state, and they agree through events plus one gRPC call. The simulated provider decides by the client's `paymentToken`: `tok_ok` approves, `tok_declined` declines, `tok_flaky` fails twice and then approves. Every consumer has an inbox, an outbox, retries with backoff and a dead-letter subject. [ADR 0007](docs/adr/0007-payment-saga-by-events.md) records the design and what it costs.
@@ -253,7 +282,7 @@ sequenceDiagram
             P-)N: payments.payment.refunded → orders: refunded
         end
     else failed
-        O->>I: ReleaseHold → cancelled, seats free again
+        O->>I: ReleaseHold → cancelled, seats free again<br/>(an order from the buyer's own hold keeps it)
     end
 ```
 
@@ -264,7 +293,8 @@ stateDiagram-v2
     pending --> rejected: seats taken
     pending --> awaiting_payment: seats held
     awaiting_payment --> paid: payment succeeded + ConfirmHold
-    awaiting_payment --> cancelled: payment failed + ReleaseHold
+    [*] --> awaiting_payment: POST /v1/orders with holdId (C5)
+    awaiting_payment --> cancelled: payment failed + ReleaseHold (kept if from the buyer's hold)
     awaiting_payment --> expired: hold lapsed (sweeper, SKIP LOCKED)
     awaiting_payment --> refunding: payment succeeded, hold already lost
     expired --> refunding: late payment succeeded
@@ -414,7 +444,7 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
 | [`identity`](identity/) · sidecar | Go | JWKS cache | Default-deny route policy, token and role checks, trusted identity headers | done |
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | MongoDB API | Events and seat-map layouts, keyset pagination. Publish writes to a transactional outbox, and a relay sends it to NATS. | done |
 | [`inventory`](inventory/) | Go | Postgres | Materialises seats from `catalog.event.published` (inbox, DLQ). Availability API. Seat holds: atomic, idempotent, TTL, swept. gRPC `Hold/Confirm/Release/Get` for services. | done |
-| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Idempotent order placement (`Idempotency-Key`) over gRPC seat holds, service token, outbox → NATS. The payment saga: confirm, release, refund, expiry. | done |
+| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Idempotent order placement (`Idempotency-Key`) over gRPC seat holds, service token, outbox → NATS. The payment saga: confirm, release, refund, expiry. Orders from the buyer's own hold (C5, phase 12). | done |
 | [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Charges and refunds from order events, idempotent by order and payment id. Simulated provider chosen by token, with transient failures. | done |
 | [`notifier`](notifier/) | Node 22 · TypeScript · Fastify | MongoDB API | Order outcomes to the buyer over WebSocket (single-use ticket), history API, fan-out across replicas on core NATS. | done |
 | [`infra/terraform`](infra/terraform/) | Terraform | GCS state | GCP: network, Postgres VM, seven Cloud Run services with sidecars, Pub/Sub routing, Scheduler, Firestore, secrets. `terraform test` on mock providers. | written, not applied |
@@ -555,7 +585,7 @@ docs/         spec, architecture, plan, ADRs, verified facts
 | 9 | GCP in Terraform: Cloud Run to zero, Pub/Sub push, Postgres on the free VM, Firestore; `terraform test` in CI | ✅ written and tested on mocks |
 | 10 | First apply: image build in CI (Workload Identity Federation), `plan` in CI, a Pub/Sub emulator e2e, telemetry on GCP | 🚧 next |
 | 11 | Accounts and roles: buyer, business, admin; business accounts created by an admin; email verification; refresh tokens | 🗓 planned |
-| 12 | Venues and mixed inventory: a reusable venue library, seated blocks and standing zones, purchase limits (max per order, one per account), live seat changes | 🗓 planned |
+| 12 | Venues and mixed inventory: a reusable venue library, seated blocks and standing zones, purchase limits (max per order, one per account), live seat changes | 🚧 in progress: layout v2, event by slug, seat availability, the buyer's active holds, orders from a hold |
 | 13 | Event lifecycle and admin controls: unpublish to draft, cancel with refunds, audit log | 🗓 planned |
 | 14 | Discovery: by city and by distance, public event data cached at the edge | 🗓 planned |
 | 15 | Referrals and discounts, fixed or percentage, free tickets included (new `promotions` service) | 🗓 planned |

@@ -216,6 +216,35 @@ sequenceDiagram
     end
 ```
 
+### Pagar un hold que el comprador ya tiene (fase 12, C5)
+
+Una tienda deja al comprador reservar primero, con cuenta regresiva, y pagar después. Entonces la orden no debe reservar de nuevo (el propio hold del comprador la bloquearía): `POST /v1/orders` acepta `{holdId, paymentToken}` en lugar de `{eventId, seatIds}`. Orders lee el hold por gRPC y escribe la orden ya esperando el pago, en una transacción con su fila de outbox. Un índice único parcial permite una sola orden abierta por hold, así que veinte tarjetas tocadas a la vez dan una orden. Una tarjeta rechazada cancela la orden pero le deja el hold al comprador, que puede probar otra tarjeta antes de que venza.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor B as Comprador
+    participant O as orders
+    participant I as inventory (gRPC)
+    participant N as NATS
+
+    B->>O: POST /v1/orders {holdId, paymentToken} + Idempotency-Key
+    O->>I: GetHold(holdId, comprador)
+    alt de otro comprador o desconocido
+        O-->>B: 404 hold_not_found
+    else vencido, liberado o pagado
+        O-->>B: 409 hold_expired / hold_not_active
+    else retenido
+        O->>O: una tx: INSERT orden(awaiting_payment, from_hold) + fila en outbox
+        alt otra orden ya lo está pagando
+            O-->>B: 409 order_in_progress (índice único)
+        else
+            O-->>B: 201 awaiting_payment
+            O-)N: orders.order.placed → la saga de abajo
+        end
+    end
+```
+
 ### El pago: una saga sobre eventos, con compensaciones
 
 Después de la orden nada es síncrono. Orders, payments e inventory son dueños de su propio estado y se ponen de acuerdo con eventos y una llamada gRPC. El proveedor simulado decide según el `paymentToken` del cliente: `tok_ok` aprueba, `tok_declined` rechaza y `tok_flaky` falla dos veces y luego aprueba. Cada consumidor tiene inbox, outbox, reintentos con backoff y un subject de dead-letter. El [ADR 0007](docs/adr/0007-payment-saga-by-events.md) registra el diseño y lo que cuesta.
@@ -253,7 +282,7 @@ sequenceDiagram
             P-)N: payments.payment.refunded → orders: refunded
         end
     else failed
-        O->>I: ReleaseHold → cancelled, asientos libres otra vez
+        O->>I: ReleaseHold → cancelled, asientos libres otra vez<br/>(una orden desde el hold del comprador lo conserva)
     end
 ```
 
@@ -264,7 +293,8 @@ stateDiagram-v2
     pending --> rejected: asientos tomados
     pending --> awaiting_payment: asientos retenidos
     awaiting_payment --> paid: pago exitoso + ConfirmHold
-    awaiting_payment --> cancelled: pago fallido + ReleaseHold
+    [*] --> awaiting_payment: POST /v1/orders con holdId (C5)
+    awaiting_payment --> cancelled: pago fallido + ReleaseHold (se conserva si viene del hold del comprador)
     awaiting_payment --> expired: el hold venció (barrido, SKIP LOCKED)
     awaiting_payment --> refunding: pago exitoso, hold ya perdido
     expired --> refunding: pago tardío exitoso
@@ -414,7 +444,7 @@ Las validaciones de Terraform rechazan una región de pago, un disco que pase lo
 | [`identity`](identity/) · sidecar | Go | caché de JWKS | Política por ruta que niega por defecto, verificación de token y rol, headers de identidad confiables | listo |
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | API de MongoDB | Eventos y layout del mapa de asientos, paginación por cursor. Publicar escribe en un outbox transaccional, y un relay lo envía a NATS. | listo |
 | [`inventory`](inventory/) | Go | Postgres | Crea los asientos a partir de `catalog.event.published` (inbox, DLQ). API de disponibilidad. Holds de asientos: atómicos, idempotentes, con TTL y barrido. gRPC `Hold/Confirm/Release/Get` para servicios. | listo |
-| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Colocación idempotente de órdenes (`Idempotency-Key`) sobre holds por gRPC, token de servicio, outbox → NATS. La saga de pagos: confirmar, liberar, reembolsar, expirar. | listo |
+| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Colocación idempotente de órdenes (`Idempotency-Key`) sobre holds por gRPC, token de servicio, outbox → NATS. La saga de pagos: confirmar, liberar, reembolsar, expirar. Órdenes desde el hold del propio comprador (C5, fase 12). | listo |
 | [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Cobros y reembolsos a partir de eventos de órdenes, idempotentes por orden y por pago. Proveedor simulado elegido por token, con fallos transitorios. | listo |
 | [`notifier`](notifier/) | Node 22 · TypeScript · Fastify | API de MongoDB | El resultado de cada orden al comprador por WebSocket (ticket de un solo uso), API de historial, reparto entre réplicas por NATS core. | listo |
 | [`infra/terraform`](infra/terraform/) | Terraform | state en GCS | GCP: red, VM con Postgres, siete servicios en Cloud Run con sidecars, ruteo de Pub/Sub, Scheduler, Firestore, secretos. `terraform test` con providers simulados. | escrito, sin aplicar |
@@ -555,7 +585,7 @@ docs/         spec, arquitectura, plan, ADRs, hechos verificados
 | 9 | GCP en Terraform: Cloud Run a cero, push de Pub/Sub, Postgres en la VM gratis, Firestore; `terraform test` en CI | ✅ escrito y probado con mocks |
 | 10 | Primer apply: build de imágenes en CI (Workload Identity Federation), `plan` en CI, un e2e con el emulador de Pub/Sub, telemetría en GCP | 🚧 siguiente |
 | 11 | Cuentas y roles: comprador, negocio, admin; cuentas de negocio creadas por un admin; verificación de email; refresh tokens | 🗓 planificada |
-| 12 | Venues e inventario mixto: una biblioteca de venues reutilizables, bloques con asientos y zonas de pie, límites de compra (máximo por orden, uno por cuenta), cambios de asientos en vivo | 🗓 planificada |
+| 12 | Venues e inventario mixto: una biblioteca de venues reutilizables, bloques con asientos y zonas de pie, límites de compra (máximo por orden, uno por cuenta), cambios de asientos en vivo | 🚧 en curso: layout v2, evento por slug, disponibilidad por asiento, holds activos del comprador, órdenes desde un hold |
 | 13 | Ciclo de vida del evento y controles de admin: volver a borrador, cancelar con reembolsos, registro de auditoría | 🗓 planificada |
 | 14 | Descubrimiento: por ciudad y por distancia, datos públicos del evento cacheados en el borde | 🗓 planificada |
 | 15 | Referidos y descuentos, fijos o porcentuales, incluidas entradas gratis (servicio nuevo `promotions`) | 🗓 planificada |

@@ -168,6 +168,8 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   - The first run "passed" with **0 reads**: setup failed (a publish sent `Content-Type: application/json` with no body, which Fastify rejects) and k6 passes thresholds over empty metrics. The script now also requires `count > 11000` reads.
 - 2026-11-30: phase 12 slice (a) end to end on Compose: TicketStudio's `npm run seed:sample` created two layout-v2 events through the gateway (catalog accepted blocks and limits, published v2), inventory consumed v2 and materialised them (100 seats + 1 standing zone; 2,000 seats), and TicketStudio's e2e suite passed 40 of 40 against this stack (2 polling tests run on its mock only).
 
+- 2026-12-04, laptop, `make test-orders-it` (Postgres 17.6 in Docker): phase 12's order from a hold (C5) passes all 131 orders tests, none skipped. Against real Postgres: an order from the buyer's own hold makes no new hold and writes one outbox row; its key replays even after the hold was paid or lapsed; someone else's hold is not found, and a lapsed, released or confirmed one is refused; **20 concurrent orders on one hold with 20 different keys → 1 order and 19 `order_in_progress`** (a partial unique index); after a declined card, another card pays the same hold; the saga cancels a declined order from a hold without releasing it.
+
 ## Facts about the code (not performance claims)
 
 - 2026-11-28, Go 1.27.4, darwin/arm64: the gateway unit suite passes with `-race`. It covers config, routing, proxy errors, middleware, readiness, and graceful shutdown with an in-flight request.
