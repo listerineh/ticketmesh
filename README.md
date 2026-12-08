@@ -444,7 +444,7 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
 | [`identity`](identity/) · sidecar | Go | JWKS cache | Default-deny route policy, token and role checks, trusted identity headers | done |
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | MongoDB API | Events and seat-map layouts, keyset pagination. Publish writes to a transactional outbox, and a relay sends it to NATS. | done |
 | [`inventory`](inventory/) | Go | Postgres | Materialises seats from `catalog.event.published` (inbox, DLQ). Availability API. Seat holds: atomic, idempotent, TTL, swept. gRPC `Hold/Confirm/Release/Get` for services. | done |
-| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Idempotent order placement (`Idempotency-Key`) over gRPC seat holds, service token, outbox → NATS. The payment saga: confirm, release, refund, expiry. Orders from the buyer's own hold (C5, phase 12). | done |
+| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Idempotent order placement (`Idempotency-Key`) over gRPC seat holds, service token, outbox → NATS. The payment saga: confirm, release, refund, expiry. Orders from the buyer's own hold (C5, phase 12). The buyer's orders, newest first, by an opaque keyset cursor (`GET /v1/orders`, C6). | done |
 | [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Charges and refunds from order events, idempotent by order and payment id. Simulated provider chosen by token, with transient failures. | done |
 | [`notifier`](notifier/) | Node 22 · TypeScript · Fastify | MongoDB API | Order outcomes to the buyer over WebSocket (single-use ticket), history API, fan-out across replicas on core NATS. | done |
 | [`infra/terraform`](infra/terraform/) | Terraform | GCS state | GCP: network, Postgres VM, seven Cloud Run services with sidecars, Pub/Sub routing, Scheduler, Firestore, secrets. `terraform test` on mock providers. | written, not applied |
@@ -545,6 +545,7 @@ Then open the trace in **Jaeger** at <http://localhost:16686>. **Prometheus** is
 | `make test-payments-it` | Payments tests (unit, contract, integration) on a throwaway Postgres |
 | `make test-notifier-it` | Notifier tests (unit, contract, real WebSockets, MongoDB) on a throwaway MongoDB |
 | `make load` | k6 load test of the seat-hold path; results in `load/results/` |
+| `make load-orders` | k6 load test of the buyer's order list (`GET /v1/orders`, first page); results in `load/results/` |
 | `make gen-python` | Regenerate the Python gRPC stubs (Go: `buf generate`) |
 | `make test-catalog-it` | Catalog integration tests on a throwaway MongoDB |
 | `make rotate-keys` | Add a new signing key; tokens signed with the old key stay valid |

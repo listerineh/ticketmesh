@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from opentelemetry import propagate
-from sqlalchemy import select, update
+from sqlalchemy import select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -79,6 +79,13 @@ class Placed:
 
 REJECTED_SEATS = "seats_unavailable"
 REJECTED_NOT_ON_SALE = "event_not_on_sale"
+
+
+@dataclass(frozen=True)
+class OrderPage:
+    items: list[Order]
+    # (createdAt, id) of the last item when more orders follow, else None.
+    after: tuple[datetime, uuid.UUID] | None
 
 
 def hold_key(order_id: uuid.UUID) -> str:
@@ -278,6 +285,23 @@ class OrderService:
         if order is None:
             raise OrderNotFoundError(str(order_id))
         return order
+
+    async def list_for_buyer(
+        self, buyer_id: str, limit: int, after: tuple[datetime, uuid.UUID] | None = None
+    ) -> OrderPage:
+        """The buyer's orders, newest first, by keyset on (created_at, id) so an
+        order placed between two pages shifts nothing: it is newer than the
+        cursor and shows only on a fresh first page. Served by the index
+        orders_buyer_newest (0006). Reads one more row to know a next page exists."""
+        q = select(Order).where(Order.buyer_id == buyer_id)
+        if after is not None:
+            q = q.where(tuple_(Order.created_at, Order.id) < tuple_(*after))
+        q = q.order_by(Order.created_at.desc(), Order.id.desc()).limit(limit + 1)
+        async with self._sessions() as s:
+            rows = list((await s.execute(q)).scalars())
+        items = rows[:limit]
+        more = len(rows) > limit
+        return OrderPage(items, (items[-1].created_at, items[-1].id) if more else None)
 
 
 def _same_request(order: Order, digest: str) -> Order:

@@ -444,7 +444,7 @@ Las validaciones de Terraform rechazan una región de pago, un disco que pase lo
 | [`identity`](identity/) · sidecar | Go | caché de JWKS | Política por ruta que niega por defecto, verificación de token y rol, headers de identidad confiables | listo |
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | API de MongoDB | Eventos y layout del mapa de asientos, paginación por cursor. Publicar escribe en un outbox transaccional, y un relay lo envía a NATS. | listo |
 | [`inventory`](inventory/) | Go | Postgres | Crea los asientos a partir de `catalog.event.published` (inbox, DLQ). API de disponibilidad. Holds de asientos: atómicos, idempotentes, con TTL y barrido. gRPC `Hold/Confirm/Release/Get` para servicios. | listo |
-| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Colocación idempotente de órdenes (`Idempotency-Key`) sobre holds por gRPC, token de servicio, outbox → NATS. La saga de pagos: confirmar, liberar, reembolsar, expirar. Órdenes desde el hold del propio comprador (C5, fase 12). | listo |
+| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Colocación idempotente de órdenes (`Idempotency-Key`) sobre holds por gRPC, token de servicio, outbox → NATS. La saga de pagos: confirmar, liberar, reembolsar, expirar. Órdenes desde el hold del propio comprador (C5, fase 12). Las órdenes del comprador, de la más nueva a la más vieja, con un cursor keyset opaco (`GET /v1/orders`, C6). | listo |
 | [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Cobros y reembolsos a partir de eventos de órdenes, idempotentes por orden y por pago. Proveedor simulado elegido por token, con fallos transitorios. | listo |
 | [`notifier`](notifier/) | Node 22 · TypeScript · Fastify | API de MongoDB | El resultado de cada orden al comprador por WebSocket (ticket de un solo uso), API de historial, reparto entre réplicas por NATS core. | listo |
 | [`infra/terraform`](infra/terraform/) | Terraform | state en GCS | GCP: red, VM con Postgres, siete servicios en Cloud Run con sidecars, ruteo de Pub/Sub, Scheduler, Firestore, secretos. `terraform test` con providers simulados. | escrito, sin aplicar |
@@ -545,6 +545,7 @@ Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus*
 | `make test-payments-it` | Tests de payments (unitarios, contrato, integración) con un Postgres desechable |
 | `make test-notifier-it` | Tests del notifier (unitarios, contrato, WebSockets reales, MongoDB) con un MongoDB desechable |
 | `make load` | Prueba de carga con k6 sobre los holds; resultados en `load/results/` |
+| `make load-orders` | Prueba de carga con k6 de la lista de órdenes del comprador (`GET /v1/orders`, primera página); resultados en `load/results/` |
 | `make gen-python` | Regenera los stubs gRPC de Python (Go: `buf generate`) |
 | `make test-catalog-it` | Integración del catálogo con un MongoDB desechable |
 | `make rotate-keys` | Agrega una llave de firma nueva; los tokens firmados con la anterior siguen siendo válidos |

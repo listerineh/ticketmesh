@@ -41,3 +41,7 @@ class HoldNotActiveError(OrdersError):
 
 class OrderInProgressError(OrdersError):
     """Another order is already paying this hold."""
+
+
+class InvalidCursorError(OrdersError):
+    """The list cursor is not one this service wrote."""

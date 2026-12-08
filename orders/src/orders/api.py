@@ -8,17 +8,19 @@ from datetime import datetime
 from typing import Annotated, Any
 
 import structlog
-from fastapi import APIRouter, Depends, FastAPI, Header, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
+from orders import cursor as cursors
 from orders.errors import (
     DependencyUnavailableError,
     HoldNotActiveError,
     HoldNotFoundError,
     IdempotencyKeyReusedError,
+    InvalidCursorError,
     OrderInProgressError,
     OrderNotFoundError,
 )
@@ -191,6 +193,26 @@ def router(
             status = 404 if order.rejection_reason == REJECTED_NOT_ON_SALE else 409
             return JSONResponse(order_json(order), status_code=status, headers=headers)
         return JSONResponse(order_json(order), status_code=201 if placed.created else 200, headers=headers)
+
+    @r.get("/v1/orders")
+    async def mine(
+        request: Request,
+        buyer: Annotated[str, Depends(caller)],
+        limit: Annotated[int, Query(ge=1, le=50)] = 20,
+        cursor: str | None = None,
+    ) -> Response:
+        """The caller's orders, newest first (C6). nextCursor is null on the last page."""
+        try:
+            after = cursors.decode(cursor) if cursor is not None else None
+        except InvalidCursorError:
+            return error(request, 400, "invalid_cursor", "this cursor is not one the list gave")
+        page = await get_service().list_for_buyer(buyer, limit, after)
+        return JSONResponse(
+            {
+                "items": [order_json(o) for o in page.items],
+                "nextCursor": cursors.encode(*page.after) if page.after else None,
+            }
+        )
 
     @r.get("/v1/orders/{order_id}")
     async def get(request: Request, order_id: uuid.UUID, buyer: Annotated[str, Depends(caller)]) -> Response:
