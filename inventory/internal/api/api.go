@@ -45,6 +45,8 @@ var (
 	uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	keyRe  = regexp.MustCompile(`^[A-Za-z0-9._-]{8,128}$`)
 	seatRe = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
+	// A layout block id (catalog's layout v2).
+	zoneRe = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 )
 
 // New returns the HTTP handler.
@@ -123,8 +125,9 @@ func (a *api) availability(w http.ResponseWriter, r *http.Request) {
 }
 
 type holdBody struct {
-	EventID string   `json:"eventId"`
-	SeatIDs []string `json:"seatIds"`
+	EventID string              `json:"eventId"`
+	SeatIDs []string            `json:"seatIds"`
+	Zones   []store.ZoneRequest `json:"zones"`
 }
 
 func (a *api) placeHold(w http.ResponseWriter, r *http.Request) {
@@ -148,10 +151,16 @@ func (a *api) placeHold(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h, replayed, err := a.s.PlaceHold(r.Context(), store.HoldRequest{
-		EventID: b.EventID, BuyerID: buyer, SeatIDs: b.SeatIDs, IdempotencyKey: key, TTL: a.cfg.HoldTTL,
+		EventID: b.EventID, BuyerID: buyer, SeatIDs: b.SeatIDs, Zones: b.Zones, IdempotencyKey: key, TTL: a.cfg.HoldTTL,
 	}, a.cfg.Now())
 	var unavailable *store.UnavailableError
+	var short *store.ZoneUnavailableError
 	switch {
+	case errors.As(err, &short):
+		httpx.WriteJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
+			"code": "zone_unavailable", "message": "not enough places left",
+			"request_id": r.Header.Get("X-Request-Id"), "details": map[string]any{"zones": short.Zones},
+		}})
 	case errors.As(err, &unavailable):
 		httpx.WriteJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
 			"code": "seats_unavailable", "message": "some seats are not available",
@@ -176,8 +185,26 @@ func validateHold(b holdBody) string {
 	if !uuidRe.MatchString(b.EventID) {
 		return "eventId: must be a UUID"
 	}
-	if n := len(b.SeatIDs); n == 0 || n > maxSeatsPerHold {
-		return "seatIds: 1 to 10 seats"
+	if len(b.SeatIDs) == 0 && len(b.Zones) == 0 {
+		return "a hold takes seats, places in zones, or both"
+	}
+	tickets := len(b.SeatIDs)
+	seen := map[string]bool{}
+	for _, z := range b.Zones {
+		if !zoneRe.MatchString(z.ZoneID) {
+			return "zones: invalid zone id " + z.ZoneID
+		}
+		if seen[z.ZoneID] {
+			return "zones: each zone once"
+		}
+		seen[z.ZoneID] = true
+		if z.Quantity < 1 || z.Quantity > maxSeatsPerHold {
+			return "zones: quantity 1 to 10"
+		}
+		tickets += z.Quantity
+	}
+	if tickets > maxSeatsPerHold {
+		return "a hold takes at most 10 tickets, seats and places together"
 	}
 	sorted := slices.Clone(b.SeatIDs)
 	slices.Sort(sorted)

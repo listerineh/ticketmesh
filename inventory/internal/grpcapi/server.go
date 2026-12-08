@@ -187,8 +187,12 @@ func toProto(h store.Hold) *inventoryv1.Hold {
 	for _, s := range h.Seats {
 		seats = append(seats, &inventoryv1.HeldSeat{SeatId: s.ID, PriceCents: s.PriceCents})
 	}
+	zones := make([]*inventoryv1.HeldZone, 0, len(h.Zones))
+	for _, z := range h.Zones {
+		zones = append(zones, &inventoryv1.HeldZone{ZoneId: z.ZoneID, Quantity: int32(z.Quantity), PriceCents: z.PriceCents})
+	}
 	return &inventoryv1.Hold{
-		HoldId: h.ID, EventId: h.EventID, BuyerId: h.BuyerID, Seats: seats,
+		HoldId: h.ID, EventId: h.EventID, BuyerId: h.BuyerID, Seats: seats, Zones: zones,
 		Status: statuses[h.Status], ExpiresAt: timestamppb.New(h.ExpiresAt),
 		Currency: h.Currency, TotalCents: h.TotalCents,
 	}

@@ -31,8 +31,18 @@ class HeldSeat(_message.Message):
     price_cents: int
     def __init__(self, seat_id: _Optional[str] = ..., price_cents: _Optional[int] = ...) -> None: ...
 
+class HeldZone(_message.Message):
+    __slots__ = ("zone_id", "quantity", "price_cents")
+    ZONE_ID_FIELD_NUMBER: _ClassVar[int]
+    QUANTITY_FIELD_NUMBER: _ClassVar[int]
+    PRICE_CENTS_FIELD_NUMBER: _ClassVar[int]
+    zone_id: str
+    quantity: int
+    price_cents: int
+    def __init__(self, zone_id: _Optional[str] = ..., quantity: _Optional[int] = ..., price_cents: _Optional[int] = ...) -> None: ...
+
 class Hold(_message.Message):
-    __slots__ = ("hold_id", "event_id", "buyer_id", "seats", "status", "expires_at", "currency", "total_cents")
+    __slots__ = ("hold_id", "event_id", "buyer_id", "seats", "status", "expires_at", "currency", "total_cents", "zones")
     HOLD_ID_FIELD_NUMBER: _ClassVar[int]
     EVENT_ID_FIELD_NUMBER: _ClassVar[int]
     BUYER_ID_FIELD_NUMBER: _ClassVar[int]
@@ -41,6 +51,7 @@ class Hold(_message.Message):
     EXPIRES_AT_FIELD_NUMBER: _ClassVar[int]
     CURRENCY_FIELD_NUMBER: _ClassVar[int]
     TOTAL_CENTS_FIELD_NUMBER: _ClassVar[int]
+    ZONES_FIELD_NUMBER: _ClassVar[int]
     hold_id: str
     event_id: str
     buyer_id: str
@@ -49,7 +60,8 @@ class Hold(_message.Message):
     expires_at: _timestamp_pb2.Timestamp
     currency: str
     total_cents: int
-    def __init__(self, hold_id: _Optional[str] = ..., event_id: _Optional[str] = ..., buyer_id: _Optional[str] = ..., seats: _Optional[_Iterable[_Union[HeldSeat, _Mapping]]] = ..., status: _Optional[_Union[HoldStatus, str]] = ..., expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., currency: _Optional[str] = ..., total_cents: _Optional[int] = ...) -> None: ...
+    zones: _containers.RepeatedCompositeFieldContainer[HeldZone]
+    def __init__(self, hold_id: _Optional[str] = ..., event_id: _Optional[str] = ..., buyer_id: _Optional[str] = ..., seats: _Optional[_Iterable[_Union[HeldSeat, _Mapping]]] = ..., status: _Optional[_Union[HoldStatus, str]] = ..., expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., currency: _Optional[str] = ..., total_cents: _Optional[int] = ..., zones: _Optional[_Iterable[_Union[HeldZone, _Mapping]]] = ...) -> None: ...
 
 class HoldSeatsRequest(_message.Message):
     __slots__ = ("event_id", "buyer_id", "seat_ids", "idempotency_key")

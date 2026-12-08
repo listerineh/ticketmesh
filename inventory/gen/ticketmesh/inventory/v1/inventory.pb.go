@@ -133,6 +133,67 @@ func (x *HeldSeat) GetPriceCents() int64 {
 	return 0
 }
 
+// Places a hold took in one standing zone (TicketStudio C4), at the zone's price.
+type HeldZone struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ZoneId        string                 `protobuf:"bytes,1,opt,name=zone_id,json=zoneId,proto3" json:"zone_id,omitempty"`
+	Quantity      int32                  `protobuf:"varint,2,opt,name=quantity,proto3" json:"quantity,omitempty"`
+	PriceCents    int64                  `protobuf:"varint,3,opt,name=price_cents,json=priceCents,proto3" json:"price_cents,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HeldZone) Reset() {
+	*x = HeldZone{}
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HeldZone) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HeldZone) ProtoMessage() {}
+
+func (x *HeldZone) ProtoReflect() protoreflect.Message {
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HeldZone.ProtoReflect.Descriptor instead.
+func (*HeldZone) Descriptor() ([]byte, []int) {
+	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *HeldZone) GetZoneId() string {
+	if x != nil {
+		return x.ZoneId
+	}
+	return ""
+}
+
+func (x *HeldZone) GetQuantity() int32 {
+	if x != nil {
+		return x.Quantity
+	}
+	return 0
+}
+
+func (x *HeldZone) GetPriceCents() int64 {
+	if x != nil {
+		return x.PriceCents
+	}
+	return 0
+}
+
 type Hold struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	HoldId    string                 `protobuf:"bytes,1,opt,name=hold_id,json=holdId,proto3" json:"hold_id,omitempty"`
@@ -143,15 +204,17 @@ type Hold struct {
 	ExpiresAt *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
 	// ISO 4217, from the event.
 	Currency string `protobuf:"bytes,7,opt,name=currency,proto3" json:"currency,omitempty"`
-	// Sum of the held seats' prices.
-	TotalCents    int64 `protobuf:"varint,8,opt,name=total_cents,json=totalCents,proto3" json:"total_cents,omitempty"`
+	// Sum of the held seats' prices and the places' prices times quantity.
+	TotalCents int64 `protobuf:"varint,8,opt,name=total_cents,json=totalCents,proto3" json:"total_cents,omitempty"`
+	// Places in standing zones; empty for a hold of seats only.
+	Zones         []*HeldZone `protobuf:"bytes,9,rep,name=zones,proto3" json:"zones,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Hold) Reset() {
 	*x = Hold{}
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[1]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -163,7 +226,7 @@ func (x *Hold) String() string {
 func (*Hold) ProtoMessage() {}
 
 func (x *Hold) ProtoReflect() protoreflect.Message {
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[1]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -176,7 +239,7 @@ func (x *Hold) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Hold.ProtoReflect.Descriptor instead.
 func (*Hold) Descriptor() ([]byte, []int) {
-	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{1}
+	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *Hold) GetHoldId() string {
@@ -235,6 +298,13 @@ func (x *Hold) GetTotalCents() int64 {
 	return 0
 }
 
+func (x *Hold) GetZones() []*HeldZone {
+	if x != nil {
+		return x.Zones
+	}
+	return nil
+}
+
 type HoldSeatsRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	EventId        string                 `protobuf:"bytes,1,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
@@ -247,7 +317,7 @@ type HoldSeatsRequest struct {
 
 func (x *HoldSeatsRequest) Reset() {
 	*x = HoldSeatsRequest{}
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[2]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -259,7 +329,7 @@ func (x *HoldSeatsRequest) String() string {
 func (*HoldSeatsRequest) ProtoMessage() {}
 
 func (x *HoldSeatsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[2]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -272,7 +342,7 @@ func (x *HoldSeatsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HoldSeatsRequest.ProtoReflect.Descriptor instead.
 func (*HoldSeatsRequest) Descriptor() ([]byte, []int) {
-	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{2}
+	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *HoldSeatsRequest) GetEventId() string {
@@ -314,7 +384,7 @@ type HoldSeatsResponse struct {
 
 func (x *HoldSeatsResponse) Reset() {
 	*x = HoldSeatsResponse{}
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[3]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -326,7 +396,7 @@ func (x *HoldSeatsResponse) String() string {
 func (*HoldSeatsResponse) ProtoMessage() {}
 
 func (x *HoldSeatsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[3]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -339,7 +409,7 @@ func (x *HoldSeatsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HoldSeatsResponse.ProtoReflect.Descriptor instead.
 func (*HoldSeatsResponse) Descriptor() ([]byte, []int) {
-	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{3}
+	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *HoldSeatsResponse) GetHold() *Hold {
@@ -365,7 +435,7 @@ type ConfirmHoldRequest struct {
 
 func (x *ConfirmHoldRequest) Reset() {
 	*x = ConfirmHoldRequest{}
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[4]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -377,7 +447,7 @@ func (x *ConfirmHoldRequest) String() string {
 func (*ConfirmHoldRequest) ProtoMessage() {}
 
 func (x *ConfirmHoldRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[4]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -390,7 +460,7 @@ func (x *ConfirmHoldRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfirmHoldRequest.ProtoReflect.Descriptor instead.
 func (*ConfirmHoldRequest) Descriptor() ([]byte, []int) {
-	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{4}
+	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ConfirmHoldRequest) GetHoldId() string {
@@ -408,7 +478,7 @@ type ConfirmHoldResponse struct {
 
 func (x *ConfirmHoldResponse) Reset() {
 	*x = ConfirmHoldResponse{}
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[5]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -420,7 +490,7 @@ func (x *ConfirmHoldResponse) String() string {
 func (*ConfirmHoldResponse) ProtoMessage() {}
 
 func (x *ConfirmHoldResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[5]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -433,7 +503,7 @@ func (x *ConfirmHoldResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfirmHoldResponse.ProtoReflect.Descriptor instead.
 func (*ConfirmHoldResponse) Descriptor() ([]byte, []int) {
-	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{5}
+	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{6}
 }
 
 type ReleaseHoldRequest struct {
@@ -447,7 +517,7 @@ type ReleaseHoldRequest struct {
 
 func (x *ReleaseHoldRequest) Reset() {
 	*x = ReleaseHoldRequest{}
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[6]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -459,7 +529,7 @@ func (x *ReleaseHoldRequest) String() string {
 func (*ReleaseHoldRequest) ProtoMessage() {}
 
 func (x *ReleaseHoldRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[6]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -472,7 +542,7 @@ func (x *ReleaseHoldRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseHoldRequest.ProtoReflect.Descriptor instead.
 func (*ReleaseHoldRequest) Descriptor() ([]byte, []int) {
-	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{6}
+	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ReleaseHoldRequest) GetHoldId() string {
@@ -497,7 +567,7 @@ type ReleaseHoldResponse struct {
 
 func (x *ReleaseHoldResponse) Reset() {
 	*x = ReleaseHoldResponse{}
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[7]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -509,7 +579,7 @@ func (x *ReleaseHoldResponse) String() string {
 func (*ReleaseHoldResponse) ProtoMessage() {}
 
 func (x *ReleaseHoldResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[7]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -522,7 +592,7 @@ func (x *ReleaseHoldResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseHoldResponse.ProtoReflect.Descriptor instead.
 func (*ReleaseHoldResponse) Descriptor() ([]byte, []int) {
-	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{7}
+	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{8}
 }
 
 type GetHoldRequest struct {
@@ -535,7 +605,7 @@ type GetHoldRequest struct {
 
 func (x *GetHoldRequest) Reset() {
 	*x = GetHoldRequest{}
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[8]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -547,7 +617,7 @@ func (x *GetHoldRequest) String() string {
 func (*GetHoldRequest) ProtoMessage() {}
 
 func (x *GetHoldRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[8]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -560,7 +630,7 @@ func (x *GetHoldRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetHoldRequest.ProtoReflect.Descriptor instead.
 func (*GetHoldRequest) Descriptor() ([]byte, []int) {
-	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{8}
+	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *GetHoldRequest) GetHoldId() string {
@@ -586,7 +656,7 @@ type GetHoldResponse struct {
 
 func (x *GetHoldResponse) Reset() {
 	*x = GetHoldResponse{}
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[9]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -598,7 +668,7 @@ func (x *GetHoldResponse) String() string {
 func (*GetHoldResponse) ProtoMessage() {}
 
 func (x *GetHoldResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[9]
+	mi := &file_ticketmesh_inventory_v1_inventory_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -611,7 +681,7 @@ func (x *GetHoldResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetHoldResponse.ProtoReflect.Descriptor instead.
 func (*GetHoldResponse) Descriptor() ([]byte, []int) {
-	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{9}
+	return file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *GetHoldResponse) GetHold() *Hold {
@@ -629,7 +699,12 @@ const file_ticketmesh_inventory_v1_inventory_proto_rawDesc = "" +
 	"\bHeldSeat\x12\x17\n" +
 	"\aseat_id\x18\x01 \x01(\tR\x06seatId\x12\x1f\n" +
 	"\vprice_cents\x18\x02 \x01(\x03R\n" +
-	"priceCents\"\xc3\x02\n" +
+	"priceCents\"`\n" +
+	"\bHeldZone\x12\x17\n" +
+	"\azone_id\x18\x01 \x01(\tR\x06zoneId\x12\x1a\n" +
+	"\bquantity\x18\x02 \x01(\x05R\bquantity\x12\x1f\n" +
+	"\vprice_cents\x18\x03 \x01(\x03R\n" +
+	"priceCents\"\xfc\x02\n" +
 	"\x04Hold\x12\x17\n" +
 	"\ahold_id\x18\x01 \x01(\tR\x06holdId\x12\x19\n" +
 	"\bevent_id\x18\x02 \x01(\tR\aeventId\x12\x19\n" +
@@ -640,7 +715,8 @@ const file_ticketmesh_inventory_v1_inventory_proto_rawDesc = "" +
 	"expires_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12\x1a\n" +
 	"\bcurrency\x18\a \x01(\tR\bcurrency\x12\x1f\n" +
 	"\vtotal_cents\x18\b \x01(\x03R\n" +
-	"totalCents\"\x8c\x01\n" +
+	"totalCents\x127\n" +
+	"\x05zones\x18\t \x03(\v2!.ticketmesh.inventory.v1.HeldZoneR\x05zones\"\x8c\x01\n" +
 	"\x10HoldSeatsRequest\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12\x19\n" +
 	"\bbuyer_id\x18\x02 \x01(\tR\abuyerId\x12\x19\n" +
@@ -688,40 +764,42 @@ func file_ticketmesh_inventory_v1_inventory_proto_rawDescGZIP() []byte {
 }
 
 var file_ticketmesh_inventory_v1_inventory_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_ticketmesh_inventory_v1_inventory_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_ticketmesh_inventory_v1_inventory_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_ticketmesh_inventory_v1_inventory_proto_goTypes = []any{
 	(HoldStatus)(0),               // 0: ticketmesh.inventory.v1.HoldStatus
 	(*HeldSeat)(nil),              // 1: ticketmesh.inventory.v1.HeldSeat
-	(*Hold)(nil),                  // 2: ticketmesh.inventory.v1.Hold
-	(*HoldSeatsRequest)(nil),      // 3: ticketmesh.inventory.v1.HoldSeatsRequest
-	(*HoldSeatsResponse)(nil),     // 4: ticketmesh.inventory.v1.HoldSeatsResponse
-	(*ConfirmHoldRequest)(nil),    // 5: ticketmesh.inventory.v1.ConfirmHoldRequest
-	(*ConfirmHoldResponse)(nil),   // 6: ticketmesh.inventory.v1.ConfirmHoldResponse
-	(*ReleaseHoldRequest)(nil),    // 7: ticketmesh.inventory.v1.ReleaseHoldRequest
-	(*ReleaseHoldResponse)(nil),   // 8: ticketmesh.inventory.v1.ReleaseHoldResponse
-	(*GetHoldRequest)(nil),        // 9: ticketmesh.inventory.v1.GetHoldRequest
-	(*GetHoldResponse)(nil),       // 10: ticketmesh.inventory.v1.GetHoldResponse
-	(*timestamppb.Timestamp)(nil), // 11: google.protobuf.Timestamp
+	(*HeldZone)(nil),              // 2: ticketmesh.inventory.v1.HeldZone
+	(*Hold)(nil),                  // 3: ticketmesh.inventory.v1.Hold
+	(*HoldSeatsRequest)(nil),      // 4: ticketmesh.inventory.v1.HoldSeatsRequest
+	(*HoldSeatsResponse)(nil),     // 5: ticketmesh.inventory.v1.HoldSeatsResponse
+	(*ConfirmHoldRequest)(nil),    // 6: ticketmesh.inventory.v1.ConfirmHoldRequest
+	(*ConfirmHoldResponse)(nil),   // 7: ticketmesh.inventory.v1.ConfirmHoldResponse
+	(*ReleaseHoldRequest)(nil),    // 8: ticketmesh.inventory.v1.ReleaseHoldRequest
+	(*ReleaseHoldResponse)(nil),   // 9: ticketmesh.inventory.v1.ReleaseHoldResponse
+	(*GetHoldRequest)(nil),        // 10: ticketmesh.inventory.v1.GetHoldRequest
+	(*GetHoldResponse)(nil),       // 11: ticketmesh.inventory.v1.GetHoldResponse
+	(*timestamppb.Timestamp)(nil), // 12: google.protobuf.Timestamp
 }
 var file_ticketmesh_inventory_v1_inventory_proto_depIdxs = []int32{
 	1,  // 0: ticketmesh.inventory.v1.Hold.seats:type_name -> ticketmesh.inventory.v1.HeldSeat
 	0,  // 1: ticketmesh.inventory.v1.Hold.status:type_name -> ticketmesh.inventory.v1.HoldStatus
-	11, // 2: ticketmesh.inventory.v1.Hold.expires_at:type_name -> google.protobuf.Timestamp
-	2,  // 3: ticketmesh.inventory.v1.HoldSeatsResponse.hold:type_name -> ticketmesh.inventory.v1.Hold
-	2,  // 4: ticketmesh.inventory.v1.GetHoldResponse.hold:type_name -> ticketmesh.inventory.v1.Hold
-	3,  // 5: ticketmesh.inventory.v1.InventoryService.HoldSeats:input_type -> ticketmesh.inventory.v1.HoldSeatsRequest
-	5,  // 6: ticketmesh.inventory.v1.InventoryService.ConfirmHold:input_type -> ticketmesh.inventory.v1.ConfirmHoldRequest
-	7,  // 7: ticketmesh.inventory.v1.InventoryService.ReleaseHold:input_type -> ticketmesh.inventory.v1.ReleaseHoldRequest
-	9,  // 8: ticketmesh.inventory.v1.InventoryService.GetHold:input_type -> ticketmesh.inventory.v1.GetHoldRequest
-	4,  // 9: ticketmesh.inventory.v1.InventoryService.HoldSeats:output_type -> ticketmesh.inventory.v1.HoldSeatsResponse
-	6,  // 10: ticketmesh.inventory.v1.InventoryService.ConfirmHold:output_type -> ticketmesh.inventory.v1.ConfirmHoldResponse
-	8,  // 11: ticketmesh.inventory.v1.InventoryService.ReleaseHold:output_type -> ticketmesh.inventory.v1.ReleaseHoldResponse
-	10, // 12: ticketmesh.inventory.v1.InventoryService.GetHold:output_type -> ticketmesh.inventory.v1.GetHoldResponse
-	9,  // [9:13] is the sub-list for method output_type
-	5,  // [5:9] is the sub-list for method input_type
-	5,  // [5:5] is the sub-list for extension type_name
-	5,  // [5:5] is the sub-list for extension extendee
-	0,  // [0:5] is the sub-list for field type_name
+	12, // 2: ticketmesh.inventory.v1.Hold.expires_at:type_name -> google.protobuf.Timestamp
+	2,  // 3: ticketmesh.inventory.v1.Hold.zones:type_name -> ticketmesh.inventory.v1.HeldZone
+	3,  // 4: ticketmesh.inventory.v1.HoldSeatsResponse.hold:type_name -> ticketmesh.inventory.v1.Hold
+	3,  // 5: ticketmesh.inventory.v1.GetHoldResponse.hold:type_name -> ticketmesh.inventory.v1.Hold
+	4,  // 6: ticketmesh.inventory.v1.InventoryService.HoldSeats:input_type -> ticketmesh.inventory.v1.HoldSeatsRequest
+	6,  // 7: ticketmesh.inventory.v1.InventoryService.ConfirmHold:input_type -> ticketmesh.inventory.v1.ConfirmHoldRequest
+	8,  // 8: ticketmesh.inventory.v1.InventoryService.ReleaseHold:input_type -> ticketmesh.inventory.v1.ReleaseHoldRequest
+	10, // 9: ticketmesh.inventory.v1.InventoryService.GetHold:input_type -> ticketmesh.inventory.v1.GetHoldRequest
+	5,  // 10: ticketmesh.inventory.v1.InventoryService.HoldSeats:output_type -> ticketmesh.inventory.v1.HoldSeatsResponse
+	7,  // 11: ticketmesh.inventory.v1.InventoryService.ConfirmHold:output_type -> ticketmesh.inventory.v1.ConfirmHoldResponse
+	9,  // 12: ticketmesh.inventory.v1.InventoryService.ReleaseHold:output_type -> ticketmesh.inventory.v1.ReleaseHoldResponse
+	11, // 13: ticketmesh.inventory.v1.InventoryService.GetHold:output_type -> ticketmesh.inventory.v1.GetHoldResponse
+	10, // [10:14] is the sub-list for method output_type
+	6,  // [6:10] is the sub-list for method input_type
+	6,  // [6:6] is the sub-list for extension type_name
+	6,  // [6:6] is the sub-list for extension extendee
+	0,  // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_ticketmesh_inventory_v1_inventory_proto_init() }
@@ -735,7 +813,7 @@ func file_ticketmesh_inventory_v1_inventory_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_ticketmesh_inventory_v1_inventory_proto_rawDesc), len(file_ticketmesh_inventory_v1_inventory_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   10,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

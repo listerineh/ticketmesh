@@ -28,7 +28,7 @@ func testStore(t *testing.T) (*Store, *pgxpool.Pool) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS zones, seats, holds, event_inventory, inbox, schema_migrations`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS hold_zones, zones, seats, holds, event_inventory, inbox, schema_migrations`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Migrate(ctx, pool); err != nil {

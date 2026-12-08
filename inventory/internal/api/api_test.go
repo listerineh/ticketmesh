@@ -126,6 +126,12 @@ func TestPlaceHoldErrors(t *testing.T) {
 		{"seats taken", &fakeStore{holdErr: &store.UnavailableError{Seats: []string{"main-A-2"}}}, body, buyer, 409, "seats_unavailable"},
 		{"unknown event", &fakeStore{holdErr: store.ErrNotFound}, body, buyer, 404, "not_found"},
 		{"key reused", &fakeStore{holdErr: store.ErrIdempotencyReuse}, body, buyer, 422, "idempotency_key_reused"},
+		{"nothing to hold", &fakeStore{}, `{"eventId":"` + eventID + `","seatIds":[]}`, buyer, 400, "validation_failed"},
+		{"seats and places over 10", &fakeStore{}, `{"eventId":"` + eventID + `","seatIds":["a"],"zones":[{"zoneId":"pista","quantity":10}]}`, buyer, 400, "validation_failed"},
+		{"a zone twice", &fakeStore{}, `{"eventId":"` + eventID + `","zones":[{"zoneId":"pista","quantity":1},{"zoneId":"pista","quantity":1}]}`, buyer, 400, "validation_failed"},
+		{"no places", &fakeStore{}, `{"eventId":"` + eventID + `","zones":[{"zoneId":"pista","quantity":0}]}`, buyer, 400, "validation_failed"},
+		{"bad zone id", &fakeStore{}, `{"eventId":"` + eventID + `","zones":[{"zoneId":"Pista!","quantity":1}]}`, buyer, 400, "validation_failed"},
+		{"zone short", &fakeStore{holdErr: &store.ZoneUnavailableError{Zones: []store.ZoneShort{{ZoneID: "pista", Available: 2}}}}, body, buyer, 409, "zone_unavailable"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -134,6 +140,15 @@ func TestPlaceHoldErrors(t *testing.T) {
 				t.Fatalf("got %d %s", rec.Code, rec.Body)
 			}
 		})
+	}
+	short := do(handler(&fakeStore{holdErr: &store.ZoneUnavailableError{Zones: []store.ZoneShort{{ZoneID: "pista", Available: 2}}}}), "POST", "/v1/inventory/holds", body, buyer)
+	if !strings.Contains(short.Body.String(), `"zones":[{"zoneId":"pista","available":2}]`) {
+		t.Fatalf("409 does not say what is left: %s", short.Body)
+	}
+	f := &fakeStore{}
+	places := do(handler(f), "POST", "/v1/inventory/holds", `{"eventId":"`+eventID+`","zones":[{"zoneId":"pista","quantity":3}]}`, buyer)
+	if places.Code != http.StatusCreated || len(f.got.Zones) != 1 || f.got.Zones[0] != (store.ZoneRequest{ZoneID: "pista", Quantity: 3}) {
+		t.Fatalf("a hold of places only: %d %s %+v", places.Code, places.Body, f.got)
 	}
 	rec := do(handler(&fakeStore{holdErr: &store.UnavailableError{Seats: []string{"main-A-2"}}}), "POST", "/v1/inventory/holds", body, buyer)
 	if !strings.Contains(rec.Body.String(), `"unavailable":["main-A-2"]`) {

@@ -21,7 +21,27 @@ var (
 	ErrHoldNotFound     = errors.New("store: hold not found")
 	ErrHoldNotActive    = errors.New("store: hold is not active")
 	ErrHoldExpired      = errors.New("store: hold expired")
+	ErrZoneUnavailable  = errors.New("store: not enough places in a zone")
 )
+
+// ZoneShort is a standing zone that had fewer places left than asked for.
+type ZoneShort struct {
+	ZoneID    string `json:"zoneId"`
+	Available int    `json:"available"`
+}
+
+// ZoneUnavailableError lists the zones a hold could not take its places from.
+type ZoneUnavailableError struct{ Zones []ZoneShort }
+
+func (e *ZoneUnavailableError) Error() string {
+	ids := make([]string, len(e.Zones))
+	for i, z := range e.Zones {
+		ids[i] = z.ZoneID
+	}
+	return "places unavailable in zones: " + strings.Join(ids, ", ")
+}
+
+func (e *ZoneUnavailableError) Unwrap() error { return ErrZoneUnavailable }
 
 // UnavailableError lists the seats that could not be held.
 type UnavailableError struct{ Seats []string }
@@ -32,13 +52,20 @@ func (e *UnavailableError) Error() string {
 
 func (e *UnavailableError) Unwrap() error { return ErrSeatsUnavailable }
 
-// HoldRequest asks for a set of seats on one event.
+// HoldRequest asks for seats, places in standing zones, or both, on one event.
 type HoldRequest struct {
 	EventID        string
 	BuyerID        string
 	SeatIDs        []string
+	Zones          []ZoneRequest
 	IdempotencyKey string
 	TTL            time.Duration
+}
+
+// ZoneRequest is a quantity of places in one standing zone.
+type ZoneRequest struct {
+	ZoneID   string `json:"zoneId"`
+	Quantity int    `json:"quantity"`
 }
 
 // Hold is a reservation. Status is computed at read time: a "held" hold past
@@ -51,6 +78,7 @@ type Hold struct {
 	Status     string     `json:"status"`
 	ExpiresAt  time.Time  `json:"expiresAt"`
 	Seats      []HeldSeat `json:"seats"`
+	Zones      []HeldZone `json:"zones"`
 	Currency   string     `json:"currency"`
 	TotalCents int64      `json:"totalCents"`
 }
@@ -58,6 +86,13 @@ type Hold struct {
 // HeldSeat is one seat of a hold with its price.
 type HeldSeat struct {
 	ID         string `json:"seatId"`
+	PriceCents int64  `json:"priceCents"`
+}
+
+// HeldZone is the places a hold took in one standing zone, at the zone's price.
+type HeldZone struct {
+	ZoneID     string `json:"zoneId"`
+	Quantity   int    `json:"quantity"`
 	PriceCents int64  `json:"priceCents"`
 }
 
@@ -86,9 +121,31 @@ func fillPricing(ctx context.Context, q querier, h *Hold) error {
 	if err != nil {
 		return err
 	}
+	zrows, err := q.Query(ctx,
+		`SELECT zone_id, quantity, price_cents FROM hold_zones WHERE hold_id = $1 ORDER BY zone_id`, h.ID)
+	if err != nil {
+		return err
+	}
+	h.Zones, err = pgx.CollectRows(zrows, func(r pgx.CollectableRow) (HeldZone, error) {
+		var hz HeldZone
+		err := r.Scan(&hz.ZoneID, &hz.Quantity, &hz.PriceCents)
+		return hz, err
+	})
+	if err != nil {
+		return err
+	}
+	if h.Seats == nil {
+		h.Seats = []HeldSeat{}
+	}
+	if h.Zones == nil {
+		h.Zones = []HeldZone{}
+	}
 	h.TotalCents = 0
 	for _, hs := range h.Seats {
 		h.TotalCents += hs.PriceCents
+	}
+	for _, hz := range h.Zones {
+		h.TotalCents += hz.PriceCents * int64(hz.Quantity)
 	}
 	return nil
 }
@@ -96,8 +153,25 @@ func fillPricing(ctx context.Context, q querier, h *Hold) error {
 func requestHash(r HoldRequest) string {
 	ids := slices.Clone(r.SeatIDs)
 	slices.Sort(ids)
-	sum := sha256.Sum256([]byte(r.EventID + "|" + strings.Join(ids, ",")))
+	key := r.EventID + "|" + strings.Join(ids, ",")
+	// Seat-only requests keep the hash they had before zones existed.
+	if len(r.Zones) > 0 {
+		zs := make([]string, len(r.Zones))
+		for i, z := range sortedZones(r.Zones) {
+			zs[i] = fmt.Sprintf("%s:%d", z.ZoneID, z.Quantity)
+		}
+		key += "|" + strings.Join(zs, ",")
+	}
+	sum := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(sum[:])
+}
+
+// sortedZones orders zones by id: one global lock order, so two holds on the
+// same zones never deadlock.
+func sortedZones(zs []ZoneRequest) []ZoneRequest {
+	out := slices.Clone(zs)
+	slices.SortFunc(out, func(a, b ZoneRequest) int { return strings.Compare(a.ZoneID, b.ZoneID) })
+	return out
 }
 
 func newUUID() string {
@@ -109,7 +183,7 @@ func newUUID() string {
 	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }
 
-// PlaceHold reserves every requested seat or none. replayed is true when the
+// PlaceHold reserves every requested seat and place, or none. replayed is true when the
 // same buyer already made this request with this idempotency key: the
 // original hold is returned and no seat changes.
 func (s *Store) PlaceHold(ctx context.Context, r HoldRequest, now time.Time) (h Hold, replayed bool, err error) {
@@ -128,7 +202,11 @@ func (s *Store) PlaceHold(ctx context.Context, r HoldRequest, now time.Time) (h 
 		return Hold{}, false, ErrNotFound
 	}
 
-	h = Hold{ID: newUUID(), EventID: r.EventID, BuyerID: r.BuyerID, SeatIDs: r.SeatIDs, Status: "held", ExpiresAt: now.Add(r.TTL)}
+	seatIDs := r.SeatIDs
+	if seatIDs == nil {
+		seatIDs = []string{}
+	}
+	h = Hold{ID: newUUID(), EventID: r.EventID, BuyerID: r.BuyerID, SeatIDs: seatIDs, Status: "held", ExpiresAt: now.Add(r.TTL)}
 	// Claim the idempotency key first. A concurrent retry with the same key
 	// blocks here until we commit or roll back.
 	tag, err := tx.Exec(ctx,
@@ -188,6 +266,41 @@ func (s *Store) PlaceHold(ctx context.Context, r HoldRequest, now time.Time) (h 
 		// Rollback (deferred) undoes the partial UPDATE and the key claim,
 		// so the buyer may retry the same key once seats free up.
 		return Hold{}, false, &UnavailableError{Seats: missing}
+	}
+
+	// Places: one conditional UPDATE per zone, in zone order. The counter
+	// never goes below zero, and the row lock it takes makes concurrent holds
+	// on the same zone queue rather than both pass. Places of a hold that
+	// lapsed come back when it is swept (every 15 s by default), so a zone
+	// may read as fuller than it is for that long, never emptier.
+	var short []ZoneShort
+	for _, z := range sortedZones(r.Zones) {
+		var price int64
+		err := tx.QueryRow(ctx,
+			`UPDATE zones SET available = available - $3
+			 WHERE event_id = $1 AND zone_id = $2 AND available >= $3
+			 RETURNING price_cents`, r.EventID, z.ZoneID, z.Quantity).Scan(&price)
+		if errors.Is(err, pgx.ErrNoRows) {
+			left := 0 // an unknown zone has no places
+			if err := tx.QueryRow(ctx,
+				`SELECT available FROM zones WHERE event_id = $1 AND zone_id = $2`, r.EventID, z.ZoneID).Scan(&left); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return Hold{}, false, err
+			}
+			short = append(short, ZoneShort{ZoneID: z.ZoneID, Available: left})
+			continue
+		}
+		if err != nil {
+			return Hold{}, false, err
+		}
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO hold_zones (hold_id, event_id, zone_id, quantity, price_cents) VALUES ($1, $2, $3, $4, $5)`,
+			h.ID, r.EventID, z.ZoneID, z.Quantity, price); err != nil {
+			return Hold{}, false, err
+		}
+	}
+	if len(short) > 0 {
+		// Rollback (deferred) gives back the places already taken.
+		return Hold{}, false, &ZoneUnavailableError{Zones: short}
 	}
 	if err := fillPricing(ctx, tx, &h); err != nil {
 		return Hold{}, false, err
@@ -286,7 +399,22 @@ func (s *Store) ReleaseHold(ctx context.Context, id, buyerID string, now time.Ti
 		`UPDATE seats SET status = 'available', hold_id = NULL, held_until = NULL WHERE hold_id = $1 AND status = 'held'`, id); err != nil {
 		return err
 	}
+	if err := givePlacesBack(ctx, tx, []string{id}); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
+}
+
+// givePlacesBack returns the places of holds that just stopped being active
+// (released or expired) to their zones' counters. Call it only in the
+// transaction that moved those holds out of "held", so places go back once.
+func givePlacesBack(ctx context.Context, tx pgx.Tx, holdIDs []string) error {
+	_, err := tx.Exec(ctx,
+		`UPDATE zones z SET available = z.available + hz.total
+		 FROM (SELECT event_id, zone_id, sum(quantity) AS total FROM hold_zones
+		       WHERE hold_id = ANY($1::uuid[]) GROUP BY event_id, zone_id) hz
+		 WHERE z.event_id = hz.event_id AND z.zone_id = hz.zone_id`, holdIDs)
+	return err
 }
 
 // ConfirmHold sells a hold's seats. It succeeds only while the hold is
@@ -300,12 +428,18 @@ func (s *Store) ConfirmHold(ctx context.Context, id string, now time.Time) error
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var seatIDs []string
-	err = tx.QueryRow(ctx, `SELECT seat_ids FROM holds WHERE id = $1 AND status = 'held' FOR UPDATE`, id).Scan(&seatIDs)
+	var expiresAt time.Time
+	err = tx.QueryRow(ctx, `SELECT seat_ids, expires_at FROM holds WHERE id = $1 AND status = 'held' FOR UPDATE`, id).Scan(&seatIDs, &expiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s.notActive(ctx, tx, id, "")
 	}
 	if err != nil {
 		return err
+	}
+	// A lapsed hold is never sold, even if it still has its seats: a hold of
+	// places only would otherwise pass the seat count below.
+	if !now.Before(expiresAt) {
+		return s.expire(ctx, tx, id)
 	}
 	tag, err := tx.Exec(ctx,
 		`UPDATE seats SET status = 'sold' WHERE hold_id = $1 AND status = 'held' AND held_until > $2`, id, now)
@@ -315,15 +449,36 @@ func (s *Store) ConfirmHold(ctx context.Context, id string, now time.Time) error
 	if int(tag.RowsAffected()) != len(seatIDs) {
 		// Roll back the partial sale, then record the expiry on its own.
 		_ = tx.Rollback(ctx)
-		if _, err := s.pool.Exec(ctx, `UPDATE holds SET status = 'expired' WHERE id = $1 AND status = 'held'`, id); err != nil {
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
 			return err
 		}
-		return ErrHoldExpired
+		defer func() { _ = tx.Rollback(ctx) }()
+		return s.expire(ctx, tx, id)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE holds SET status = 'confirmed' WHERE id = $1`, id); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// expire marks a lapsed hold expired and gives its places back, in tx, and
+// reports ErrHoldExpired. Seats are left to the sweeper, as before: a lapsed
+// seat is free to anyone already, and may belong to another hold by now.
+func (s *Store) expire(ctx context.Context, tx pgx.Tx, id string) error {
+	tag, err := tx.Exec(ctx, `UPDATE holds SET status = 'expired' WHERE id = $1 AND status = 'held'`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() > 0 {
+		if err := givePlacesBack(ctx, tx, []string{id}); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	return ErrHoldExpired
 }
 
 func (s *Store) notActive(ctx context.Context, tx pgx.Tx, id, buyerID string) error {
@@ -370,6 +525,9 @@ func (s *Store) SweepExpired(ctx context.Context, now time.Time, limit int) (int
 		if _, err := tx.Exec(ctx,
 			`UPDATE seats SET status = 'available', hold_id = NULL, held_until = NULL
 			 WHERE hold_id = ANY($1::uuid[]) AND status = 'held'`, ids); err != nil {
+			return 0, err
+		}
+		if err := givePlacesBack(ctx, tx, ids); err != nil {
 			return 0, err
 		}
 	}

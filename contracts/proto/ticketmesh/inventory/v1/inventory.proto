@@ -43,6 +43,13 @@ message HeldSeat {
   int64 price_cents = 2;
 }
 
+// Places a hold took in one standing zone (TicketStudio C4), at the zone's price.
+message HeldZone {
+  string zone_id = 1;
+  int32 quantity = 2;
+  int64 price_cents = 3;
+}
+
 message Hold {
   string hold_id = 1;
   string event_id = 2;
@@ -52,8 +59,10 @@ message Hold {
   google.protobuf.Timestamp expires_at = 6;
   // ISO 4217, from the event.
   string currency = 7;
-  // Sum of the held seats' prices.
+  // Sum of the held seats' prices and the places' prices times quantity.
   int64 total_cents = 8;
+  // Places in standing zones; empty for a hold of seats only.
+  repeated HeldZone zones = 9;
 }
 
 message HoldSeatsRequest {
