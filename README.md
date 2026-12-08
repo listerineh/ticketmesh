@@ -585,13 +585,14 @@ docs/         spec, architecture, plan, ADRs, verified facts
 | 9 | GCP in Terraform: Cloud Run to zero, Pub/Sub push, Postgres on the free VM, Firestore; `terraform test` in CI | ✅ written and tested on mocks |
 | 10 | First apply: image build in CI (Workload Identity Federation), `plan` in CI, a Pub/Sub emulator e2e, telemetry on GCP | 🚧 next |
 | 11 | Accounts and roles: buyer, business, admin; business accounts created by an admin; email verification; refresh tokens | 🗓 planned |
-| 12 | Venues and mixed inventory: a reusable venue library, seated blocks and standing zones, purchase limits (max per order, one per account), live seat changes | 🚧 in progress: layout v2, event by slug, seat availability, the buyer's active holds, orders from a hold |
+| 12 | Venues and mixed inventory: a reusable venue library, seated blocks and standing zones, purchase limits chosen per event (up to N per order, or one per account; enforced at the hold), live seat changes | 🚧 in progress: layout v2, event by slug, seat availability, the buyer's active holds, orders from a hold |
 | 13 | Event lifecycle and admin controls: unpublish to draft, cancel with refunds, audit log | 🗓 planned |
 | 14 | Discovery: by city and by distance, public event data cached at the edge | 🗓 planned |
 | 15 | Referrals and discounts, fixed or percentage, free tickets included (new `promotions` service) | 🗓 planned |
 | 16 | Reporting: sales, occupancy, referrals, platform revenue (new `reporting` service) | 🗓 planned |
 | 17 | A real payment gateway (hosted checkout, signed webhooks, 3-D Secure) behind a provider port | 🗓 planned |
 | 18 | Data model and analytics: data contracts, a dimensional model, DuckDB / BigQuery, PII rules | 🗓 planned |
+| 19 | Tickets and transfer: a paid order issues tickets owned by an account; a buyer gives a ticket to another account | 🗓 planned |
 
 Full plan: [docs/plan.md](docs/plan.md).
 
