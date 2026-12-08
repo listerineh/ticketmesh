@@ -207,4 +207,4 @@ Only numbers produced by a command in this repo go here, with date, machine and 
 
 | Metric | Command | Phase |
 |---|---|---|
-| (none: every metric listed in the plan has been measured) | | |
+| First page of `GET /v1/orders` (one buyer, 25 orders): p95, p99, failures | `make load-orders` | 12 (TicketStudio e2) |
