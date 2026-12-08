@@ -16,7 +16,8 @@ const Data = z.object({
   orderId: z.uuid(),
   buyerId: z.string().min(1).max(128),
   eventId: z.uuid(),
-  seatIds: z.array(z.string().regex(/^[A-Za-z0-9-]{1,64}$/)).min(1).max(10),
+  // Empty for an order of places only (phase 12): its zones are not read here.
+  seatIds: z.array(z.string().regex(/^[A-Za-z0-9-]{1,64}$/)).max(10),
   totalCents: z.number().int().min(0),
   currency: z.string().regex(/^[A-Z]{3}$/),
   paymentId: z.uuid().optional(),

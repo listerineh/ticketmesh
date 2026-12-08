@@ -69,6 +69,12 @@ class PlaceOrderBody(CamelModel):
         return v
 
 
+class ZoneOut(CamelModel):
+    zone_id: str
+    quantity: int
+    price_cents: int
+
+
 class OrderOut(CamelModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, from_attributes=True)
 
@@ -76,6 +82,7 @@ class OrderOut(CamelModel):
     status: str
     event_id: uuid.UUID
     seat_ids: list[str]
+    zones: list[ZoneOut]
     hold_id: uuid.UUID | None
     total_cents: int | None
     currency: str | None
@@ -85,6 +92,11 @@ class OrderOut(CamelModel):
     payment_id: uuid.UUID | None
     cancellation_reason: str | None
     created_at: datetime
+
+    @field_validator("zones", mode="before")
+    @classmethod
+    def _no_zones(cls, v: Any) -> Any:
+        return [] if v is None else v  # an Order not yet flushed has no default
 
 
 def error(request: Request, status: int, code: str, message: str, **extra: Any) -> JSONResponse:

@@ -194,9 +194,18 @@ async def test_an_order_from_a_hold_reaches_its_own_path() -> None:
     async with client(svc) as c:
         r = await c.post("/v1/orders", json=FROM_HOLD, headers=BUYER)
     assert r.status_code == 201, r.text
-    assert r.json()["holdId"] == str(HOLD)
+    assert r.json()["holdId"] == str(HOLD) and r.json()["zones"] == []
     assert svc.got_hold == PlaceOrderFromHold("buyer-1", "checkout-0001", HOLD, "tok_ok")
     assert svc.got is None
+
+
+async def test_an_order_returns_its_places() -> None:
+    zones = [{"zoneId": "pista", "quantity": 3, "priceCents": 1500}]
+    svc = FakeService(Placed(order(hold_id=HOLD, seat_ids=[], zones=zones), created=True))
+    async with client(svc) as c:
+        r = await c.post("/v1/orders", json=FROM_HOLD, headers=BUYER)
+    assert r.status_code == 201, r.text
+    assert r.json()["seatIds"] == [] and r.json()["zones"] == zones
 
 
 @pytest.mark.parametrize(

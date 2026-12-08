@@ -189,6 +189,7 @@ class OrderService:
                             hold_expires_at=hold.expires_at,
                             payment_token=req.payment_token,
                             from_hold=True,
+                            zones=[z.as_json() for z in hold.zones],
                         )
                         .on_conflict_do_nothing(constraint="orders_buyer_idempotency_key")
                         .returning(Order)

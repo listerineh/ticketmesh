@@ -39,6 +39,16 @@ class HeldSeats:
 
 
 @dataclass(frozen=True)
+class HeldZone:
+    zone_id: str
+    quantity: int
+    price_cents: int
+
+    def as_json(self) -> dict[str, Any]:
+        return {"zoneId": self.zone_id, "quantity": self.quantity, "priceCents": self.price_cents}
+
+
+@dataclass(frozen=True)
 class HoldView:
     """A hold as inventory reads it now (GetHold): what an order from it takes."""
 
@@ -50,6 +60,8 @@ class HoldView:
     expires_at: datetime
     # inventory_pb2.HOLD_STATUS_*; a hold past its expiry already reads EXPIRED.
     status: int
+    # Places in standing zones (slice d); none for a hold of seats only.
+    zones: tuple[HeldZone, ...] = ()
 
 
 class Inventory(Protocol):
@@ -169,6 +181,7 @@ class GrpcInventory:
             currency=hold.currency,
             expires_at=hold.expires_at.ToDatetime(tzinfo=UTC),
             status=int(hold.status),
+            zones=tuple(HeldZone(z.zone_id, z.quantity, z.price_cents) for z in hold.zones),
         )
 
     async def hold_status(self, *, hold_id: uuid.UUID, buyer_id: str) -> int:

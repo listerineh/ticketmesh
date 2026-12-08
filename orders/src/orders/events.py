@@ -30,6 +30,8 @@ def order_placed(order: Order, now: datetime, event_id: uuid.UUID | None = None)
         "currency": order.currency,
         "holdExpiresAt": _iso(order.hold_expires_at),
     }
+    if order.zones:
+        data["zones"] = list(order.zones)  # optional field, added in v1 compatibly
     if order.payment_token:
         data["paymentToken"] = order.payment_token  # optional field, added in v1 compatibly
     return {
@@ -139,6 +141,8 @@ def order_outcome(order: Order, now: datetime) -> tuple[str, dict[str, Any]]:
         "totalCents": order.total_cents,
         "currency": order.currency,
     }
+    if order.zones:
+        data["zones"] = list(order.zones)  # optional field, added in v1 compatibly
     if kind in ("paid", "refunded"):
         assert order.payment_id
         data["paymentId"] = str(order.payment_id)

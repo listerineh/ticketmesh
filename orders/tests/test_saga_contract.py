@@ -117,3 +117,11 @@ def test_outcome_events_validate_and_match_their_shared_examples(order: Order, s
     shared = example(subject)
     assert set(env["data"]) == set(shared["data"]), "producer and shared example drifted"
     assert env["data"]["buyerId"] == "u-1"
+
+
+def test_an_outcome_of_places_only_validates() -> None:
+    zones = [{"zoneId": "pista", "quantity": 2, "priceCents": 1500}]
+    order = finished(OrderStatus.PAID, payment_id=uuid.uuid4(), seat_ids=[], zones=zones)
+    subject, env = order_outcome(order, datetime(2027, 1, 1, 12, 0, tzinfo=UTC))
+    assert env["data"]["seatIds"] == [] and env["data"]["zones"] == zones
+    assert [e.message for e in validator(subject).iter_errors(env)] == []

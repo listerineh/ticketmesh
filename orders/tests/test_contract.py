@@ -51,10 +51,24 @@ def test_envelope_validates() -> None:
     assert env["time"].endswith("Z") and env["data"]["holdExpiresAt"] == "2027-01-01T12:10:00Z"
 
 
+def test_an_order_of_places_validates_with_and_without_seats() -> None:
+    order = awaiting_payment()
+    order.zones = [{"zoneId": "pista", "quantity": 3, "priceCents": 1500}]
+    mixed = order_placed(order, datetime.now(UTC))
+    assert mixed["data"]["zones"] == order.zones and list(VALIDATOR.iter_errors(mixed)) == []
+    order.seat_ids = []
+    places_only = order_placed(order, datetime.now(UTC))
+    assert places_only["data"]["seatIds"] == [] and VALIDATOR.is_valid(places_only)
+    # An order of seats only keeps the event it always had: no zones key.
+    assert "zones" not in order_placed(awaiting_payment(), datetime.now(UTC))["data"]
+
+
 @pytest.mark.parametrize(
     "mutate",
     [
         lambda e: e["data"].update(price=1),
+        lambda e: e["data"].update(zones=[{"zoneId": "pista", "quantity": 0, "priceCents": 1500}]),
+        lambda e: e["data"].update(zones=[{"zoneId": "pista", "quantity": 1}]),
         lambda e: e.update(type="ticketmesh.orders.order.placed.v2"),
         lambda e: e["data"].update(currency="usd"),
         lambda e: e["data"].update(seatIds=["a", "a"]),

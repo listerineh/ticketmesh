@@ -35,6 +35,17 @@ describe('order outcome contracts', () => {
     expect(parseOutcome('orders.order.paid', JSON.stringify(ev)).orderId).toBeDefined();
   });
 
+  it('accepts an order of places only (phase 12): no seats, zones in the schema', () => {
+    const ev = load('examples/orders.order.paid.v1.json');
+    const data = ev.data as Record<string, unknown>;
+    data.seatIds = [];
+    data.zones = [{ zoneId: 'pista', quantity: 3, priceCents: 1500 }];
+    const schema = load('orders.order.paid.v1.schema.json');
+    const validate = ajv.getSchema(String(schema.$id)) ?? ajv.compile(schema);
+    expect(validate(ev)).toBe(true);
+    expect(parseOutcome('orders.order.paid', JSON.stringify(ev)).seatIds).toEqual([]);
+  });
+
   const bad: [string, (e: Record<string, unknown>) => void][] = [
     ['lowercase currency', (e) => ((e.data as Record<string, unknown>).currency = 'usd')],
     ['missing buyer', (e) => delete (e.data as Record<string, unknown>).buyerId],

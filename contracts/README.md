@@ -23,5 +23,5 @@ gRPC: [`proto/ticketmesh/inventory/v1/inventory.proto`](proto/ticketmesh/invento
 
 - **The envelope is CloudEvents 1.0 in structured JSON mode.** `id` is unique per occurrence. It is also the NATS `Nats-Msg-Id`, used for publisher dedup, and the consumer's inbox key, used for effect dedup.
 - **Trace context travels in transport headers** (`traceparent`), never in the body.
-- **Versions are immutable.** A backward-compatible change, meaning a new optional field, edits `v1`. Anything else (a removed or renamed field, a stricter rule) is a new `v2` file, and producers emit both until every consumer has moved.
+- **Versions are immutable.** A backward-compatible change, meaning a new optional field, edits `v1`. Anything else (a removed or renamed field, a stricter rule) is a new `v2` file, and producers emit both until every consumer has moved. A looser rule on a field consumers read (for example `seatIds` allowed empty, phase 12) edits `v1` only once every consumer accepts it: the consumers change first, or in the same commit when they all live in this repo.
 - **Consumers reject what they cannot trust.** A message that fails validation is poison: it goes to the dead-letter subject and is never retried.

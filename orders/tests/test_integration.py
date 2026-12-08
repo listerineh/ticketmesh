@@ -21,7 +21,7 @@ from orders.errors import (
     OrderInProgressError,
     SeatsUnavailableError,
 )
-from orders.inventory import HeldSeats, HoldView
+from orders.inventory import HeldSeats, HeldZone, HoldView
 from orders.models import Order, OrderStatus, OutboxMessage
 from orders.outbox import Relay
 from orders.service import REJECTED_SEATS, OrderService, PlaceOrder, PlaceOrderFromHold
@@ -72,15 +72,23 @@ class FakeInventory:
         found = self.existing.get(hold_id)
         return found[1] if found and found[0] == buyer_id else None
 
-    def add_hold(self, *, buyer_id: str = "buyer-1", status: int = inventory_pb2.HOLD_STATUS_HELD) -> HoldView:
+    def add_hold(
+        self,
+        *,
+        buyer_id: str = "buyer-1",
+        status: int = inventory_pb2.HOLD_STATUS_HELD,
+        seat_ids: tuple[str, ...] = ("main-A-1", "main-A-2"),
+        zones: tuple[HeldZone, ...] = (),
+    ) -> HoldView:
         hold = HoldView(
             hold_id=uuid.uuid4(),
             event_id=EVENT,
-            seat_ids=["main-A-1", "main-A-2"],
-            total_cents=10000,
+            seat_ids=list(seat_ids),
+            total_cents=5000 * len(seat_ids) + sum(z.price_cents * z.quantity for z in zones),
             currency="USD",
             expires_at=datetime.now(UTC) + timedelta(minutes=8),
             status=status,
+            zones=zones,
         )
         self.existing[hold.hold_id] = (buyer_id, hold)
         return hold
@@ -274,6 +282,18 @@ async def test_an_order_from_a_hold_takes_it_without_holding_again(sessions: asy
     async with sessions() as s:
         msg = (await s.execute(select(OutboxMessage))).scalar_one()
     assert msg.subject == "orders.order.placed" and msg.payload["data"]["holdId"] == str(hold.hold_id)
+
+
+async def test_an_order_of_places_only_copies_them(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv = FakeInventory()
+    hold = inv.add_hold(seat_ids=(), zones=(HeldZone("pista", 3, 1500),))
+    placed = await OrderService(sessions, inv).place_from_hold(from_hold(hold))
+    o = placed.order
+    assert o.seat_ids == [] and o.total_cents == 4500
+    assert o.zones == [{"zoneId": "pista", "quantity": 3, "priceCents": 1500}]
+    async with sessions() as s:
+        msg = (await s.execute(select(OutboxMessage))).scalar_one()
+    assert msg.payload["data"]["seatIds"] == [] and msg.payload["data"]["zones"] == o.zones
 
 
 async def test_an_order_from_a_hold_replays_its_key(sessions: async_sessionmaker[AsyncSession]) -> None:

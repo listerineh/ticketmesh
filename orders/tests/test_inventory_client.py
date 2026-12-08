@@ -23,7 +23,7 @@ from orders.errors import (
     IdempotencyKeyReusedError,
     SeatsUnavailableError,
 )
-from orders.inventory import GrpcInventory
+from orders.inventory import GrpcInventory, HeldZone
 from orders.tokens import ServiceTokenProvider
 
 # Real sockets: a grpc.aio server on loopback. Runs locally and in CI.
@@ -92,7 +92,8 @@ class FakeInventory(inventory_pb2_grpc.InventoryServiceServicer):
                 status=inventory_pb2.HOLD_STATUS_EXPIRED if self.mode == "expired" else inventory_pb2.HOLD_STATUS_HELD,
                 expires_at=ts,
                 currency="USD",
-                total_cents=10000,
+                total_cents=10000 + 3 * 1500,
+                zones=[inventory_pb2.HeldZone(zone_id="pista", quantity=3, price_cents=1500)],
             )
         )
 
@@ -170,7 +171,8 @@ async def test_get_hold_maps_the_hold_for_an_order(env: tuple[FakeInventory, Grp
     hold = await client.get_hold(hold_id=uuid.UUID(HOLD), buyer_id="buyer-1")
     assert hold is not None
     assert (hold.hold_id, hold.event_id, hold.seat_ids) == (uuid.UUID(HOLD), EVENT, ["main-A-1", "main-A-2"])
-    assert (hold.total_cents, hold.currency, hold.status) == (10000, "USD", inventory_pb2.HOLD_STATUS_HELD)
+    assert (hold.total_cents, hold.currency, hold.status) == (14500, "USD", inventory_pb2.HOLD_STATUS_HELD)
+    assert hold.zones == (HeldZone("pista", 3, 1500),)
     assert hold.expires_at == datetime(2027, 1, 1, 12, 10, tzinfo=UTC)
     assert fake.seen_get.buyer_id == "buyer-1"
     fake.mode = "expired"

@@ -65,6 +65,9 @@ class Order(Base):
     # A failed payment then leaves the hold to the buyer, who may try another
     # card before it lapses.
     from_hold: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), default=False)
+    # Places in standing zones, copied from the hold: [{"zoneId", "quantity",
+    # "priceCents"}]. An order of places only has no seats.
+    zones: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, server_default=text("'[]'::jsonb"), default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
