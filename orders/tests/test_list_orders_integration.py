@@ -25,7 +25,7 @@ async def add(sessions: async_sessionmaker[AsyncSession], buyer: str, at: dateti
         request_hash="h",
         event_id=uuid.uuid4(),
         seat_ids=["main-A-1"],
-        status=OrderStatus.PAID,
+        status=OrderStatus.PENDING,  # needs no hold or payment columns (CHECKs)
         created_at=at,
     )
     async with sessions() as s, s.begin():
