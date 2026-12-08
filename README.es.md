@@ -585,7 +585,7 @@ docs/         spec, arquitectura, plan, ADRs, hechos verificados
 | 9 | GCP en Terraform: Cloud Run a cero, push de Pub/Sub, Postgres en la VM gratis, Firestore; `terraform test` en CI | ✅ escrito y probado con mocks |
 | 10 | Primer apply: build de imágenes en CI (Workload Identity Federation), `plan` en CI, un e2e con el emulador de Pub/Sub, telemetría en GCP | 🚧 siguiente |
 | 11 | Cuentas y roles: comprador, negocio, admin; cuentas de negocio creadas por un admin; verificación de email; refresh tokens | 🗓 planificada |
-| 12 | Venues e inventario mixto: una biblioteca de venues reutilizables, bloques con asientos y zonas de pie, límites de compra elegidos por evento (hasta N por orden, o uno por cuenta; aplicados en la reserva), cambios de asientos en vivo | 🚧 en curso: layout v2, evento por slug, disponibilidad por asiento, holds activos del comprador, órdenes desde un hold |
+| 12 | Venues e inventario mixto: una biblioteca de venues reutilizables, bloques con asientos y zonas de pie, límites de compra elegidos por evento (hasta N por orden, o uno por cuenta; aplicados en la reserva), cambios de asientos en vivo | 🚧 en curso: layout v2, evento por slug, disponibilidad por asiento, holds activos del comprador, órdenes desde un hold, lugares de pie en los holds |
 | 13 | Ciclo de vida del evento y controles de admin: volver a borrador, cancelar con reembolsos, registro de auditoría | 🗓 planificada |
 | 14 | Descubrimiento: por ciudad y por distancia, datos públicos del evento cacheados en el borde | 🗓 planificada |
 | 15 | Referidos y descuentos, fijos o porcentuales, incluidas entradas gratis (servicio nuevo `promotions`) | 🗓 planificada |
