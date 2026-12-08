@@ -157,6 +157,10 @@ func toStatus(err error) error {
 		}
 		st, _ := status.New(codes.FailedPrecondition, "some seats are not available").WithDetails(pf)
 		return st.Err()
+	case errors.Is(err, store.ErrLimitExceeded):
+		return status.Error(codes.FailedPrecondition, "over this event's purchase limit")
+	case errors.Is(err, store.ErrOnePerAccount):
+		return status.Error(codes.FailedPrecondition, "this account already holds or bought this event's one ticket")
 	case errors.Is(err, store.ErrNotFound):
 		return status.Error(codes.NotFound, "event has no inventory")
 	case errors.Is(err, store.ErrHoldNotFound):

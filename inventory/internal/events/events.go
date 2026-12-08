@@ -46,7 +46,7 @@ type EventPublished struct {
 	} `json:"data"`
 }
 
-// Limits is an event's purchase limit (v2 only). Orders enforces it.
+// Limits is an event's purchase limit (v2 only). Inventory enforces it at the hold.
 type Limits struct {
 	MaxPerOrder   *int  `json:"maxPerOrder,omitempty"`
 	OnePerAccount *bool `json:"onePerAccount,omitempty"`

@@ -73,3 +73,30 @@ func TestProcessPoisonAndRetry(t *testing.T) {
 		t.Fatalf("database down must retry, not poison: %+v", r)
 	}
 }
+
+// A v2 event's purchase limit reaches the store; a v1 event has none.
+func TestProcessCarriesLimits(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "contracts", "events", "examples", "catalog.event.published.v2.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := &fakeStore{seen: map[string]bool{}}
+	p := Processor{Store: fs, Consumer: "inventory"}
+	if r := p.Process(context.Background(), b); r.Outcome != Ack {
+		t.Fatalf("v2: %+v", r)
+	}
+	if l := fs.last.Limits; l == nil || l.MaxPerOrder == nil || *l.MaxPerOrder != 6 || l.OnePerAccount != nil {
+		t.Fatalf("limits: %+v", fs.last.Limits)
+	}
+	one := strings.Replace(string(b), `"limits": { "maxPerOrder": 6 }`, `"limits": { "onePerAccount": true }`, 1)
+	fs.seen = map[string]bool{}
+	if r := p.Process(context.Background(), []byte(one)); r.Outcome != Ack {
+		t.Fatalf("one per account: %+v", r)
+	}
+	if l := fs.last.Limits; l == nil || l.OnePerAccount == nil || !*l.OnePerAccount || l.MaxPerOrder != nil {
+		t.Fatalf("limits: %+v", fs.last.Limits)
+	}
+	if p.Process(context.Background(), example(t)); fs.last.Limits != nil {
+		t.Fatalf("v1 has no limits: %+v", fs.last.Limits)
+	}
+}

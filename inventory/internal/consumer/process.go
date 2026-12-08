@@ -59,6 +59,7 @@ func (p Processor) Process(ctx context.Context, body []byte) Result {
 		StartsAt: ev.Data.StartsAt,
 		Seats:    seats.Expand(ev.Data.SeatMap),
 		Zones:    seats.Zones(ev.Data.SeatMap),
+		Limits:   limits(ev.Data.Limits),
 	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -67,4 +68,12 @@ func (p Processor) Process(ctx context.Context, body []byte) Result {
 		return Result{Outcome: Retry, MessageID: ev.ID, Err: fmt.Errorf("materialize: %w", err)}
 	}
 	return Result{Outcome: Ack, MessageID: ev.ID, Duplicate: dup}
+}
+
+// limits carries the event's purchase limit into the store (nil: none).
+func limits(l *events.Limits) *store.Limits {
+	if l == nil {
+		return nil
+	}
+	return &store.Limits{MaxPerOrder: l.MaxPerOrder, OnePerAccount: l.OnePerAccount}
 }

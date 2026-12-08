@@ -41,7 +41,10 @@ type InventoryServiceClient interface {
 	//	NOT_FOUND            the event has no inventory
 	//	FAILED_PRECONDITION  some seats are taken; details carry a
 	//	                     google.rpc.PreconditionFailure with one violation
-	//	                     of type "SEAT_UNAVAILABLE" per seat (subject = seat id)
+	//	                     of type "SEAT_UNAVAILABLE" per seat (subject = seat id),
+	//	                     or the hold goes over the event's purchase limit, or
+	//	                     the buyer already holds or bought a one-per-account
+	//	                     event's ticket
 	//	ALREADY_EXISTS       the idempotency key was used for a different request
 	//	INVALID_ARGUMENT     malformed request
 	HoldSeats(ctx context.Context, in *HoldSeatsRequest, opts ...grpc.CallOption) (*HoldSeatsResponse, error)
@@ -113,7 +116,10 @@ type InventoryServiceServer interface {
 	//	NOT_FOUND            the event has no inventory
 	//	FAILED_PRECONDITION  some seats are taken; details carry a
 	//	                     google.rpc.PreconditionFailure with one violation
-	//	                     of type "SEAT_UNAVAILABLE" per seat (subject = seat id)
+	//	                     of type "SEAT_UNAVAILABLE" per seat (subject = seat id),
+	//	                     or the hold goes over the event's purchase limit, or
+	//	                     the buyer already holds or bought a one-per-account
+	//	                     event's ticket
 	//	ALREADY_EXISTS       the idempotency key was used for a different request
 	//	INVALID_ARGUMENT     malformed request
 	HoldSeats(context.Context, *HoldSeatsRequest) (*HoldSeatsResponse, error)

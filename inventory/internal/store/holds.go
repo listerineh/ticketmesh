@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Hold errors. The API maps them to status codes.
@@ -22,7 +23,32 @@ var (
 	ErrHoldNotActive    = errors.New("store: hold is not active")
 	ErrHoldExpired      = errors.New("store: hold expired")
 	ErrZoneUnavailable  = errors.New("store: not enough places in a zone")
+	ErrLimitExceeded    = errors.New("store: over the event's purchase limit")
+	ErrOnePerAccount    = errors.New("store: the buyer already holds or bought this event's one ticket")
 )
+
+// LimitExceededError says which limit a hold went over.
+type LimitExceededError struct{ Limit Limits }
+
+func (e *LimitExceededError) Error() string { return ErrLimitExceeded.Error() }
+
+func (e *LimitExceededError) Unwrap() error { return ErrLimitExceeded }
+
+// checkLimit refuses a hold of more tickets than the event allows.
+func checkLimit(r HoldRequest, maxPerOrder *int, onePerAccount bool) error {
+	tickets := len(r.SeatIDs)
+	for _, z := range r.Zones {
+		tickets += z.Quantity
+	}
+	switch {
+	case onePerAccount && tickets > 1:
+		yes := true
+		return &LimitExceededError{Limit: Limits{OnePerAccount: &yes}}
+	case maxPerOrder != nil && tickets > *maxPerOrder:
+		return &LimitExceededError{Limit: Limits{MaxPerOrder: maxPerOrder}}
+	}
+	return nil
+}
 
 // ZoneShort is a standing zone that had fewer places left than asked for.
 type ZoneShort struct {
@@ -185,8 +211,26 @@ func newUUID() string {
 
 // PlaceHold reserves every requested seat and place, or none. replayed is true when the
 // same buyer already made this request with this idempotency key: the
-// original hold is returned and no seat changes.
-func (s *Store) PlaceHold(ctx context.Context, r HoldRequest, now time.Time) (h Hold, replayed bool, err error) {
+// original hold is returned and no seat changes. The event's purchase limit
+// is checked first: ErrLimitExceeded, or ErrOnePerAccount while the buyer
+// has an active or confirmed hold on a one-per-account event.
+func (s *Store) PlaceHold(ctx context.Context, r HoldRequest, now time.Time) (Hold, bool, error) {
+	h, replayed, err := s.placeHold(ctx, r, now)
+	if errors.Is(err, ErrOnePerAccount) {
+		// The hold in the way may have lapsed without being swept yet: expire
+		// it now and try once more, so the buyer need not wait for the sweep.
+		n, xerr := s.expireLapsedOnePerAccount(ctx, r.EventID, r.BuyerID, now)
+		if xerr != nil {
+			return Hold{}, false, xerr
+		}
+		if n > 0 {
+			return s.placeHold(ctx, r, now)
+		}
+	}
+	return h, replayed, err
+}
+
+func (s *Store) placeHold(ctx context.Context, r HoldRequest, now time.Time) (h Hold, replayed bool, err error) {
 	hash := requestHash(r)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -194,12 +238,18 @@ func (s *Store) PlaceHold(ctx context.Context, r HoldRequest, now time.Time) (h 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM event_inventory WHERE event_id = $1)`, r.EventID).Scan(&exists); err != nil {
+	var maxPerOrder *int
+	var onePerAccount bool
+	err = tx.QueryRow(ctx, `SELECT max_per_order, one_per_account FROM event_inventory WHERE event_id = $1`, r.EventID).
+		Scan(&maxPerOrder, &onePerAccount)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Hold{}, false, ErrNotFound
+	}
+	if err != nil {
 		return Hold{}, false, err
 	}
-	if !exists {
-		return Hold{}, false, ErrNotFound
+	if err := checkLimit(r, maxPerOrder, onePerAccount); err != nil {
+		return Hold{}, false, err
 	}
 
 	seatIDs := r.SeatIDs
@@ -208,12 +258,18 @@ func (s *Store) PlaceHold(ctx context.Context, r HoldRequest, now time.Time) (h 
 	}
 	h = Hold{ID: newUUID(), EventID: r.EventID, BuyerID: r.BuyerID, SeatIDs: seatIDs, Status: "held", ExpiresAt: now.Add(r.TTL)}
 	// Claim the idempotency key first. A concurrent retry with the same key
-	// blocks here until we commit or roll back.
+	// blocks here until we commit or roll back. On a one-per-account event a
+	// second hold by the same buyer (another key) blocks on the
+	// holds_one_per_account index the same way, then fails.
 	tag, err := tx.Exec(ctx,
-		`INSERT INTO holds (id, event_id, buyer_id, seat_ids, status, expires_at, created_at, idempotency_key, request_hash)
-		 VALUES ($1, $2, $3, $4, 'held', $5, $6, $7, $8)
+		`INSERT INTO holds (id, event_id, buyer_id, seat_ids, status, expires_at, created_at, idempotency_key, request_hash, one_per_account)
+		 VALUES ($1, $2, $3, $4, 'held', $5, $6, $7, $8, $9)
 		 ON CONFLICT (buyer_id, idempotency_key) DO NOTHING`,
-		h.ID, h.EventID, h.BuyerID, h.SeatIDs, h.ExpiresAt, now, r.IdempotencyKey, hash)
+		h.ID, h.EventID, h.BuyerID, h.SeatIDs, h.ExpiresAt, now, r.IdempotencyKey, hash, onePerAccount)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "holds_one_per_account" {
+		return Hold{}, false, ErrOnePerAccount
+	}
 	if err != nil {
 		return Hold{}, false, err
 	}
@@ -519,17 +575,49 @@ func (s *Store) SweepExpired(ctx context.Context, now time.Time, limit int) (int
 	if err != nil {
 		return 0, err
 	}
-	if len(ids) > 0 {
-		// A seat already re-held by someone else has a different hold_id
-		// and is left alone.
-		if _, err := tx.Exec(ctx,
-			`UPDATE seats SET status = 'available', hold_id = NULL, held_until = NULL
-			 WHERE hold_id = ANY($1::uuid[]) AND status = 'held'`, ids); err != nil {
-			return 0, err
-		}
-		if err := givePlacesBack(ctx, tx, ids); err != nil {
-			return 0, err
-		}
+	if err := freeExpired(ctx, tx, ids); err != nil {
+		return 0, err
+	}
+	return len(ids), tx.Commit(ctx)
+}
+
+// freeExpired gives back the seats and places of holds this transaction just
+// marked expired. A seat already re-held by someone else has a different
+// hold_id and is left alone.
+func freeExpired(ctx context.Context, tx pgx.Tx, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE seats SET status = 'available', hold_id = NULL, held_until = NULL
+		 WHERE hold_id = ANY($1::uuid[]) AND status = 'held'`, ids); err != nil {
+		return err
+	}
+	return givePlacesBack(ctx, tx, ids)
+}
+
+// expireLapsedOnePerAccount sweeps one buyer's lapsed holds on a
+// one-per-account event, in its own transaction, and says how many it found.
+// It locks holds, then seats, then zones, the sweeper's order.
+func (s *Store) expireLapsedOnePerAccount(ctx context.Context, eventID, buyerID string, now time.Time) (int, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx,
+		`UPDATE holds SET status = 'expired'
+		 WHERE event_id = $1 AND buyer_id = $2 AND one_per_account AND status = 'held' AND expires_at <= $3
+		 RETURNING id`, eventID, buyerID, now)
+	if err != nil {
+		return 0, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, err
+	}
+	if err := freeExpired(ctx, tx, ids); err != nil {
+		return 0, err
 	}
 	return len(ids), tx.Commit(ctx)
 }

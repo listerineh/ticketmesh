@@ -88,6 +88,13 @@ type Event struct {
 	StartsAt time.Time
 	Seats    []seats.Seat
 	Zones    []seats.Zone
+	Limits   *Limits // nil: no limit beyond the hold's cap of 10
+}
+
+// Limits is an event's purchase limit: one of the two is set.
+type Limits struct {
+	MaxPerOrder   *int  `json:"maxPerOrder,omitempty"`
+	OnePerAccount *bool `json:"onePerAccount,omitempty"`
 }
 
 // Materialize records messageID in the inbox and creates the event's seats,
@@ -111,9 +118,16 @@ func (s *Store) Materialize(ctx context.Context, consumer, messageID string, ev 
 		return true, tx.Commit(ctx)
 	}
 
+	var maxPerOrder *int
+	onePerAccount := false
+	if l := ev.Limits; l != nil {
+		maxPerOrder = l.MaxPerOrder
+		onePerAccount = l.OnePerAccount != nil && *l.OnePerAccount
+	}
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO event_inventory (event_id, capacity, currency, starts_at) VALUES ($1, $2, $3, $4)
-		 ON CONFLICT (event_id) DO NOTHING`, ev.ID, ev.Capacity, ev.Currency, ev.StartsAt); err != nil {
+		`INSERT INTO event_inventory (event_id, capacity, currency, starts_at, max_per_order, one_per_account)
+		 VALUES ($1, $2, $3, $4, $5, $6)
+		 ON CONFLICT (event_id) DO NOTHING`, ev.ID, ev.Capacity, ev.Currency, ev.StartsAt, maxPerOrder, onePerAccount); err != nil {
 		return false, fmt.Errorf("event_inventory: %w", err)
 	}
 

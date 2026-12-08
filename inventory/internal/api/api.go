@@ -155,7 +155,15 @@ func (a *api) placeHold(w http.ResponseWriter, r *http.Request) {
 	}, a.cfg.Now())
 	var unavailable *store.UnavailableError
 	var short *store.ZoneUnavailableError
+	var over *store.LimitExceededError
 	switch {
+	case errors.As(err, &over):
+		httpx.WriteJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": map[string]any{
+			"code": "limit_exceeded", "message": "over this event's purchase limit",
+			"request_id": r.Header.Get("X-Request-Id"), "details": map[string]any{"limit": over.Limit},
+		}})
+	case errors.Is(err, store.ErrOnePerAccount):
+		httpx.WriteError(w, r, http.StatusConflict, "one_per_account", "this account already holds or bought this event's one ticket")
 	case errors.As(err, &short):
 		httpx.WriteJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
 			"code": "zone_unavailable", "message": "not enough places left",

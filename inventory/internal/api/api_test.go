@@ -132,6 +132,8 @@ func TestPlaceHoldErrors(t *testing.T) {
 		{"no places", &fakeStore{}, `{"eventId":"` + eventID + `","zones":[{"zoneId":"pista","quantity":0}]}`, buyer, 400, "validation_failed"},
 		{"bad zone id", &fakeStore{}, `{"eventId":"` + eventID + `","zones":[{"zoneId":"Pista!","quantity":1}]}`, buyer, 400, "validation_failed"},
 		{"zone short", &fakeStore{holdErr: &store.ZoneUnavailableError{Zones: []store.ZoneShort{{ZoneID: "pista", Available: 2}}}}, body, buyer, 409, "zone_unavailable"},
+		{"over the limit", &fakeStore{holdErr: &store.LimitExceededError{Limit: store.Limits{MaxPerOrder: &four}}}, body, buyer, 422, "limit_exceeded"},
+		{"one per account", &fakeStore{holdErr: store.ErrOnePerAccount}, body, buyer, 409, "one_per_account"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -140,6 +142,15 @@ func TestPlaceHoldErrors(t *testing.T) {
 				t.Fatalf("got %d %s", rec.Code, rec.Body)
 			}
 		})
+	}
+	over := do(handler(&fakeStore{holdErr: &store.LimitExceededError{Limit: store.Limits{MaxPerOrder: &four}}}), "POST", "/v1/inventory/holds", body, buyer)
+	if !strings.Contains(over.Body.String(), `"details":{"limit":{"maxPerOrder":4}}`) {
+		t.Fatalf("422 does not say the limit: %s", over.Body)
+	}
+	yes := true
+	one := do(handler(&fakeStore{holdErr: &store.LimitExceededError{Limit: store.Limits{OnePerAccount: &yes}}}), "POST", "/v1/inventory/holds", body, buyer)
+	if !strings.Contains(one.Body.String(), `"details":{"limit":{"onePerAccount":true}}`) {
+		t.Fatalf("422 does not say the limit: %s", one.Body)
 	}
 	short := do(handler(&fakeStore{holdErr: &store.ZoneUnavailableError{Zones: []store.ZoneShort{{ZoneID: "pista", Available: 2}}}}), "POST", "/v1/inventory/holds", body, buyer)
 	if !strings.Contains(short.Body.String(), `"zones":[{"zoneId":"pista","available":2}]`) {
@@ -155,6 +166,8 @@ func TestPlaceHoldErrors(t *testing.T) {
 		t.Fatalf("409 does not list the unavailable seats: %s", rec.Body)
 	}
 }
+
+var four = 4
 
 func TestGetAndReleaseHold(t *testing.T) {
 	who := map[string]string{"X-User-Id": "buyer-1"}
