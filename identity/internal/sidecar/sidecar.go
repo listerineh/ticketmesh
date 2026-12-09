@@ -105,6 +105,7 @@ func New(cfg Config) http.Handler {
 
 	return otelhttp.NewHandler(mux, "sidecar",
 		otelhttp.WithFilter(func(r *http.Request) bool { return r.URL.Path != "/healthz" && r.URL.Path != "/readyz" }),
+		otelhttp.WithMetricAttributesFn(upgradeAttributes),
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 			if rule, ok := cfg.Policy.Match(r.Method, r.URL.Path); ok {
 				return "authz " + r.Method + " " + rule.Prefix
@@ -112,6 +113,15 @@ func New(cfg Config) http.Handler {
 			return "authz " + r.Method + " unmatched"
 		}),
 	)
+}
+
+// upgradeAttributes labels a WebSocket session's duration metric http.upgrade=websocket: its
+// "duration" is how long the socket stayed open, so latency panels leave it out.
+func upgradeAttributes(r *http.Request) []attribute.KeyValue {
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return []attribute.KeyValue{attribute.String("http.upgrade", "websocket")}
+	}
+	return nil
 }
 
 type sidecar struct {
