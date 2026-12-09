@@ -84,3 +84,37 @@ export function parseOutcome(subject: string, body: string): Notification {
     ...(d.reason ? { reason: d.reason } : {}),
   };
 }
+
+// inventory.availability.changed v1 (contracts/events/): one numbered change
+// to an event's seats and zones, forwarded as is to the event's public
+// channel. Best effort on both sides: a message that does not parse is
+// dropped, and the pages that miss it read the availability again.
+export const AVAILABILITY_SUBJECT = 'inventory.availability.changed';
+
+const SeatState = z.enum(['available', 'held', 'sold']);
+const AvailabilityData = z.object({
+  eventId: z.uuid(),
+  seq: z.number().int().min(1),
+  seats: z.record(z.string().regex(/^[A-Za-z0-9-]{1,64}$/), SeatState),
+  zones: z.record(z.string().regex(/^[a-z0-9-]{1,32}$/), z.object({ available: z.number().int().min(0) })),
+});
+export type AvailabilityChange = z.infer<typeof AvailabilityData>;
+
+const AvailabilityEnvelope = z.object({
+  specversion: z.literal('1.0'),
+  type: z.literal('ticketmesh.inventory.availability.changed.v1'),
+  data: AvailabilityData,
+});
+
+/** Reads an availability change; throws PoisonMessageError if it cannot be forwarded. */
+export function parseAvailabilityChanged(body: string): AvailabilityChange {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(body);
+  } catch {
+    throw new PoisonMessageError('not JSON');
+  }
+  const parsed = AvailabilityEnvelope.safeParse(raw);
+  if (!parsed.success) throw new PoisonMessageError(`invalid availability change: ${parsed.error.issues[0]?.message ?? 'unknown'}`);
+  return parsed.data.data;
+}

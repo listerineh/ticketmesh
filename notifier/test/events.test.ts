@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import { describe, expect, it } from 'vitest';
-import { OUTCOME_SUBJECTS, PoisonMessageError, parseOutcome } from '../src/events.js';
+import { OUTCOME_SUBJECTS, PoisonMessageError, parseAvailabilityChanged, parseOutcome } from '../src/events.js';
 
 // Consumer side of the contract: the shared examples orders' contract test
 // also checks must parse here, and what we accept must match the schema.
@@ -63,5 +63,26 @@ describe('order outcome contracts', () => {
   it('rejects other subjects and non-JSON', () => {
     expect(() => parseOutcome('orders.order.placed', '{}')).toThrow(PoisonMessageError);
     expect(() => parseOutcome('orders.order.paid', 'not json')).toThrow(PoisonMessageError);
+  });
+});
+
+describe('availability change contract', () => {
+  it('parses the shared example, which satisfies the schema', () => {
+    const example = load('examples/inventory.availability.changed.v1.json');
+    expect(ajv.validate(load('inventory.availability.changed.v1.schema.json'), example)).toBe(true);
+    expect(parseAvailabilityChanged(JSON.stringify(example))).toEqual((example as { data: unknown }).data);
+  });
+
+  it('refuses what a page could not apply', () => {
+    const example = load('examples/inventory.availability.changed.v1.json') as { data: Record<string, unknown> };
+    for (const data of [
+      { ...example.data, seq: 0 },
+      { ...example.data, seats: { 'platea-A-1': 'gone' } },
+      { ...example.data, zones: { pista: { available: -1 } } },
+      { ...example.data, eventId: 'nope' },
+    ]) {
+      expect(() => parseAvailabilityChanged(JSON.stringify({ ...example, data }))).toThrow(PoisonMessageError);
+    }
+    expect(() => parseAvailabilityChanged('not json')).toThrow(PoisonMessageError);
   });
 });

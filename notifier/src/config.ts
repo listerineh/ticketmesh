@@ -14,6 +14,10 @@ const Env = z.object({
   // authenticated POST to the browser's upgrade request.
   NOTIFIER_TICKET_TTL_MS: z.coerce.number().int().min(1_000).max(300_000).default(30_000),
   NOTIFIER_MAX_SOCKETS_PER_BUYER: z.coerce.number().int().min(1).max(100).default(5),
+  // An event's public channel (C3): sockets per client address and event, and
+  // in all on this instance.
+  NOTIFIER_EVENT_SOCKETS_PER_IP: z.coerce.number().int().min(1).max(10_000).default(4),
+  NOTIFIER_EVENT_SOCKETS_MAX: z.coerce.number().int().min(1).max(1_000_000).default(10_000),
   NOTIFIER_SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().min(0).default(15_000),
   NOTIFIER_DRAIN_DELAY_MS: z.coerce.number().int().min(0).default(0),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),

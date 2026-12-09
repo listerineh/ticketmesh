@@ -1,14 +1,16 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { buildApp } from '../src/app.js';
+import { EventHub } from '../src/event-hub.js';
 import { Hub } from '../src/hub.js';
 import { MemoryStore, notification } from './fakes.js';
 
-function setup(maxPerBuyer = 5) {
+function setup(maxPerBuyer = 5, channels = true) {
+  const events = channels ? new EventHub({ perIp: 2, perInstance: 100 }) : undefined;
   const store = new MemoryStore();
   const hub = new Hub(maxPerBuyer);
-  const { app, startDraining } = buildApp({ store, hub, ticketTtlMs: 30_000, ping: async () => {} });
-  return { app, store, hub, startDraining };
+  const { app, startDraining } = buildApp({ store, hub, events, ticketTtlMs: 30_000, ping: async () => {} });
+  return { app, store, hub, events, startDraining };
 }
 
 async function ticketFor(app: ReturnType<typeof setup>['app'], buyer: string): Promise<string> {
@@ -79,9 +81,9 @@ class Client {
   }
 }
 
-function connect(base: string, path: string): Promise<Client> {
+function connect(base: string, path: string, headers: Record<string, string> = {}): Promise<Client> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(base + path);
+    const ws = new WebSocket(base + path, { headers });
     const client = new Client(ws);
     ws.once('open', () => resolve(client));
     ws.once('unexpected-response', (_req, res) => reject(new Error(`refused with ${res.statusCode}`)));
@@ -151,6 +153,58 @@ describe('notifier WebSocket', () => {
     expect((await app.inject('/readyz')).statusCode).toBe(200);
     startDraining();
     expect((await app.inject('/readyz')).statusCode).toBe(503);
+  });
+});
+
+const EVENT = 'e0000000-0000-4000-8000-000000000002';
+const channel = (id = EVENT) => `/v1/notifications/events/${id}/ws`;
+
+describe("an event's public channel", () => {
+  it('needs no ticket: ready, then the changes to that event only', async () => {
+    const { app, events } = setup();
+    open.push(app);
+    const base = await listen(app);
+    const ws = await connect(base, channel());
+    expect(await ws.next()).toEqual({ type: 'ready' });
+    const change = { eventId: EVENT, seq: 7, seats: { 'platea-A-1': 'held' }, zones: {} };
+    expect(events!.push('e0000000-0000-4000-8000-000000000003', { type: 'availability', availability: change })).toBe(0);
+    expect(events!.push(EVENT, { type: 'availability', availability: change })).toBe(1);
+    expect(await ws.next()).toEqual({ type: 'availability', availability: change });
+    ws.ws.terminate();
+  });
+
+  it('refuses a client past its sockets on the event with 429, before the upgrade', async () => {
+    const { app, events } = setup();
+    open.push(app);
+    const base = await listen(app);
+    const me = { 'x-client-ip': '203.0.113.7' };
+    const tabs = [await connect(base, channel(), me), await connect(base, channel(), me)];
+    await expect(connect(base, channel(), me)).rejects.toThrow(/429/);
+    // Another client, and the same client on another event, still get in.
+    const other = await connect(base, channel(), { 'x-client-ip': '203.0.113.8' });
+    const elsewhere = await connect(base, channel('e0000000-0000-4000-8000-000000000003'), me);
+    expect(events!.connections).toBe(4);
+    tabs[0]!.ws.close();
+    await tabs[0]!.closed;
+    await vi.waitFor(() => expect(events!.connections).toBe(3));
+    const again = await connect(base, channel(), me);
+    for (const c of [tabs[1]!, other, elsewhere, again]) c.ws.terminate();
+  });
+
+  it('refuses what is not an event id, and answers 404 where channels are off', async () => {
+    const on = setup();
+    const off = setup(5, false);
+    open.push(on.app, off.app);
+    await expect(connect(await listen(on.app), '/v1/notifications/events/nope/ws')).rejects.toThrow(/400/);
+    await expect(connect(await listen(off.app), channel())).rejects.toThrow(/404/);
+  });
+
+  it('refuses new channels while draining', async () => {
+    const { app, startDraining } = setup();
+    open.push(app);
+    const base = await listen(app);
+    startDraining();
+    await expect(connect(base, channel())).rejects.toThrow(/503/);
   });
 });
 

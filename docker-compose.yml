@@ -252,7 +252,7 @@ services:
       # The WebSocket upgrade is public at the sidecar: browsers cannot send
       # Authorization on it, so the single-use ticket is the credential and
       # the notifier checks it before upgrading.
-      SIDECAR_POLICY: "POST /v1/notifications/ws-ticket=role:buyer;GET /v1/notifications/ws=public;GET /v1/notifications=role:buyer"
+      SIDECAR_POLICY: "POST /v1/notifications/ws-ticket=role:buyer;GET /v1/notifications/ws=public;GET /v1/notifications/events=public;GET /v1/notifications=role:buyer"
       SIDECAR_DRAIN_DELAY: 1s
     depends_on:
       notifier: { condition: service_healthy }
