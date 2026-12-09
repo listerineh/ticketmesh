@@ -205,6 +205,11 @@ Only numbers produced by a command in this repo go here, with date, machine and 
 - 2026-11-29: the inventory contract test caught a real consumer bug before it shipped: `DecodeEventPublished` accepted `currency: "usd"`, which the schema forbids. It now validates currency, slug, content type and timestamps.
 - 2026-11-29: OSV reported `golang.org/x/crypto` v0.57.0 (GO-2026-5932) and `github.com/klauspost/compress` v1.20.0 (GO-2026-6865, via nats.go) in inventory. After bumping to v0.59.0 and v1.20.2 (and `x/net` to v0.62.0), all 37 modules in `inventory/go.mod` have no known vulnerabilities in OSV.
 
+- 2026-12-08, darwin/arm64, Docker Desktop, TicketStudio's task f3: **an event's public live channel**, `GET /v1/notifications/events/{eventId}/ws`, through gateway → notifier sidecar → notifier.
+  - `TestLiveAvailabilityThroughTheGateway` passes: an upgrade with no token and no ticket gets 101; a hold reaches the socket numbered C2's `seq` + 1, **2.7 ms after the hold answered**, and its release + 2; a 5th channel from one client on one event is 429, an id that is not a UUID 400, both before the upgrade.
+  - The first `make e2e` failed with 404: the notifier container still ran the previous image after `up --build`. `docker compose up -d --build --force-recreate` fixed it; the code was not at fault.
+  - `make load-live` (k6 1.8.2): **500 anonymous sockets** on one event for 60 s while one buyer held and released a seat 10 times a second (300 changes). All thresholds passed: **150,000 of 150,000 changes received, 0 gaps in `seq`**, 501 sockets opened. Hold or release sent → change on a socket: **p50 9 ms, p95 18 ms, p99 23 ms, max 48 ms**. Upgrades took p95 258 ms while all 500 opened at once; holds and releases p99 15.2 ms, 0 failed of 307 requests.
+
 - 2026-12-08, darwin/arm64, Docker Desktop, TicketStudio's task f2: **inventory numbers each change to an event's seats and zones** (`event_inventory.availability_seq`, bumped as each transaction's last statement) and publishes it after commit on core NATS (`inventory.availability.changed` v1).
   - `make test-inventory-it` (Postgres 17.6, NATS 2.15.2, `-race`): every inventory package passes, including 20 concurrent holds on one event → **seq 1 to 20, once each**, a refused hold taking no number; hold, release, confirm and sweep each passing on exactly what they changed; C2's state equal to the changes applied up to its `seq`.
   - `make load`, same script and laptop as phase 8c, **every hold on one event** (the worst case: they all take the same counter row at commit). All thresholds passed; flash sale 100 created, 400 conflicts, 0 other; 0 failed of 109,485 requests (558 a second).
@@ -216,6 +221,4 @@ Only numbers produced by a command in this repo go here, with date, machine and 
 
 | Metric | Command | Phase |
 |---|---|---|
-| Live channel end to end: anonymous upgrade through the gateway; a hold, then its release, arrive numbered C2's seq + 1 and + 2, the hold in under 1 s; a 5th channel from one client on one event is 429 | `make e2e` (`TestLiveAvailabilityThroughTheGateway`) | TicketStudio f3 |
-| 500 anonymous sockets on one event, 300 changes at 10 a second: every page sees all of them in order (0 gaps), delivery p99 < 1 s | `make load-live` | TicketStudio f3 |
 | Terraform: the `inventory` topic, the notifier's push subscription, inventory as its only publisher | `make tf-check` | TicketStudio f3 |
