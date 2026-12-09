@@ -22,6 +22,7 @@ A distributed ticketing backend for flash sales: many buyers compete for the sam
    3. If the money arrived but the hold was lost, orders asks payments for a refund.
 6. Payment succeeds → seats are sold, a ticket is issued, and the buyer is notified in real time over WebSocket.
 7. The hold expires or payment fails → the seats go back to the pool and the order is cancelled.
+8. Every page open on an event sees each hold, release and sale as it happens (C3). Inventory numbers each change to the event's seats and zones, and the notifier sends it on the event's public channel. A page that misses a change reads the availability again.
 
 ## Non-functional requirements
 

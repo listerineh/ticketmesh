@@ -15,7 +15,16 @@ A distributed ticketing backend for **flash sales**: thousands of buyers compete
 
 It is a learning and portfolio project, built from scratch one thin vertical slice at a time. The gateway, the auth service and sidecar, events and sagas, and the observability pipeline are all built here, without frameworks that hide how they work. Every phase runs end to end in Docker Compose and ships with tests against real dependencies.
 
-> **Status:** phases 0–8 of 10 are done: gateway, catalog, observability, auth, the first asynchronous flow over NATS JetStream, seat holds with a tested no-oversell guarantee, idempotent orders over gRPC with service identity, a payment saga with compensations, live notifications over WebSocket, and a gateway with rate limiting, circuit breakers and deadlines, load-tested with k6. Next: Terraform for GCP. See the [roadmap](#roadmap).
+> **Status:** phases 0–9 are done. The stack has:
+> - a gateway with rate limiting, circuit breakers and deadlines;
+> - the catalog, auth, and observability;
+> - asynchronous flows over NATS JetStream;
+> - seat holds with a tested no-oversell guarantee;
+> - idempotent orders over gRPC with service identity, and a payment saga with compensations;
+> - live notifications over WebSocket, load-tested with k6;
+> - Terraform for GCP, tested on mock providers but not yet applied.
+>
+> In progress: phase 12, venues and mixed inventory, built together with [TicketStudio](https://github.com/listerineh/ticketstudio). Done so far: standing zones, purchase limits, orders from a hold, the buyer's order list, and a public live channel per event that updates every open seat map. Next on GCP: phase 10, the first apply. See the [roadmap](#roadmap).
 
 ## Architecture
 
@@ -591,7 +600,7 @@ docs/         spec, architecture, plan, ADRs, verified facts
 | 9 | GCP in Terraform: Cloud Run to zero, Pub/Sub push, Postgres on the free VM, Firestore; `terraform test` in CI | ✅ written and tested on mocks |
 | 10 | First apply: image build in CI (Workload Identity Federation), `plan` in CI, a Pub/Sub emulator e2e, telemetry on GCP | 🚧 next |
 | 11 | Accounts and roles: buyer, business, admin; business accounts created by an admin; email verification; refresh tokens | 🗓 planned |
-| 12 | Venues and mixed inventory: a reusable venue library, seated blocks and standing zones, purchase limits chosen per event (up to N per order, or one per account; enforced at the hold), live seat changes | 🚧 in progress: layout v2, event by slug, seat availability, the buyer's active holds, orders from a hold, standing places in holds and orders, purchase limits at the hold |
+| 12 | Venues and mixed inventory: a reusable venue library, seated blocks and standing zones, purchase limits chosen per event (up to N per order, or one per account; enforced at the hold), live seat changes | 🚧 in progress: layout v2, event by slug, seat availability, the buyer's active holds, orders from a hold, standing places in holds and orders, purchase limits at the hold, the buyer's order list, live seat changes on a public channel per event |
 | 13 | Event lifecycle and admin controls: unpublish to draft, cancel with refunds, audit log | 🗓 planned |
 | 14 | Discovery: by city and by distance, public event data cached at the edge | 🗓 planned |
 | 15 | Referrals and discounts, fixed or percentage, free tickets included (new `promotions` service) | 🗓 planned |

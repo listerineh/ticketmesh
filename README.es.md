@@ -15,7 +15,16 @@ Backend distribuido de venta de entradas para **flash sales**: miles de comprado
 
 Es un proyecto de aprendizaje y portfolio, construido desde cero en slices verticales delgados. El gateway, el servicio de auth y su sidecar, los eventos y las sagas y el pipeline de observabilidad se construyen aquí, sin frameworks que escondan cómo funcionan. Cada fase corre de punta a punta en Docker Compose y trae tests contra dependencias reales.
 
-> **Estado:** fases 0 a 8 de 10 listas: gateway, catálogo, observabilidad, auth, el primer flujo asíncrono sobre NATS JetStream, holds de asientos con la no sobreventa probada por tests, órdenes idempotentes por gRPC con identidad de servicio, una saga de pagos con compensaciones, notificaciones en vivo por WebSocket y un gateway con rate limiting, circuit breakers y deadlines, probado con k6. Lo siguiente: Terraform para GCP. Ver el [roadmap](#roadmap).
+> **Estado:** las fases 0 a 9 están listas. El stack tiene:
+> - un gateway con rate limiting, circuit breakers y deadlines;
+> - el catálogo, auth y observabilidad;
+> - flujos asíncronos sobre NATS JetStream;
+> - holds de asientos con la no sobreventa probada por tests;
+> - órdenes idempotentes por gRPC con identidad de servicio, y una saga de pagos con compensaciones;
+> - notificaciones en vivo por WebSocket, probadas con k6;
+> - Terraform para GCP, probado con providers mock pero todavía sin aplicar.
+>
+> En curso: la fase 12, venues e inventario mixto, construida junto con [TicketStudio](https://github.com/listerineh/ticketstudio). Ya están: zonas de pie, límites de compra, órdenes desde un hold, la lista de órdenes del comprador y un canal público en vivo por evento que actualiza todos los mapas de asientos abiertos. Lo siguiente en GCP: la fase 10, el primer apply. Ver el [roadmap](#roadmap).
 
 ## Arquitectura
 
@@ -591,7 +600,7 @@ docs/         spec, arquitectura, plan, ADRs, hechos verificados
 | 9 | GCP en Terraform: Cloud Run a cero, push de Pub/Sub, Postgres en la VM gratis, Firestore; `terraform test` en CI | ✅ escrito y probado con mocks |
 | 10 | Primer apply: build de imágenes en CI (Workload Identity Federation), `plan` en CI, un e2e con el emulador de Pub/Sub, telemetría en GCP | 🚧 siguiente |
 | 11 | Cuentas y roles: comprador, negocio, admin; cuentas de negocio creadas por un admin; verificación de email; refresh tokens | 🗓 planificada |
-| 12 | Venues e inventario mixto: una biblioteca de venues reutilizables, bloques con asientos y zonas de pie, límites de compra elegidos por evento (hasta N por orden, o uno por cuenta; aplicados en la reserva), cambios de asientos en vivo | 🚧 en curso: layout v2, evento por slug, disponibilidad por asiento, holds activos del comprador, órdenes desde un hold, lugares de pie en los holds y las órdenes, límites de compra en el hold |
+| 12 | Venues e inventario mixto: una biblioteca de venues reutilizables, bloques con asientos y zonas de pie, límites de compra elegidos por evento (hasta N por orden, o uno por cuenta; aplicados en la reserva), cambios de asientos en vivo | 🚧 en curso: layout v2, evento por slug, disponibilidad por asiento, holds activos del comprador, órdenes desde un hold, lugares de pie en los holds y las órdenes, límites de compra en el hold, la lista de órdenes del comprador, cambios de asientos en vivo por un canal público por evento |
 | 13 | Ciclo de vida del evento y controles de admin: volver a borrador, cancelar con reembolsos, registro de auditoría | 🗓 planificada |
 | 14 | Descubrimiento: por ciudad y por distancia, datos públicos del evento cacheados en el borde | 🗓 planificada |
 | 15 | Referidos y descuentos, fijos o porcentuales, incluidas entradas gratis (servicio nuevo `promotions`) | 🗓 planificada |
