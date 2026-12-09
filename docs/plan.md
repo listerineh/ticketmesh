@@ -31,6 +31,7 @@ Each phase is a thin vertical slice: it runs end to end in `docker compose`, has
 - **g1, here:** `docs/architecture.md` in C4 with Mermaid: L1 system context, L2 containers (every Compose service and Cloud Run service once, each arrow with its protocol), L3 for orders (the saga) and the notifier, and a dynamic view hold → order → payment → paid on the socket.
 - **g4, here:** `contracts/http/` holds JSON Schemas for the HTTP and WebSocket API TicketStudio calls (C1–C7, C3's channel messages, the error body), exported from TicketStudio's zod schemas. catalog, inventory, orders and the notifier validate their responses against them in integration tests, the Go e2e validates every response through the gateway, and the event rules on versions apply (a new optional field edits v1; anything else is v2 beside v1).
 - TicketStudio does its side: its own C4 (g2) and the export plus its mock tested against the same files (g3).
+- **Every checkpoint, in both repos (owner, 2026-12-08):** besides its checks, improve the READMEs (en and es) and all the docs (architecture, spec, plan, ADRs, contracts, verified-facts), not only the lines the work touched.
 - Defaults proposed, waiting for the owner's approval: Mermaid C4 (a flowchart in C4 notation where it renders badly), consumer-driven JSON Schema rather than Pact (no broker, no new dependency: ajv, `jsonschema` and `santhosh-tekuri/jsonschema` are already used here).
 
 ## Phase 1 in detail (historical: how the first slice was planned)
