@@ -1,0 +1,16 @@
+flowchart LR
+    cat["<b>catalog</b>"]
+    inv["<b>inventory</b>"]
+    ord["<b>orders</b>"]
+    pay["<b>payments</b>"]
+    notif["<b>notifier</b>"]
+    nats{{"<b>nats</b><br/><sub>[Container: NATS JetStream]<br/>streams CATALOG, ORDERS,<br/>PAYMENTS, DLQ</sub>"}}
+
+    cat -.->|outbox: catalog.event.published| nats
+    ord -.->|outbox: orders.order.*,<br/>orders.refund.requested| nats
+    pay -.->|outbox: payments.payment.*| nats
+    inv -.->|core: inventory.availability.changed| nats
+    nats -.->|catalog.event.published| inv
+    nats -.->|payments.payment.*| ord
+    nats -.->|orders.order.placed,<br/>orders.refund.requested| pay
+    nats -.->|orders.order.paid, cancelled,<br/>expired, refunded;<br/>core: inventory.availability.changed| notif

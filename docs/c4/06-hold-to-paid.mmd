@@ -1,0 +1,38 @@
+sequenceDiagram
+    autonumber
+    actor B as Buyer's browser
+    participant S as TicketStudio BFF
+    participant G as gateway
+    participant I as inventory<br/>(via its sidecar)
+    participant O as orders<br/>(via its sidecar)
+    participant N as nats
+    participant P as payments
+    participant W as notifier<br/>(via its sidecar)
+
+    B->>S: Hold 2 (form action)
+    S->>G: POST /v1/inventory/holds, HTTPS
+    G->>I: HTTP, buyer token checked by the sidecar
+    I-->>N: core: inventory.availability.changed
+    I->>G: 201 hold, expiresAt
+    G->>S: 201
+    B->>S: Pay with the sample card
+    S->>G: POST /v1/orders {holdId, paymentToken}, Idempotency-Key
+    G->>O: HTTP
+    O->>I: gRPC GetHold, service token
+    O-->>N: outbox: orders.order.placed
+    O->>S: 201 awaiting_payment
+    S->>B: the order page
+    B->>S: POST /orders/ws-ticket
+    S->>G: POST /v1/notifications/ws-ticket
+    G->>W: HTTP
+    W->>B: single-use ticket, through the BFF
+    B->>G: GET /v1/notifications/ws?ticket=…, WebSocket
+    G->>W: upgrade, ticket redeemed once
+    N-->>P: orders.order.placed
+    P-->>N: outbox: payments.payment.succeeded
+    N-->>O: payments.payment.succeeded
+    O->>I: gRPC ConfirmHold
+    I-->>N: core: inventory.availability.changed
+    O-->>N: outbox: orders.order.paid
+    N-->>W: orders.order.paid
+    W->>B: {type: paid}, WebSocket

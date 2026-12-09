@@ -1,0 +1,30 @@
+flowchart LR
+    sc["<b>notifier-sidecar</b><br/><sub>[Container]</sub>"]
+    subgraph notifier["notifier [Container: Node 22, Fastify]"]
+        app["<b>app</b><br/><sub>[Component]<br/>POST /v1/notifications/ws-ticket,<br/>GET /v1/notifications, GET …/ws,<br/>GET …/events/{eventId}/ws</sub>"]
+        store["<b>store</b><br/><sub>[Component]<br/>notifications once per event id;<br/>single-use tickets</sub>"]
+        hub["<b>hub</b><br/><sub>[Component]<br/>buyer sockets on this instance</sub>"]
+        ehub["<b>event hub</b><br/><sub>[Component]<br/>event sockets on this instance;<br/>4 per address and event, 10,000 in all</sub>"]
+        consumer["<b>consumer</b><br/><sub>[Component]<br/>JetStream orders.order.paid, cancelled,<br/>expired, refunded; inbox, DLQ</sub>"]
+        server["<b>server</b><br/><sub>[Component]<br/>core NATS subscriptions,<br/>drain on SIGTERM</sub>"]
+        push["<b>pubsub</b><br/><sub>[Component]<br/>GCP: /internal/pubsub/*</sub>"]
+        events["<b>events</b><br/><sub>[Component]<br/>zod readers of the contracts</sub>"]
+    end
+    gw["<b>gateway</b><br/><sub>[Container]</sub>"]
+    mongo[("<b>mongo</b><br/><sub>[MongoDB API]</sub>")]
+    nats{{"<b>nats</b><br/><sub>[Container]</sub>"}}
+
+    gw -->|HTTP, WebSocket, X-Client-Ip| sc
+    sc -->|HTTP, WebSocket| app
+    sc -->|HTTP, google rule| push
+    app --> store
+    app --> hub & ehub
+    store -->|MongoDB wire| mongo
+    nats -.->|orders.order.*| consumer
+    consumer --> events
+    consumer --> store
+    consumer -.->|core: notifier.live.buyer| nats
+    nats -.->|core: notifier.live.*,<br/>inventory.availability.changed| server
+    server --> hub & ehub
+    push --> events
+    push --> store & hub & ehub

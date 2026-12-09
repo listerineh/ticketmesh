@@ -1,0 +1,45 @@
+flowchart TB
+    studio["<b>TicketStudio BFF</b><br/><sub>[Software system]</sub>"]
+    browser(["<b>Browser</b><br/><sub>[Person: buyer]</sub>"])
+
+    subgraph tm["ticketmesh [Software system]"]
+        gw["<b>gateway</b><br/><sub>[Container: Go]<br/>routing, rate limit, breakers,<br/>deadlines, X-Client-Ip</sub>"]
+        subgraph pc["catalog pod"]
+            catsc["<b>catalog-sidecar</b><br/><sub>[Container: Go]</sub>"] --> cat["<b>catalog</b><br/><sub>[Container: Node, Fastify]<br/>venues, events, layouts</sub>"]
+        end
+        subgraph pi["inventory pod"]
+            invsc["<b>inventory-sidecar</b><br/><sub>[Container: Go]<br/>HTTP :4000, gRPC :4001</sub>"] --> inv["<b>inventory</b><br/><sub>[Container: Go]<br/>seats, zones, holds</sub>"]
+        end
+        subgraph po["orders pod"]
+            ordsc["<b>orders-sidecar</b><br/><sub>[Container: Go]</sub>"] --> ord["<b>orders</b><br/><sub>[Container: Python, FastAPI]<br/>orders, the saga</sub>"]
+        end
+        subgraph pn["notifier pod"]
+            notsc["<b>notifier-sidecar</b><br/><sub>[Container: Go]</sub>"] --> notif["<b>notifier</b><br/><sub>[Container: Node, Fastify]<br/>notifications, sockets</sub>"]
+        end
+        auth["<b>auth</b><br/><sub>[Container: Go]<br/>users, RS256 tokens, JWKS</sub>"]
+        keygen["<b>auth-keygen</b><br/><sub>[Container: Go, one-shot]<br/>first signing key</sub>"]
+        pay["<b>payments</b><br/><sub>[Container: Python]<br/>charges, refunds;<br/>events only, no HTTP API</sub>"]
+        authdb[("<b>auth-db</b><br/><sub>[Postgres]</sub>")]
+        invdb[("<b>inventory-db</b><br/><sub>[Postgres]</sub>")]
+        orddb[("<b>orders-db</b><br/><sub>[Postgres]</sub>")]
+        paydb[("<b>payments-db</b><br/><sub>[Postgres]</sub>")]
+        mongo[("<b>mongo</b><br/><sub>[MongoDB 8]</sub>")]
+        subgraph obs["telemetry"]
+            otel["<b>otel-collector</b><br/><sub>[Container]</sub>"] --> jaeger["<b>jaeger</b><br/><sub>[traces]</sub>"]
+            otel --> prom["<b>prometheus</b><br/><sub>[metrics]</sub>"]
+            grafana["<b>grafana</b><br/><sub>[dashboards]</sub>"] --> prom & jaeger
+        end
+    end
+
+    studio -->|HTTPS, JSON, bearer token| gw
+    browser -->|WebSocket| gw
+    gw -->|HTTP| auth
+    gw -->|HTTP, WebSocket| catsc & invsc & ordsc & notsc
+    ord -->|gRPC h2c, service token| invsc
+    ord -.->|HTTP, client_credentials| auth
+    keygen -.->|key volume| auth
+    auth -->|SQL| authdb
+    inv -->|SQL| invdb
+    ord -->|SQL| orddb
+    pay -->|SQL| paydb
+    cat & notif -->|MongoDB wire| mongo

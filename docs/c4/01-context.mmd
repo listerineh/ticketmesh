@@ -1,0 +1,20 @@
+C4Context
+  title ticketmesh: system context
+
+  Person(buyer, "Buyer", "Browses events, holds seats and standing places, pays, follows the order")
+  Person(organizer, "Organizer", "Creates venues and events, publishes them")
+  Person(admin, "Admin", "Planned: business accounts, unpublish and cancel (phases 11, 13)")
+  System_Ext(studio, "TicketStudio", "SvelteKit storefront and studio; its server is the BFF that holds the session")
+  System(tm, "ticketmesh", "Catalog, seat and zone inventory, orders, the payment saga, notifications")
+  System_Ext(psp, "Payment provider", "Simulated inside payments today, chosen by paymentToken; a real one in phase 17")
+  Person(operator, "Operator", "Runs the stack, reads traces and metrics, plans Terraform")
+
+  Rel(buyer, studio, "Uses", "HTTPS")
+  Rel(organizer, studio, "Uses", "HTTPS")
+  Rel(admin, studio, "Will use", "HTTPS")
+  Rel(studio, tm, "Calls the API with the user's token", "HTTPS, JSON")
+  Rel(buyer, tm, "Order status, an event's live seat map", "WebSocket")
+  Rel(tm, psp, "Charges and refunds", "in process")
+  Rel(operator, tm, "Runs and observes", "Compose, Grafana, Jaeger")
+
+  UpdateLayoutConfig($c4ShapeInRow="3", $c4BoundaryInRow="1")

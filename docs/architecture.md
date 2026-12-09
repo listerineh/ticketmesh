@@ -4,6 +4,19 @@
 
 The views follow the [C4 model](https://c4model.com/): system context (level 1), containers (level 2), components of the two services with the most moving parts (level 3), and one dynamic view. The frontend draws its own side in [TicketStudio's architecture](https://github.com/listerineh/ticketstudio/blob/main/docs/architecture.md).
 
+Each view is also exported to [`docs/c4/`](c4/) as SVG and PNG, beside its Mermaid source (`.mmd`), for slides and documents:
+
+| View | Source | SVG | PNG |
+|---|---|---|---|
+| Level 1: system context | [mmd](c4/01-context.mmd) | [svg](c4/01-context.svg) | [png](c4/01-context.png) |
+| Level 2: calls and data | [mmd](c4/02-containers-calls-and-data.mmd) | [svg](c4/02-containers-calls-and-data.svg) | [png](c4/02-containers-calls-and-data.png) |
+| Level 2: events | [mmd](c4/03-containers-events.mmd) | [svg](c4/03-containers-events.svg) | [png](c4/03-containers-events.png) |
+| Level 3: orders | [mmd](c4/04-orders-components.mmd) | [svg](c4/04-orders-components.svg) | [png](c4/04-orders-components.png) |
+| Level 3: notifier | [mmd](c4/05-notifier-components.mmd) | [svg](c4/05-notifier-components.svg) | [png](c4/05-notifier-components.png) |
+| Dynamic: hold → paid | [mmd](c4/06-hold-to-paid.mmd) | [svg](c4/06-hold-to-paid.svg) | [png](c4/06-hold-to-paid.png) |
+
+The exports were rendered with Mermaid 11 on 2026-12-09. The diagrams in this file are the source of truth, so an edit to one must also update its `.mmd` and be exported again (for example with `npx @mermaid-js/mermaid-cli -i docs/c4/<view>.mmd -o docs/c4/<view>.svg`).
+
 In every view, a solid arrow is a call the caller waits for, and a dotted arrow is asynchronous or in the background: an event, a token fetch, a JWKS refresh. Each arrow names its protocol.
 
 ### Level 1: system context

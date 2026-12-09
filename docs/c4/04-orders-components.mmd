@@ -1,0 +1,33 @@
+flowchart LR
+    sc["<b>orders-sidecar</b><br/><sub>[Container]</sub>"]
+    subgraph orders["orders [Container: Python 3.12, FastAPI]"]
+        api["<b>api</b><br/><sub>[Component]<br/>POST and GET /v1/orders,<br/>GET /v1/orders/{id}; trusts X-User-Id</sub>"]
+        service["<b>service</b><br/><sub>[Component]<br/>placement: claim the Idempotency-Key,<br/>hold over gRPC, write order and outbox</sub>"]
+        saga["<b>saga</b><br/><sub>[Component]<br/>paid, cancelled, refunding, refunded;<br/>the expiry sweeper</sub>"]
+        invc["<b>inventory client</b><br/><sub>[Component]<br/>Hold, Confirm, Release, Get;<br/>deadline-sized timeouts</sub>"]
+        tokens["<b>tokens</b><br/><sub>[Component]<br/>client_credentials, refreshed early</sub>"]
+        consumer["<b>consumer</b><br/><sub>[Component]<br/>JetStream payments.payment.*,<br/>inbox, DLQ</sub>"]
+        push["<b>pubsub</b><br/><sub>[Component]<br/>GCP: /internal/pubsub/*, /internal/tick</sub>"]
+        outbox["<b>outbox relay</b><br/><sub>[Component]<br/>rows to JetStream, Nats-Msg-Id</sub>"]
+        models["<b>models</b><br/><sub>[Component]<br/>SQLAlchemy 2; schema by Alembic</sub>"]
+    end
+    invsc["<b>inventory-sidecar</b><br/><sub>[Container]</sub>"]
+    auth["<b>auth</b><br/><sub>[Container]</sub>"]
+    db[("<b>orders-db</b><br/><sub>[Postgres]</sub>")]
+    nats{{"<b>nats</b><br/><sub>[Container]</sub>"}}
+
+    sc -->|HTTP| api
+    sc -->|HTTP, google rule| push
+    api --> service
+    service --> invc
+    saga --> invc
+    invc -->|gRPC h2c| invsc
+    invc --> tokens
+    tokens -.->|HTTP| auth
+    consumer --> saga
+    push --> saga
+    nats -.->|payments.payment.*| consumer
+    service & saga --> models
+    models -->|SQL| db
+    outbox -->|SQL: unpublished rows| db
+    outbox -.->|orders.order.*, orders.refund.requested| nats
