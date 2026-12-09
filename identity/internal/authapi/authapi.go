@@ -4,6 +4,7 @@ package authapi
 
 import (
 	"context"
+	"crypto/rsa"
 	"errors"
 	"log/slog"
 	"mime"
@@ -23,6 +24,7 @@ type Users interface {
 	Create(ctx context.Context, email, hash string, roles []string) (string, error)
 	ByEmail(ctx context.Context, email string) (store.User, error)
 	ClientByID(ctx context.Context, id string) (store.Client, error)
+	CreateBusiness(ctx context.Context, name, email, hash string) (store.Business, error)
 	Ping(ctx context.Context) error
 }
 
@@ -30,6 +32,7 @@ type Users interface {
 type Keys interface {
 	Signer() token.SigningKey
 	JWKS() token.JWKS
+	Lookup(kid string) (*rsa.PublicKey, bool)
 }
 
 // Config of the API.
@@ -57,6 +60,7 @@ func New(users Users, keys Keys, cfg Config) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/auth/register", a.register)
 	mux.HandleFunc("POST /v1/auth/token", a.token)
+	mux.HandleFunc("POST /v1/admin/businesses", a.createBusiness)
 	mux.HandleFunc("GET /.well-known/jwks.json", a.jwks)
 	mux.HandleFunc("GET /.well-known/openid-configuration", a.discovery)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -154,14 +158,15 @@ func (a *api) token(w http.ResponseWriter, r *http.Request) {
 	now := a.cfg.Now()
 	signer := a.keys.Signer()
 	raw, err := token.Sign(signer.Key, signer.Kid, token.Claims{
-		Issuer:    a.cfg.Issuer,
-		Subject:   u.ID,
-		Audience:  token.Audience{a.cfg.Audience},
-		IssuedAt:  now.Unix(),
-		NotBefore: now.Unix(),
-		ExpiresAt: now.Add(a.cfg.TokenTTL).Unix(),
-		ID:        token.NewID(),
-		Roles:     u.Roles,
+		Issuer:     a.cfg.Issuer,
+		Subject:    u.ID,
+		Audience:   token.Audience{a.cfg.Audience},
+		IssuedAt:   now.Unix(),
+		NotBefore:  now.Unix(),
+		ExpiresAt:  now.Add(a.cfg.TokenTTL).Unix(),
+		ID:         token.NewID(),
+		Roles:      u.Roles,
+		BusinessID: u.BusinessID,
 	})
 	if err != nil {
 		a.internal(w, r, err)
@@ -243,6 +248,83 @@ func (a *api) clientCredentials(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"access_token": raw, "token_type": "Bearer", "expires_in": int(ttl.Seconds())})
 }
 
+type businessInput struct {
+	Name   string      `json:"name"`
+	Member credentials `json:"member"`
+}
+
+// createBusiness is C8: an admin creates a business and its first member, who
+// logs in with role business and a business_id claim (ADR 0010). Auth has no
+// sidecar, so it checks the bearer token itself, with its own keys.
+func (a *api) createBusiness(w http.ResponseWriter, r *http.Request) {
+	claims, ok := a.bearer(w, r)
+	if !ok {
+		return
+	}
+	if !claims.HasRole("admin") {
+		httpx.WriteError(w, r, http.StatusForbidden, "insufficient_role", "admin only")
+		return
+	}
+	var in businessInput
+	if err := httpx.DecodeJSON(w, r, maxBody, &in); err != nil {
+		httpx.WriteError(w, r, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	in.Name = strings.TrimSpace(in.Name)
+	if n := len([]rune(in.Name)); n < 1 || n > 120 {
+		httpx.WriteError(w, r, http.StatusBadRequest, "validation_failed", "name: must be 1 to 120 characters")
+		return
+	}
+	if field, msg := in.Member.validate(); field != "" {
+		httpx.WriteError(w, r, http.StatusBadRequest, "validation_failed", "member."+field+": "+msg)
+		return
+	}
+	hash, err := password.Hash(in.Member.Password, a.cfg.Hashing)
+	if err != nil {
+		a.internal(w, r, err)
+		return
+	}
+	b, err := a.users.CreateBusiness(r.Context(), in.Name, in.Member.Email, hash)
+	if errors.Is(err, store.ErrEmailTaken) {
+		httpx.WriteError(w, r, http.StatusConflict, "email_taken", "email already registered")
+		return
+	}
+	if err != nil {
+		a.internal(w, r, err)
+		return
+	}
+	a.cfg.Logger.InfoContext(r.Context(), "business created", "business_id", b.ID, "admin", claims.Subject)
+	httpx.WriteJSON(w, http.StatusCreated, map[string]any{
+		"id":     b.ID,
+		"name":   b.Name,
+		"member": map[string]string{"id": b.MemberID, "email": in.Member.Email},
+	})
+}
+
+// bearer verifies the request's access token, as a sidecar would; on failure it
+// has already answered 401.
+func (a *api) bearer(w http.ResponseWriter, r *http.Request) (token.Claims, bool) {
+	raw, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !found || raw == "" {
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		httpx.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "missing bearer token")
+		return token.Claims{}, false
+	}
+	claims, err := token.Verifier{
+		Keys: a.keys.Lookup, Issuer: a.cfg.Issuer, Audience: a.cfg.Audience,
+		Leeway: 30 * time.Second, Now: a.cfg.Now,
+	}.Verify(raw)
+	if err != nil {
+		if !errors.Is(err, token.ErrExpired) {
+			a.cfg.Logger.WarnContext(r.Context(), "token rejected", "err", err, "path", r.URL.Path)
+		}
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		httpx.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "invalid token")
+		return token.Claims{}, false
+	}
+	return claims, true
+}
+
 func (a *api) jwks(w http.ResponseWriter, _ *http.Request) {
 	// Short cache: verifiers pick up a rotated key within minutes.
 	w.Header().Set("Cache-Control", "public, max-age=300")
@@ -263,7 +345,7 @@ func (a *api) discovery(w http.ResponseWriter, _ *http.Request) {
 		"grant_types_supported":                 []string{"client_credentials"},
 		"token_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post"},
 		"subject_types_supported":               []string{"public"},
-		"claims_supported":                      []string{"iss", "sub", "aud", "exp", "nbf", "iat", "jti", "roles"},
+		"claims_supported":                      []string{"iss", "sub", "aud", "exp", "nbf", "iat", "jti", "roles", "business_id"},
 	})
 }
 

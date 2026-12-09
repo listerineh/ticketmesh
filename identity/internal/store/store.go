@@ -30,6 +30,8 @@ type User struct {
 	Email        string
 	PasswordHash string
 	Roles        []string
+	// BusinessID is the business the user is a member of; empty for others (ADR 0010).
+	BusinessID string
 }
 
 // Store is the Postgres-backed user store.
@@ -109,8 +111,10 @@ func (s *Store) Create(ctx context.Context, email, hash string, roles []string) 
 func (s *Store) ByEmail(ctx context.Context, email string) (User, error) {
 	var u User
 	err := s.pool.QueryRow(ctx,
-		`SELECT id::text, email, password_hash, roles FROM users WHERE lower(email) = lower($1)`, email).
-		Scan(&u.ID, &u.Email, &u.PasswordHash, &u.Roles)
+		`SELECT u.id::text, u.email, u.password_hash, u.roles, coalesce(m.business_id::text, '')
+		   FROM users u LEFT JOIN business_members m ON m.user_id = u.id
+		  WHERE lower(u.email) = lower($1)`, email).
+		Scan(&u.ID, &u.Email, &u.PasswordHash, &u.Roles, &u.BusinessID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
@@ -167,4 +171,39 @@ func (s *Store) UpsertClient(ctx context.Context, id, hash string, roles []strin
 		`INSERT INTO clients (id, secret_hash, roles) VALUES ($1, $2, $3)
 		 ON CONFLICT (id) DO UPDATE SET secret_hash = EXCLUDED.secret_hash, roles = EXCLUDED.roles`, id, hash, roles)
 	return err
+}
+
+// Business is a business account with its first member (C8).
+type Business struct {
+	ID       string
+	Name     string
+	MemberID string
+}
+
+// CreateBusiness creates a business and its first member, an account with the
+// business role, in one transaction. ErrEmailTaken leaves nothing behind.
+func (s *Store) CreateBusiness(ctx context.Context, name, email, hash string) (Business, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Business{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	b := Business{Name: name}
+	err = tx.QueryRow(ctx,
+		`INSERT INTO users (email, password_hash, roles) VALUES ($1, $2, '{business}') RETURNING id::text`,
+		email, hash).Scan(&b.MemberID)
+	if isUniqueViolation(err) {
+		return Business{}, ErrEmailTaken
+	}
+	if err != nil {
+		return Business{}, err
+	}
+	if err := tx.QueryRow(ctx, `INSERT INTO businesses (name) VALUES ($1) RETURNING id::text`, name).Scan(&b.ID); err != nil {
+		return Business{}, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO business_members (user_id, business_id) VALUES ($1, $2)`, b.MemberID, b.ID); err != nil {
+		return Business{}, err
+	}
+	return b, tx.Commit(ctx)
 }

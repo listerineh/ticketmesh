@@ -544,6 +544,15 @@ curl -si localhost:8080/v1/events -H "Authorization: Bearer $TOKEN" -H 'Content-
   "seatMap":{"sections":[{"id":"platea","name":"Platea","priceCents":5000,"rows":[{"label":"A","seats":20}]}]}}'
 ```
 
+Crea un negocio como el admin local; su miembro entra luego con el rol `business` y el claim `business_id`:
+
+```bash
+ADMIN=$(curl -s localhost:8080/v1/auth/token \
+  -d '{"email":"admin@ticketmesh.test","password":"local-admin-password"}' | jq -r .access_token)
+curl -s localhost:8080/v1/admin/businesses -H "Authorization: Bearer $ADMIN" -d '{
+  "name":"Demo productions","member":{"email":"owner@ticketmesh.test","password":"a-long-member-password"}}' | jq
+```
+
 Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus** está en <http://localhost:9090> y **Grafana** en <http://localhost:3000>, con dos dashboards en la carpeta *ticketmesh*: *Services* (tasa, errores y latencia por servicio y ruta, trazas recientes) y *Saga and events* (ack, retry y poison de cada consumidor). Todas las UIs escuchan solo en `127.0.0.1`. [docs/observability.md](docs/observability.md) explica cómo leerlos, y trae consultas PromQL listas para pegar y cómo ir del `X-Trace-Id` de una petición a su traza.
 
 ### Targets de make
@@ -600,7 +609,7 @@ docs/         spec, arquitectura, plan, ADRs, hechos verificados
 | 8 | Notifier (WebSocket), rate limiting, circuit breaker, deadlines, pruebas de carga | ✅ |
 | 9 | GCP en Terraform: Cloud Run a cero, push de Pub/Sub, Postgres en la VM gratis, Firestore; `terraform test` en CI | ✅ escrito y probado con mocks |
 | 10 | Primer apply: build de imágenes en CI (Workload Identity Federation), `plan` en CI, un e2e con el emulador de Pub/Sub, telemetría en GCP | 🚧 siguiente |
-| 11 | Cuentas y roles: comprador, negocio, admin; cuentas de negocio creadas por un admin; verificación de email; refresh tokens | 🗓 planificada |
+| 11 | Cuentas y roles: comprador, negocio, admin; cuentas de negocio creadas por un admin; refresh tokens; verificación de email más adelante | 🚧 en curso: ADR 0010, negocios y el endpoint de admin |
 | 12 | Venues e inventario mixto: una biblioteca de venues reutilizables, bloques con asientos y zonas de pie, límites de compra elegidos por evento (hasta N por orden, o uno por cuenta; aplicados en la reserva), cambios de asientos en vivo | 🚧 en curso: layout v2, evento por slug, disponibilidad por asiento, holds activos del comprador, órdenes desde un hold, lugares de pie en los holds y las órdenes, límites de compra en el hold, la lista de órdenes del comprador, cambios de asientos en vivo por un canal público por evento |
 | 13 | Ciclo de vida del evento y controles de admin: volver a borrador, cancelar con reembolsos, registro de auditoría | 🗓 planificada |
 | 14 | Descubrimiento: por ciudad y por distancia, datos públicos del evento cacheados en el borde | 🗓 planificada |
@@ -625,8 +634,9 @@ Plan completo: [docs/plan.md](docs/plan.md).
   - [0005](docs/adr/0005-seat-holds-in-postgres.md) holds de asientos en Postgres; la prueba de carga dejó a Redis fuera;
   - [0006](docs/adr/0006-orders-grpc-and-service-identity.md) orders: idempotencia a través de gRPC, identidad de servicio, gRPC por el sidecar;
   - [0007](docs/adr/0007-payment-saga-by-events.md) la saga de pagos sobre eventos, las compensaciones y la deuda de Python duplicado;
-  - [0008](docs/adr/0008-notifier-and-gateway-resilience.md) notificaciones por WebSocket con tickets de un solo uso, y el rate limit, los breakers y los deadlines del gateway.
-  - [0009](docs/adr/0009-gcp-cloud-run-and-pubsub.md) GCP: Cloud Run que escala a cero, push de Pub/Sub en vez de NATS, la tabla de costos y las limitaciones conocidas.
+  - [0008](docs/adr/0008-notifier-and-gateway-resilience.md) notificaciones por WebSocket con tickets de un solo uso, y el rate limit, los breakers y los deadlines del gateway;
+  - [0009](docs/adr/0009-gcp-cloud-run-and-pubsub.md) GCP: Cloud Run que escala a cero, push de Pub/Sub en vez de NATS, la tabla de costos y las limitaciones conocidas;
+  - [0010](docs/adr/0010-business-accounts-and-refresh-tokens.md) cuentas de negocio y roles, un miembro por negocio en v1, refresh tokens que rotan con detección de reúso.
 - [Hechos verificados](docs/verified-facts.md): solo resultados medidos
 
 ## Licencia

@@ -25,7 +25,7 @@ func testPool(t *testing.T) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS users, clients, schema_migrations`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS business_members, businesses, users, clients, schema_migrations`); err != nil {
 		t.Fatal(err)
 	}
 	return pool
@@ -162,5 +162,37 @@ func TestClientUpsertAndLookup(t *testing.T) {
 	}
 	if err := s.UpsertClient(ctx, "Bad Id!", "h", nil); err == nil {
 		t.Fatal("client id check constraint not enforced")
+	}
+}
+
+func TestCreateBusinessWithItsMember(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	if _, err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	s := New(pool)
+	b, err := s.CreateBusiness(ctx, "Sample productions", "owner@biz.test", "h1")
+	if err != nil || b.ID == "" || b.MemberID == "" {
+		t.Fatalf("create: %+v %v", b, err)
+	}
+	u, err := s.ByEmail(ctx, "OWNER@biz.test")
+	if err != nil || u.ID != b.MemberID || u.BusinessID != b.ID || len(u.Roles) != 1 || u.Roles[0] != "business" {
+		t.Fatalf("member: %+v %v", u, err)
+	}
+	if _, err := s.Create(ctx, "buyer@biz.test", "h", []string{"buyer"}); err != nil {
+		t.Fatal(err)
+	}
+	if u, _ := s.ByEmail(ctx, "buyer@biz.test"); u.BusinessID != "" {
+		t.Fatalf("a buyer has no business: %+v", u)
+	}
+
+	// A taken email creates nothing: no business without its member.
+	if _, err := s.CreateBusiness(ctx, "Again", "Owner@biz.test", "h2"); !errors.Is(err, ErrEmailTaken) {
+		t.Fatalf("taken email: %v", err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM businesses`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("businesses after a taken email: %d %v", n, err)
 	}
 }

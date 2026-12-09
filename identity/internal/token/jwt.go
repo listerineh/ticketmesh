@@ -53,6 +53,8 @@ type Claims struct {
 	IssuedAt  int64    `json:"iat"`
 	ID        string   `json:"jti"`
 	Roles     []string `json:"roles"`
+	// BusinessID is set for business members (ADR 0010).
+	BusinessID string `json:"business_id,omitempty"`
 	// Set by Google ID tokens (Pub/Sub push, Cloud Scheduler); never by ours.
 	Email         string `json:"email,omitempty"`
 	EmailVerified bool   `json:"email_verified,omitempty"`

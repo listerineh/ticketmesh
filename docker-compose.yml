@@ -17,7 +17,7 @@ services:
       GATEWAY_ADDR: ":8080"
       # catalog:4000 is the catalog's sidecar; the catalog itself listens on
       # loopback only and cannot be reached from the gateway.
-      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/inventory=http://inventory:4000,/v1/orders=http://orders:4000,/v1/notifications=http://notifier:4000,/v1/auth=http://auth:8081,/.well-known=http://auth:8081"
+      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/inventory=http://inventory:4000,/v1/orders=http://orders:4000,/v1/notifications=http://notifier:4000,/v1/auth=http://auth:8081,/v1/admin=http://auth:8081,/.well-known=http://auth:8081"
       GATEWAY_UPSTREAM_TIMEOUT: 5s
       GATEWAY_REQUEST_TIMEOUT: 10s
       GATEWAY_DRAIN_DELAY: 1s
@@ -295,6 +295,8 @@ services:
       AUTH_DRAIN_DELAY: 1s
       # Dev/e2e only: test credentials, also used by e2e/. Never set in a real deployment.
       AUTH_DEV_SEED_ORGANIZER: "organizer@ticketmesh.test:local-organizer-pass"
+      # Dev/e2e only: the admin that creates businesses (ADR 0010).
+      AUTH_DEV_SEED_ADMIN: "admin@ticketmesh.test:local-admin-password"
       # Dev/e2e only: OAuth client for the orders service (client_credentials).
       AUTH_DEV_SEED_CLIENTS: "orders:local-orders-client-secret-0001"
       AUTH_SERVICE_TOKEN_TTL: 5m

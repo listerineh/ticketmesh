@@ -29,6 +29,7 @@ module "gateway" {
       "/v1/orders=${local.url.orders}",
       "/v1/notifications=${local.url.notifier}",
       "/v1/auth=${local.url.auth}",
+      "/v1/admin=${local.url.auth}",
       "/.well-known=${local.url.auth}",
     ])
     GATEWAY_UPSTREAM_TIMEOUT      = "5s"

@@ -87,6 +87,7 @@ func serve(logger *slog.Logger) error {
 	drain := env.Duration("AUTH_DRAIN_DELAY", 0)
 	shutdown := env.Duration("AUTH_SHUTDOWN_TIMEOUT", 15*time.Second)
 	seed := env.String("AUTH_DEV_SEED_ORGANIZER", "")
+	seedAdmin := env.String("AUTH_DEV_SEED_ADMIN", "")
 	seedClients := env.String("AUTH_DEV_SEED_CLIENTS", "")
 	serviceTTL := env.Duration("AUTH_SERVICE_TOKEN_TTL", 5*time.Minute)
 	if err := env.Err(); err != nil {
@@ -126,7 +127,12 @@ func serve(logger *slog.Logger) error {
 	users := store.New(pool)
 
 	if seed != "" {
-		if err := seedOrganizer(ctx, users, seed, logger); err != nil {
+		if err := seedAccount(ctx, users, "AUTH_DEV_SEED_ORGANIZER", seed, "organizer", logger); err != nil {
+			return err
+		}
+	}
+	if seedAdmin != "" {
+		if err := seedAccount(ctx, users, "AUTH_DEV_SEED_ADMIN", seedAdmin, "admin", logger); err != nil {
 			return err
 		}
 	}
@@ -156,19 +162,20 @@ func serve(logger *slog.Logger) error {
 // seedOrganizer creates or resets one organizer account from
 // "email:password". It exists for local development and e2e tests only:
 // compose sets it with test credentials, real deployments never do.
-func seedOrganizer(ctx context.Context, users *store.Store, seed string, logger *slog.Logger) error {
+// seedAccount ensures a local account with one role (the organizer, the admin).
+func seedAccount(ctx context.Context, users *store.Store, envName, seed, role string, logger *slog.Logger) error {
 	email, pw, ok := strings.Cut(seed, ":")
 	if !ok || email == "" || len(pw) < password.MinLength {
-		return errors.New("AUTH_DEV_SEED_ORGANIZER: want email:password with a 12+ character password")
+		return errors.New(envName + ": want email:password with a 12+ character password")
 	}
 	hash, err := password.Hash(pw, password.Default)
 	if err != nil {
 		return err
 	}
-	if err := users.Upsert(ctx, email, hash, []string{"organizer"}); err != nil {
-		return fmt.Errorf("seed organizer: %w", err)
+	if err := users.Upsert(ctx, email, hash, []string{role}); err != nil {
+		return fmt.Errorf("seed %s: %w", role, err)
 	}
-	logger.Warn("dev seed: organizer account ensured; never set AUTH_DEV_SEED_ORGANIZER outside local/e2e", "email", email)
+	logger.Warn("dev seed: "+role+" account ensured; never set "+envName+" outside local/e2e", "email", email)
 	return nil
 }
 

@@ -3,6 +3,7 @@ package authapi
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -54,6 +55,18 @@ func (m *memUsers) ByEmail(_ context.Context, email string) (store.User, error) 
 	return u, nil
 }
 
+func (m *memUsers) CreateBusiness(_ context.Context, name, email, hash string) (store.Business, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := strings.ToLower(email)
+	if _, ok := m.users[key]; ok {
+		return store.Business{}, store.ErrEmailTaken
+	}
+	b := store.Business{ID: "biz-" + name, Name: name, MemberID: "user-" + key}
+	m.users[key] = store.User{ID: b.MemberID, Email: email, PasswordHash: hash, Roles: []string{"business"}, BusinessID: b.ID}
+	return b, nil
+}
+
 func (m *memUsers) Ping(context.Context) error { return nil }
 
 var now = time.Unix(1_800_000_000, 0)
@@ -88,6 +101,11 @@ func setup(t *testing.T) (http.Handler, *memUsers, *token.KeySet) {
 
 func call(t *testing.T, h http.Handler, method, path string, body any) *httptest.ResponseRecorder {
 	t.Helper()
+	return callAs(t, h, "", method, path, body)
+}
+
+func callAs(t *testing.T, h http.Handler, bearer, method, path string, body any) *httptest.ResponseRecorder {
+	t.Helper()
 	var buf bytes.Buffer
 	if s, ok := body.(string); ok {
 		buf.WriteString(s)
@@ -95,7 +113,11 @@ func call(t *testing.T, h http.Handler, method, path string, body any) *httptest
 		_ = json.NewEncoder(&buf).Encode(body)
 	}
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(method, path, &buf))
+	req := httptest.NewRequest(method, path, &buf)
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	h.ServeHTTP(rec, req)
 	return rec
 }
 
@@ -290,5 +312,129 @@ func TestClientCredentialsRejects(t *testing.T) {
 	// Unknown client and wrong secret must be indistinguishable.
 	if a, b := tests[0].rec.Body.String(), tests[1].rec.Body.String(); a != b {
 		t.Errorf("unknown client and wrong secret differ:\n%s\n%s", a, b)
+	}
+}
+
+// seedUser adds an account with any roles, as the dev seed would.
+func seedUser(t *testing.T, users *memUsers, email string, roles []string) {
+	t.Helper()
+	hash, err := password.Hash("a-long-password-1", password.Params{MemoryKiB: 1024, Time: 1, Threads: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	users.users[strings.ToLower(email)] = store.User{ID: "user-" + email, Email: email, PasswordHash: hash, Roles: roles}
+}
+
+func login(t *testing.T, h http.Handler, email string) string {
+	t.Helper()
+	rec := call(t, h, http.MethodPost, "/v1/auth/token", map[string]string{"email": email, "password": "a-long-password-1"})
+	var tok struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &tok); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("login %s: %d %s", email, rec.Code, rec.Body)
+	}
+	return tok.AccessToken
+}
+
+func verify(t *testing.T, ks *token.KeySet, raw string) token.Claims {
+	t.Helper()
+	c, err := token.Verifier{Keys: ks.Lookup, Issuer: "http://auth:8081", Audience: "ticketmesh", Now: func() time.Time { return now }}.Verify(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestClaimsPerRole(t *testing.T) {
+	h, users, ks := setup(t)
+	seedUser(t, users, "admin@example.com", []string{"admin"})
+	call(t, h, http.MethodPost, "/v1/auth/register", map[string]string{"email": "ana@example.com", "password": "a-long-password-1"})
+
+	if c := verify(t, ks, login(t, h, "admin@example.com")); !c.HasRole("admin") || c.BusinessID != "" {
+		t.Fatalf("admin claims %+v", c)
+	}
+	buyer := login(t, h, "ana@example.com")
+	if c := verify(t, ks, buyer); !c.HasRole("buyer") || c.BusinessID != "" {
+		t.Fatalf("buyer claims %+v", c)
+	}
+	// No business_id key at all for someone who is not a member.
+	payload, _ := base64.RawURLEncoding.DecodeString(strings.Split(buyer, ".")[1])
+	if strings.Contains(string(payload), "business_id") {
+		t.Fatalf("buyer token carries business_id: %s", payload)
+	}
+}
+
+func TestAdminCreatesABusinessWhoseMemberLogsIn(t *testing.T) {
+	h, users, ks := setup(t)
+	seedUser(t, users, "admin@example.com", []string{"admin"})
+	admin := login(t, h, "admin@example.com")
+	body := map[string]any{"name": "  Sample productions ", "member": map[string]string{"email": "owner@biz.test", "password": "a-long-password-1"}}
+
+	rec := callAs(t, h, admin, http.MethodPost, "/v1/admin/businesses", body)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body)
+	}
+	var got struct {
+		ID     string
+		Name   string
+		Member struct{ ID, Email string }
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &got)
+	if got.ID == "" || got.Name != "Sample productions" || got.Member.Email != "owner@biz.test" {
+		t.Fatalf("answer %+v", got)
+	}
+
+	c := verify(t, ks, login(t, h, "owner@biz.test"))
+	if !c.HasRole("business") || c.HasRole("buyer") || c.BusinessID != got.ID || c.Subject != got.Member.ID {
+		t.Fatalf("member claims %+v", c)
+	}
+
+	if rec := callAs(t, h, admin, http.MethodPost, "/v1/admin/businesses", body); rec.Code != http.StatusConflict || code(t, rec) != "email_taken" {
+		t.Fatalf("taken email: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestAdminEndpointRefuses(t *testing.T) {
+	h, users, ks := setup(t)
+	seedUser(t, users, "admin@example.com", []string{"admin"})
+	seedUser(t, users, "member@biz.test", []string{"business"})
+	call(t, h, http.MethodPost, "/v1/auth/register", map[string]string{"email": "ana@example.com", "password": "a-long-password-1"})
+	admin := login(t, h, "admin@example.com")
+	valid := map[string]any{"name": "Biz", "member": map[string]string{"email": "new@biz.test", "password": "a-long-password-1"}}
+
+	// A token for another audience, signed with the right key.
+	signer := ks.Signer()
+	foreign, _ := token.Sign(signer.Key, signer.Kid, token.Claims{
+		Issuer: "http://auth:8081", Subject: "x", Audience: token.Audience{"elsewhere"},
+		IssuedAt: now.Unix(), ExpiresAt: now.Add(time.Minute).Unix(), Roles: []string{"admin"},
+	})
+
+	for _, tc := range []struct {
+		name   string
+		bearer string
+		body   any
+		status int
+		code   string
+	}{
+		{"no token", "", valid, http.StatusUnauthorized, "unauthorized"},
+		{"garbage token", "a.b.c", valid, http.StatusUnauthorized, "unauthorized"},
+		{"other audience", foreign, valid, http.StatusUnauthorized, "unauthorized"},
+		{"buyer", login(t, h, "ana@example.com"), valid, http.StatusForbidden, "insufficient_role"},
+		{"business member", login(t, h, "member@biz.test"), valid, http.StatusForbidden, "insufficient_role"},
+		{"blank name", admin, map[string]any{"name": "  ", "member": map[string]string{"email": "n@biz.test", "password": "a-long-password-1"}}, http.StatusBadRequest, "validation_failed"},
+		{"long name", admin, map[string]any{"name": strings.Repeat("x", 121), "member": map[string]string{"email": "n@biz.test", "password": "a-long-password-1"}}, http.StatusBadRequest, "validation_failed"},
+		{"short password", admin, map[string]any{"name": "Biz", "member": map[string]string{"email": "n@biz.test", "password": "short"}}, http.StatusBadRequest, "validation_failed"},
+		{"unknown field", admin, `{"name":"Biz","roles":["admin"]}`, http.StatusBadRequest, "bad_request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := callAs(t, h, tc.bearer, http.MethodPost, "/v1/admin/businesses", tc.body)
+			if rec.Code != tc.status || code(t, rec) != tc.code {
+				t.Fatalf("got %d %s", rec.Code, rec.Body)
+			}
+		})
+	}
+	if _, err := users.ByEmail(context.Background(), "new@biz.test"); err == nil {
+		t.Fatal("a refused request created an account")
 	}
 }
