@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -54,9 +55,15 @@ func run(logger *slog.Logger) error {
 	dbURL := env.Required("INVENTORY_DATABASE_URL")
 	// The message bus: NATS JetStream locally, Pub/Sub push on GCP (ADR 0009).
 	bus := env.String("INVENTORY_BUS", "nats")
-	var natsURL string
+	var natsURL, pubsubProject, pubsubBase string
 	if bus == "nats" {
 		natsURL = env.Required("NATS_URL")
+	} else {
+		pubsubProject = env.Required("PUBSUB_PROJECT")
+		pubsubBase = "https://pubsub.googleapis.com"
+		if h := env.String("PUBSUB_EMULATOR_HOST", ""); h != "" {
+			pubsubBase = "http://" + h
+		}
 	}
 	drain := env.Duration("INVENTORY_DRAIN_DELAY", 0)
 	shutdown := env.Duration("INVENTORY_SHUTDOWN_TIMEOUT", 15*time.Second)
@@ -117,9 +124,14 @@ func run(logger *slog.Logger) error {
 	} else {
 		// Cloud Run scales to zero: no consumer, no sweeper loop. Pub/Sub
 		// pushes catalog.event.published; Cloud Scheduler ticks the sweep.
-		// Availability changes are not published here yet (TicketStudio
-		// slice f, task f3 adds the topic): pages keep polling C2.
-		logger.Info("availability changes are not published on Pub/Sub yet; pages poll")
+		// Availability changes go to the "inventory" topic, which pushes
+		// them to the notifier (C3).
+		ps := &live.PubSub{Project: pubsubProject, Base: pubsubBase, Client: &http.Client{}, Timeout: 2 * time.Second}
+		if !strings.HasPrefix(pubsubBase, "http://") {
+			mt := &live.MetadataToken{URL: live.MetadataTokenURL, Client: &http.Client{Timeout: 2 * time.Second}, Now: time.Now}
+			ps.Token = mt.Get
+		}
+		st.OnChange(live.Forward(ps, logger, time.Now))
 		routes = func(mux *http.ServeMux) {
 			mux.Handle("POST /internal/pubsub/{subscription}", pubsub.PushHandler("catalog.event.published", processor.Process, logger))
 			mux.Handle("POST /internal/tick", pubsub.TickHandler(func(ctx context.Context) (map[string]int, error) {

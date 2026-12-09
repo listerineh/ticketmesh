@@ -1,6 +1,7 @@
 // Package live passes each committed change to an event's seats and zones on
-// to the notifier (C3) as inventory.availability.changed v1, on core NATS:
-// fire and forget. A change that does not get out is a gap in the event's
+// to the notifier (C3) as inventory.availability.changed v1: on core NATS
+// locally, fire and forget; on GCP to Pub/Sub (pubsub.go), synchronously with
+// a short deadline. A change that does not get out is a gap in the event's
 // sequence, and the page that misses it reads the availability again; a hold
 // never fails because of it.
 package live
@@ -20,7 +21,7 @@ import (
 	"github.com/listerineh/ticketmesh/inventory/internal/store"
 )
 
-// Conn is the part of *nats.Conn this needs.
+// Conn is the part of *nats.Conn this needs; *PubSub has it too.
 type Conn interface {
 	PublishMsg(m *nats.Msg) error
 }
