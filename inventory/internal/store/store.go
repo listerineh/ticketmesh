@@ -25,7 +25,10 @@ var migrationFiles embed.FS
 // ErrNotFound means the event has no materialised inventory (yet).
 var ErrNotFound = errors.New("store: event not found")
 
-type Store struct{ pool *pgxpool.Pool }
+type Store struct {
+	pool     *pgxpool.Pool
+	onChange func(context.Context, Change)
+}
 
 func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
@@ -227,10 +230,12 @@ type ZoneAvailability struct {
 // Availability is every seat's state and every zone's free places: what a
 // seat map paints. Version is a checksum of that state, so it changes
 // whenever any seat or zone does (a lapsed hold included) and clients can
-// skip repainting when it has not.
+// skip repainting when it has not. Seq is the last numbered change this
+// state includes (C3): a client applies the changes after it.
 type Availability struct {
 	EventID string                      `json:"eventId"`
 	Version uint32                      `json:"version"`
+	Seq     int64                       `json:"seq"`
 	Seats   map[string]string           `json:"seats"`
 	Zones   map[string]ZoneAvailability `json:"zones"`
 }
@@ -239,12 +244,15 @@ type Availability struct {
 // Summary, a seat whose hold lapsed is available before the sweeper runs.
 func (s *Store) Availability(ctx context.Context, eventID string, now time.Time) (Availability, error) {
 	out := Availability{EventID: eventID, Seats: map[string]string{}, Zones: map[string]ZoneAvailability{}}
-	var exists bool
-	if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM event_inventory WHERE event_id = $1)`, eventID).Scan(&exists); err != nil {
-		return out, err
-	}
-	if !exists {
+	// Seq first, then the state: every change numbered up to it has
+	// committed, so the state read next includes it (and maybe later ones,
+	// which a client applying absolute states again does no harm with).
+	err := s.pool.QueryRow(ctx, `SELECT availability_seq FROM event_inventory WHERE event_id = $1`, eventID).Scan(&out.Seq)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return out, ErrNotFound
+	}
+	if err != nil {
+		return out, err
 	}
 	h := fnv.New32a()
 	rows, err := s.pool.Query(ctx,

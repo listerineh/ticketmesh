@@ -119,6 +119,7 @@ How the sidecar sits next to its service:
 - **Outbox:** each producer writes the event in the same transaction as its state change.
   - **NATS:** a relay loop publishes with `Nats-Msg-Id = event.id`, so JetStream also dedupes inside its window.
   - **Pub/Sub:** the outbox is drained before the response; a scheduler tick re-drains anything left.
+- **Live availability, the exception (C3):** `inventory.availability.changed` is not an outbox event. Each transaction that changes an event's seats or zones bumps `event_inventory.availability_seq` as its last statement (the row lock lasts only until commit, so numbers follow commit order) and, after commit, publishes what it changed on **core NATS**, fire and forget. A lost or late message is a gap the page fills by reading C2 again, which answers the `seq` its state includes. On Pub/Sub it is not published yet (TicketStudio slice f, task f3).
 - **Inbox:** each consumer stores processed `event.id` values in the same transaction as its effect. Duplicates are acked and skipped. This is the dedup that holds on both transports.
 
 ### The payment saga (choreography, ADR 0007)

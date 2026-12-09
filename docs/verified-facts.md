@@ -209,4 +209,5 @@ Only numbers produced by a command in this repo go here, with date, machine and 
 
 | Metric | Command | Phase |
 |---|---|---|
-| (none: every metric listed in the plan has been measured) | | |
+| Availability changes numbered per event, on Postgres (20 concurrent holds → seq 1..20; each path's change; C2 = changes up to its seq) | `make test-inventory-it` | TicketStudio f2 |
+| Hold latency with the per-event counter (before: p95 2.04 ms, p99 3.59 ms at 200 holds/s; ramp to 600/s) | `make load` | TicketStudio f2 |

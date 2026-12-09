@@ -93,6 +93,8 @@ flowchart LR
     ord ==>|gRPC sobre h2c · token de servicio| isc
     cat ==>|relay del outbox| nats
     nats ==>|catalog.event.published| inv
+    inv -.->|inventory.availability.changed · core NATS| nats
+    nats -.->|inventory.availability.changed · planeado| notif
     ord ==>|relay del outbox| nats
     nats ==>|orders.order.placed · orders.refund.requested| pay
     pay ==>|relay del outbox| nats

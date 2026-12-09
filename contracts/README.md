@@ -16,6 +16,7 @@ The source of truth for messages between services. Producers and consumers each 
 | `payments.payment.succeeded` | [`events/payments.payment.succeeded.v1.schema.json`](events/payments.payment.succeeded.v1.schema.json) | payments | orders |
 | `payments.payment.failed` | [`events/payments.payment.failed.v1.schema.json`](events/payments.payment.failed.v1.schema.json) | payments | orders |
 | `payments.payment.refunded` | [`events/payments.payment.refunded.v1.schema.json`](events/payments.payment.refunded.v1.schema.json) | payments | orders |
+| `inventory.availability.changed` | [`events/inventory.availability.changed.v1.schema.json`](events/inventory.availability.changed.v1.schema.json) | inventory | notifier (public channel per event, C3; f3) |
 
 gRPC: [`proto/ticketmesh/inventory/v1/inventory.proto`](proto/ticketmesh/inventory/v1/inventory.proto) is served by inventory and called by orders. `buf lint` and `buf breaking` guard it.
 

@@ -1,0 +1,22 @@
+{
+  "specversion": "1.0",
+  "id": "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e6f",
+  "type": "ticketmesh.inventory.availability.changed.v1",
+  "source": "/inventory",
+  "time": "2027-01-10T15:04:07Z",
+  "subject": "e0000000-0000-4000-8000-000000000002",
+  "datacontenttype": "application/json",
+  "data": {
+    "eventId": "e0000000-0000-4000-8000-000000000002",
+    "seq": 42,
+    "seats": {
+      "platea-A-3": "held",
+      "platea-A-4": "held"
+    },
+    "zones": {
+      "pista": {
+        "available": 88
+      }
+    }
+  }
+}

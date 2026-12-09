@@ -31,6 +31,7 @@ import (
 	"github.com/listerineh/ticketmesh/inventory/internal/envconf"
 	"github.com/listerineh/ticketmesh/inventory/internal/grpcapi"
 	"github.com/listerineh/ticketmesh/inventory/internal/httpx"
+	"github.com/listerineh/ticketmesh/inventory/internal/live"
 	"github.com/listerineh/ticketmesh/inventory/internal/pubsub"
 	"github.com/listerineh/ticketmesh/inventory/internal/store"
 	"github.com/listerineh/ticketmesh/inventory/internal/telemetry"
@@ -109,10 +110,16 @@ func run(logger *slog.Logger) error {
 			return err
 		}
 		runner = &consumer.Runner{JS: js, Processor: processor, Logger: logger}
+		// Each committed change to seats and zones, to the notifier's
+		// public channel per event (C3), on core NATS.
+		st.OnChange(live.Forward(nc, logger, time.Now))
 		consuming = func() bool { return runner.Running() && nc.IsConnected() }
 	} else {
 		// Cloud Run scales to zero: no consumer, no sweeper loop. Pub/Sub
 		// pushes catalog.event.published; Cloud Scheduler ticks the sweep.
+		// Availability changes are not published here yet (TicketStudio
+		// slice f, task f3 adds the topic): pages keep polling C2.
+		logger.Info("availability changes are not published on Pub/Sub yet; pages poll")
 		routes = func(mux *http.ServeMux) {
 			mux.Handle("POST /internal/pubsub/{subscription}", pubsub.PushHandler("catalog.event.published", processor.Process, logger))
 			mux.Handle("POST /internal/tick", pubsub.TickHandler(func(ctx context.Context) (map[string]int, error) {
