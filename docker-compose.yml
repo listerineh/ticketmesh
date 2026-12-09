@@ -108,6 +108,9 @@ services:
       <<: *otel
       OTEL_SERVICE_NAME: orders
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
+      # HTTP metrics with the stable semantic conventions (http.server.request.duration in
+      # seconds, http.request.method, http.response.status_code), as every other service sends.
+      OTEL_SEMCONV_STABILITY_OPT_IN: http
       OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
       ORDERS_HOST: 127.0.0.1 # loopback: only its sidecar reaches it
       ORDERS_PORT: "8083"
@@ -179,6 +182,9 @@ services:
       <<: *otel
       OTEL_SERVICE_NAME: payments
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
+      # HTTP metrics with the stable semantic conventions (http.server.request.duration in
+      # seconds, http.request.method, http.response.status_code), as every other service sends.
+      OTEL_SEMCONV_STABILITY_OPT_IN: http
       OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
       PAYMENTS_HOST: 127.0.0.1 # health endpoints only, inside the container
       PAYMENTS_PORT: "8084"
@@ -423,7 +429,10 @@ services:
     depends_on: [jaeger]
 
   jaeger:
-    image: jaegertracing/jaeger:2.23.0
+    # 2.20.0 is the last Jaeger that serves the v1 query API (/api/services, /api/traces search).
+    # 2.21 removed it, and Grafana's Jaeger data source still calls it: on a newer Jaeger its
+    # health check and trace search answer 404. Move up once grafana-jaeger-datasource#87 lands.
+    image: jaegertracing/jaeger:2.20.0
     ports: ["127.0.0.1:16686:16686"] # UI + query API
 
   prometheus:
@@ -439,6 +448,9 @@ services:
       # Dev only: anonymous read access, no login screen.
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      # ...and Explore (ad hoc PromQL, trace search) for that viewer; dashboards stay read-only
+      # (they are provisioned from observability/grafana). Bound to 127.0.0.1 only.
+      GF_USERS_VIEWERS_CAN_EDIT: "true"
     volumes: ["./observability/grafana/provisioning:/etc/grafana/provisioning:ro"]
     ports: ["127.0.0.1:3000:3000"]
     depends_on: [prometheus, jaeger]

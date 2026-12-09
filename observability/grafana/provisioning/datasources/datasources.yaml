@@ -7,6 +7,9 @@ datasources:
     access: proxy
     url: http://prometheus:9090
     isDefault: true
+    jsonData:
+      # The scrape interval (prometheus.yml): $__rate_interval is at least 4 of it.
+      timeInterval: 5s
   - name: Jaeger
     uid: jaeger
     type: jaeger

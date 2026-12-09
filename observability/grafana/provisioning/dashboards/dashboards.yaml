@@ -1,0 +1,14 @@
+apiVersion: 1
+
+# Dashboards are code: edit the JSON here, not in the UI (provisioned dashboards cannot be saved
+# from Grafana). A change on disk shows up within 30 s, no restart.
+providers:
+  - name: ticketmesh
+    folder: ticketmesh
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/grafana/provisioning/dashboards/json
+      foldersFromFilesStructure: false
