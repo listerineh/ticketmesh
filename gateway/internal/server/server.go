@@ -52,6 +52,7 @@ func New(cfg config.Config, logger *slog.Logger) *Server {
 		router: proxy.NewWithOptions(cfg.Routes, proxy.Options{
 			UpstreamTimeout: cfg.UpstreamTimeout,
 			Logger:          logger,
+			ClientIP:        middleware.ClientIP(cfg.TrustedProxies),
 			Breaker: breaker.Config{
 				Window: cfg.BreakerWindow, MinRequests: cfg.BreakerMinRequests,
 				FailureRatio: cfg.BreakerFailureRatio, OpenFor: cfg.BreakerOpenFor,

@@ -26,8 +26,9 @@ import (
 // untrustedHeaders never pass from a client to an upstream:
 //   - identity headers are set only by the auth sidecar after it validates a token;
 //   - trace context is the gateway's to start (it is a public endpoint); the
-//     instrumented transport injects the gateway's own traceparent instead.
-var untrustedHeaders = []string{"X-User-Id", "X-User-Roles", "X-User-Scopes", "Traceparent", "Tracestate", "Baggage"}
+//     instrumented transport injects the gateway's own traceparent instead;
+//   - X-Client-Ip is the gateway's answer to "who is this client", set below.
+var untrustedHeaders = []string{"X-User-Id", "X-User-Roles", "X-User-Scopes", "Traceparent", "Tracestate", "Baggage", "X-Client-Ip"}
 
 type route struct {
 	prefix string
@@ -49,6 +50,10 @@ type Options struct {
 	// OnBreakerChange is called on every state change of an upstream's breaker.
 	OnBreakerChange func(upstream string, from, to breaker.State)
 	Logger          *slog.Logger
+	// ClientIP, when set, names the client in X-Client-Ip for upstreams that
+	// limit per client (the notifier's public sockets): the same address the
+	// rate limit uses, which behind a load balancer is not the TCP peer.
+	ClientIP func(*http.Request) string
 }
 
 // New builds a Router without circuit breakers.
@@ -84,6 +89,9 @@ func NewWithOptions(routes []config.Route, opts Options) *Router {
 				pr.SetXForwarded()
 				for _, h := range untrustedHeaders {
 					pr.Out.Header.Del(h)
+				}
+				if opts.ClientIP != nil {
+					pr.Out.Header.Set("X-Client-Ip", opts.ClientIP(pr.In))
 				}
 			},
 			// The breaker sits outside the instrumented transport: when the

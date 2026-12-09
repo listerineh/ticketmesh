@@ -150,3 +150,33 @@ func TestErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestNamesTheClientForUpstreamsAndDropsAForgedName(t *testing.T) {
+	var seen []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Get("X-Client-Ip"))
+	}))
+	defer up.Close()
+	routes := []config.Route{{Prefix: "/v1/notifications", Upstream: mustURL(t, up.URL)}}
+
+	named := httptest.NewServer(NewWithOptions(routes, Options{
+		UpstreamTimeout: time.Second, Logger: quiet(),
+		ClientIP: func(*http.Request) string { return "203.0.113.7" },
+	}))
+	defer named.Close()
+	unnamed := httptest.NewServer(New(routes, time.Second, quiet()))
+	defer unnamed.Close()
+
+	for _, gw := range []string{named.URL, unnamed.URL} {
+		req, _ := http.NewRequest(http.MethodGet, gw+"/v1/notifications/events/x/ws", nil)
+		req.Header.Set("X-Client-Ip", "6.6.6.6")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	if len(seen) != 2 || seen[0] != "203.0.113.7" || seen[1] != "" {
+		t.Errorf("upstream saw X-Client-Ip %q, want the gateway's answer and then none", seen)
+	}
+}
