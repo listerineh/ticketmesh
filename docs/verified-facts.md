@@ -205,9 +205,15 @@ Only numbers produced by a command in this repo go here, with date, machine and 
 - 2026-11-29: the inventory contract test caught a real consumer bug before it shipped: `DecodeEventPublished` accepted `currency: "usd"`, which the schema forbids. It now validates currency, slug, content type and timestamps.
 - 2026-11-29: OSV reported `golang.org/x/crypto` v0.57.0 (GO-2026-5932) and `github.com/klauspost/compress` v1.20.0 (GO-2026-6865, via nats.go) in inventory. After bumping to v0.59.0 and v1.20.2 (and `x/net` to v0.62.0), all 37 modules in `inventory/go.mod` have no known vulnerabilities in OSV.
 
+- 2026-12-08, darwin/arm64, Docker Desktop, TicketStudio's task f2: **inventory numbers each change to an event's seats and zones** (`event_inventory.availability_seq`, bumped as each transaction's last statement) and publishes it after commit on core NATS (`inventory.availability.changed` v1).
+  - `make test-inventory-it` (Postgres 17.6, NATS 2.15.2, `-race`): every inventory package passes, including 20 concurrent holds on one event → **seq 1 to 20, once each**, a refused hold taking no number; hold, release, confirm and sweep each passing on exactly what they changed; C2's state equal to the changes applied up to its `seq`.
+  - `make load`, same script and laptop as phase 8c, **every hold on one event** (the worst case: they all take the same counter row at commit). All thresholds passed; flash sale 100 created, 400 conflicts, 0 other; 0 failed of 109,485 requests (558 a second).
+  - **200 holds/s for 60 s:** p50 1.30 ms, **p95 2.88 ms, p99 18.05 ms**, max 286.61 ms. Phase 8c without the counter: p50 1.23, p95 2.04, **p99 3.59**, max 44.15. The tail grew about 5×: holds of one event now queue at commit. Whole run p99 33.8 ms (21.21 before), max 347 ms (106 before).
+  - `docker stats` near 400 holds/s: inventory-db 31.5% CPU (21% before), inventory-sidecar 24%, inventory 19%, gateway 17%. No container saturated. 0 "not published" warnings in inventory's log.
+  - Still far inside ADR 0005's rule (p99 < 300 ms at 200 holds/s); one laptop run, so the size of the tail is a first number, not a settled one. If it matters on Cloud SQL: number changes per section instead of per event, or bump in a short transaction of its own after commit.
+
 ## Pending runs
 
 | Metric | Command | Phase |
 |---|---|---|
-| Availability changes numbered per event, on Postgres (20 concurrent holds → seq 1..20; each path's change; C2 = changes up to its seq) | `make test-inventory-it` | TicketStudio f2 |
-| Hold latency with the per-event counter (before: p95 2.04 ms, p99 3.59 ms at 200 holds/s; ramp to 600/s) | `make load` | TicketStudio f2 |
+| (none: every metric listed in the plan has been measured) | | |
