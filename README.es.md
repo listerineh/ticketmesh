@@ -94,7 +94,7 @@ flowchart LR
     cat ==>|relay del outbox| nats
     nats ==>|catalog.event.published| inv
     inv -.->|inventory.availability.changed · core NATS| nats
-    nats -.->|inventory.availability.changed · planeado| notif
+    nats -.->|inventory.availability.changed| notif
     ord ==>|relay del outbox| nats
     nats ==>|orders.order.placed · orders.refund.requested| pay
     pay ==>|relay del outbox| nats
@@ -344,6 +344,8 @@ sequenceDiagram
     N-->>B: {"type":"notification","notification":{"kind":"paid",…}}
 ```
 
+**Mapa de asientos en vivo.** La página de un evento también abre `GET /v1/notifications/events/{eventId}/ws`, sin token ni ticket: el canal es público y de solo lectura. Inventory numera cada cambio confirmado a los asientos y zonas de un evento (`seq`) y lo publica después del commit; el notifier lo manda a todas las páginas de ese evento. Una página lee `GET /v1/inventory/events/{id}/availability`, que responde el `seq` que incluye su estado, y luego aplica los cambios numerados justo después; un hueco significa un mensaje perdido, y la página vuelve a leer la disponibilidad. El gateway nombra al cliente en `X-Client-Ip` (descarta el que mande el cliente), y el notifier permite 4 canales por cliente y evento y 10.000 por instancia; los que sobran reciben 429 antes del upgrade.
+
 ### Aguantar una venta flash
 
 El gateway rechaza lo que no puede atender antes de que cueste algo más abajo. Después deja de mandar tráfico a un servicio que está fallando y le da a cada petición un deadline que el resto del camino respeta.
@@ -548,6 +550,7 @@ Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus*
 | `make test-notifier-it` | Tests del notifier (unitarios, contrato, WebSockets reales, MongoDB) con un MongoDB desechable |
 | `make load` | Prueba de carga con k6 sobre los holds; resultados en `load/results/` |
 | `make load-orders` | Prueba de carga con k6 de la lista de órdenes del comprador (`GET /v1/orders`, primera página); resultados en `load/results/` |
+| `make load-live` | Prueba de carga con k6 del canal en vivo de un evento: 500 sockets anónimos mientras un comprador retiene y libera 10 veces por segundo; resultados en `load/results/` |
 | `make gen-python` | Regenera los stubs gRPC de Python (Go: `buf generate`) |
 | `make test-catalog-it` | Integración del catálogo con un MongoDB desechable |
 | `make rotate-keys` | Agrega una llave de firma nueva; los tokens firmados con la anterior siguen siendo válidos |

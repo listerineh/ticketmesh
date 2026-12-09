@@ -94,7 +94,7 @@ flowchart LR
     cat ==>|outbox relay| nats
     nats ==>|catalog.event.published| inv
     inv -.->|inventory.availability.changed · core NATS| nats
-    nats -.->|inventory.availability.changed · planned| notif
+    nats -.->|inventory.availability.changed| notif
     ord ==>|outbox relay| nats
     nats ==>|orders.order.placed · orders.refund.requested| pay
     pay ==>|outbox relay| nats
@@ -344,6 +344,8 @@ sequenceDiagram
     N-->>B: {"type":"notification","notification":{"kind":"paid",…}}
 ```
 
+**Live seat map.** An event's page also opens `GET /v1/notifications/events/{eventId}/ws`, with no token and no ticket: the channel is public and read-only. Inventory numbers each committed change to an event's seats and zones (`seq`) and publishes it after commit; the notifier sends it to every page on that event. A page reads `GET /v1/inventory/events/{id}/availability`, which answers the `seq` its state includes, then applies changes numbered right after it; a gap means a lost message, and the page reads the availability again. The gateway names the client in `X-Client-Ip` (a client's own is dropped), and the notifier allows 4 channels per client and event and 10,000 per instance, refusing more with 429 before the upgrade.
+
 ### Holding up in a flash sale
 
 The gateway refuses what it cannot serve before it costs anything downstream. Then it stops sending traffic to a failing service and gives every request a deadline that the rest of the path honours.
@@ -548,6 +550,7 @@ Then open the trace in **Jaeger** at <http://localhost:16686>. **Prometheus** is
 | `make test-notifier-it` | Notifier tests (unit, contract, real WebSockets, MongoDB) on a throwaway MongoDB |
 | `make load` | k6 load test of the seat-hold path; results in `load/results/` |
 | `make load-orders` | k6 load test of the buyer's order list (`GET /v1/orders`, first page); results in `load/results/` |
+| `make load-live` | k6 load test of an event's live channel: 500 anonymous sockets while a buyer holds and releases 10 times a second; results in `load/results/` |
 | `make gen-python` | Regenerate the Python gRPC stubs (Go: `buf generate`) |
 | `make test-catalog-it` | Catalog integration tests on a throwaway MongoDB |
 | `make rotate-keys` | Add a new signing key; tokens signed with the old key stay valid |

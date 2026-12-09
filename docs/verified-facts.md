@@ -216,4 +216,6 @@ Only numbers produced by a command in this repo go here, with date, machine and 
 
 | Metric | Command | Phase |
 |---|---|---|
-| (none: every metric listed in the plan has been measured) | | |
+| Live channel end to end: anonymous upgrade through the gateway; a hold, then its release, arrive numbered C2's seq + 1 and + 2, the hold in under 1 s; a 5th channel from one client on one event is 429 | `make e2e` (`TestLiveAvailabilityThroughTheGateway`) | TicketStudio f3 |
+| 500 anonymous sockets on one event, 300 changes at 10 a second: every page sees all of them in order (0 gaps), delivery p99 < 1 s | `make load-live` | TicketStudio f3 |
+| Terraform: the `inventory` topic, the notifier's push subscription, inventory as its only publisher | `make tf-check` | TicketStudio f3 |

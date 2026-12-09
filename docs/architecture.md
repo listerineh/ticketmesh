@@ -53,7 +53,7 @@ Solid arrows are synchronous calls; dotted arrows are asynchronous or background
 | `inventory` | Go | Postgres (seats and holds; no Redis, ADR 0005) | Materialises seats from `catalog.event.published`. Seat state machine `available → held → sold`: atomic, idempotent holds with a TTL, swept. Buyer HTTP API, plus gRPC `Hold/Confirm/Release/Get` for services |
 | `orders` | Python 3.12, FastAPI, SQLAlchemy 2, Alembic | Postgres | Orders with `Idempotency-Key`, holding seats over gRPC with a service token. Owns the order state machine of the payment saga (choreography, ADR 0007): confirm, release, refund request, expiry |
 | `payments` | Python 3.12, FastAPI (health only locally) | Postgres | Charges on `orders.order.placed`, refunds on `orders.refund.requested`. Simulated provider chosen by the client's `paymentToken`. Idempotent per `order_id` and per payment |
-| `notifier` | Node 22 + TypeScript (Fastify) | MongoDB API | Consumes `orders.order.{paid,cancelled,expired,refunded}` and stores each notification once (its `_id` is the event id). Fans out on core NATS to every replica and pushes over WebSocket after a single-use ticket handshake (ADR 0008) |
+| `notifier` | Node 22 + TypeScript (Fastify) | MongoDB API | Consumes `orders.order.{paid,cancelled,expired,refunded}` and stores each notification once (its `_id` is the event id). Fans out on core NATS to every replica and pushes over WebSocket after a single-use ticket handshake (ADR 0008). Also sends inventory's availability changes to each event's public channel (C3) |
 
 ## The sidecar
 
@@ -81,7 +81,7 @@ The rules and what uses them:
 
 | Rule | Who passes | Used for |
 |---|---|---|
-| `public` | anyone | event and seat reads; the WebSocket upgrade, whose credential is the single-use ticket |
+| `public` | anyone | event and seat reads; the WebSocket upgrade, whose credential is the single-use ticket; an event's live channel |
 | `authenticated` | any valid user token | reading one's own orders and holds |
 | `role:buyer`, `role:organizer` | a user token with that role | holds, orders, WebSocket tickets / creating events |
 | `role:service` | a `client_credentials` token | inventory's gRPC service (orders) |
@@ -119,7 +119,7 @@ How the sidecar sits next to its service:
 - **Outbox:** each producer writes the event in the same transaction as its state change.
   - **NATS:** a relay loop publishes with `Nats-Msg-Id = event.id`, so JetStream also dedupes inside its window.
   - **Pub/Sub:** the outbox is drained before the response; a scheduler tick re-drains anything left.
-- **Live availability, the exception (C3):** `inventory.availability.changed` is not an outbox event. Each transaction that changes an event's seats or zones bumps `event_inventory.availability_seq` as its last statement (the row lock lasts only until commit, so numbers follow commit order) and, after commit, publishes what it changed on **core NATS**, fire and forget. A lost or late message is a gap the page fills by reading C2 again, which answers the `seq` its state includes. On Pub/Sub it is not published yet (TicketStudio slice f, task f3).
+- **Live availability, the exception (C3):** `inventory.availability.changed` is not an outbox event. Each transaction that changes an event's seats or zones bumps `event_inventory.availability_seq` as its last statement (the row lock lasts only until commit, so numbers follow commit order) and, after commit, publishes what it changed: on **core NATS** locally, fire and forget; on GCP to the `inventory` Pub/Sub topic, synchronously with a 2 s deadline (Cloud Run may freeze an instance once it has answered). A lost or late message is a gap the page fills by reading C2 again, which answers the `seq` its state includes. The notifier sends each change to the event's public channel, `GET /v1/notifications/events/{eventId}/ws`: anonymous and read-only, at most 4 sockets per client address and event (the gateway's `X-Client-Ip`) and 10,000 per instance, 429 before the upgrade.
 - **Inbox:** each consumer stores processed `event.id` values in the same transaction as its effect. Duplicates are acked and skipped. This is the dedup that holds on both transports.
 
 ### The payment saga (choreography, ADR 0007)
