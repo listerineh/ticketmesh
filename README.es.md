@@ -544,7 +544,7 @@ curl -si localhost:8080/v1/events -H "Authorization: Bearer $TOKEN" -H 'Content-
   "seatMap":{"sections":[{"id":"platea","name":"Platea","priceCents":5000,"rows":[{"label":"A","seats":20}]}]}}'
 ```
 
-Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus** está en <http://localhost:9090> y **Grafana** en <http://localhost:3000>. Todas las UIs escuchan solo en `127.0.0.1`.
+Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus** está en <http://localhost:9090> y **Grafana** en <http://localhost:3000>, con dos dashboards en la carpeta *ticketmesh*: *Services* (tasa, errores y latencia por servicio y ruta, trazas recientes) y *Saga and events* (ack, retry y poison de cada consumidor). Todas las UIs escuchan solo en `127.0.0.1`. [docs/observability.md](docs/observability.md) explica cómo leerlos, y trae consultas PromQL listas para pegar y cómo ir del `X-Trace-Id` de una petición a su traza.
 
 ### Targets de make
 
@@ -580,7 +580,7 @@ notifier/     notificaciones en Node/TS: consumidor de JetStream, WebSocket con 
 load/         prueba de carga k6 de los holds y su override de Compose
 contracts/    schemas de eventos versionados, y el contrato HTTP que lee TicketStudio
 e2e/          suite e2e en Go, habla solo con el gateway
-observability/  configuración del collector, Prometheus y Grafana
+observability/  collector, Prometheus, datasources y dashboards de Grafana
 infra/terraform/  GCP: bootstrap (bucket del state), prod, módulos network · data · service · messaging
 docs/         spec, arquitectura, plan, ADRs, hechos verificados
 ```
