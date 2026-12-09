@@ -24,7 +24,8 @@ The source of truth for messages between services. Producers and consumers each 
 
 | Contract | Schema | Sent by | Checked here |
 |---|---|---|---|
-| platform | [`auth.registered`](http/auth.registered.v1.schema.json), [`auth.token`](http/auth.token.v1.schema.json) | auth | e2e |
+| platform, C9 | [`auth.registered`](http/auth.registered.v1.schema.json), [`auth.token`](http/auth.token.v1.schema.json) | auth (the refresh token from phase 11, task a3) | e2e |
+| C8 | [`admin.business`](http/admin.business.v1.schema.json) | auth (phase 11, task a2) | e2e |
 | C1, C7 | [`catalog.event`](http/catalog.event.v1.schema.json), [`catalog.event-page`](http/catalog.event-page.v1.schema.json) | catalog | `catalog/test/http-contract.test.ts`, e2e |
 | C2 | [`inventory.availability`](http/inventory.availability.v1.schema.json), [`inventory.seats`](http/inventory.seats.v1.schema.json) | inventory | `inventory/internal/api/contract_test.go`, e2e |
 | C4, C6 | [`inventory.hold`](http/inventory.hold.v1.schema.json), [`inventory.active-holds`](http/inventory.active-holds.v1.schema.json) | inventory | the same |
