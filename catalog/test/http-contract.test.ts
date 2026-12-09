@@ -1,0 +1,58 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { Ajv2020 } from 'ajv/dist/2020.js';
+import addFormats from 'ajv-formats';
+import { afterAll, describe, expect, it } from 'vitest';
+import { buildApp } from '../src/app.js';
+import { MemoryEventsRepo } from '../src/repo.js';
+import { eventInput, eventInputV2 } from './fixtures.js';
+
+// Producer side of the HTTP contract TicketStudio reads (contracts/http, slice g): every answer
+// the catalog gives on the routes TicketStudio calls validates against the committed schema.
+const contracts = fileURLToPath(new URL('../../contracts/http/', import.meta.url));
+const ajv = new Ajv2020({ allErrors: true, strict: true });
+addFormats.default(ajv);
+const compiled = new Map<string, ReturnType<typeof ajv.compile>>();
+function expectContract(name: string, body: unknown) {
+  let validate = compiled.get(name);
+  if (!validate) {
+    validate = ajv.compile(JSON.parse(readFileSync(`${contracts}${name}.v1.schema.json`, 'utf8')));
+    compiled.set(name, validate);
+  }
+  expect(validate(body), `${name}: ${JSON.stringify(validate.errors)}`).toBe(true);
+}
+
+const org = { 'x-user-id': 'org-1' };
+const { app } = buildApp({ repo: new MemoryEventsRepo(), ping: async () => {} });
+afterAll(() => app.close());
+
+describe('catalog answers keep the HTTP contract', () => {
+  it('create, publish, read by id and by slug, list: catalog.event and catalog.event-page', async () => {
+    for (const input of [eventInput(), eventInputV2()]) {
+      const created = await app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: input });
+      expect(created.statusCode).toBe(201);
+      expectContract('catalog.event', created.json());
+      const { id } = created.json() as { id: string };
+      const published = await app.inject({ method: 'POST', url: `/v1/events/${id}/publish`, headers: org });
+      expect(published.statusCode).toBe(200);
+      expectContract('catalog.event', published.json());
+      expectContract('catalog.event', (await app.inject({ url: `/v1/events/${id}` })).json());
+      expectContract('catalog.event', (await app.inject({ url: `/v1/events/slug/${input.slug}` })).json());
+    }
+    const page = await app.inject({ url: '/v1/events?status=published&limit=1' });
+    expectContract('catalog.event-page', page.json());
+    expect((page.json() as { nextCursor: unknown }).nextCursor).not.toBeNull();
+  });
+
+  it('errors: the error body', async () => {
+    for (const res of [
+      await app.inject({ method: 'POST', url: '/v1/events', payload: eventInput() }),
+      await app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: { ...eventInput(), currency: 'usd' } }),
+      await app.inject({ url: '/v1/events/slug/no-such-event' }),
+      await app.inject({ url: '/v1/events/00000000-0000-4000-8000-000000000000' }),
+    ]) {
+      expect(res.statusCode).toBeGreaterThanOrEqual(400);
+      expectContract('error', res.json());
+    }
+  });
+});
