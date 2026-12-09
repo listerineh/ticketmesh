@@ -24,7 +24,7 @@ It is a learning and portfolio project, built from scratch one thin vertical sli
 > - live notifications over WebSocket, load-tested with k6;
 > - Terraform for GCP, tested on mock providers but not yet applied.
 >
-> In progress: phase 12, venues and mixed inventory, built together with [TicketStudio](https://github.com/listerineh/ticketstudio). Done so far: standing zones, purchase limits, orders from a hold, the buyer's order list, and a public live channel per event that updates every open seat map. Next on GCP: phase 10, the first apply. See the [roadmap](#roadmap).
+> In progress: phase 12, venues and mixed inventory, built together with [TicketStudio](https://github.com/listerineh/ticketstudio). Done so far: standing zones, purchase limits, orders from a hold, the buyer's order list, a public live channel per event that updates every open seat map, the [architecture in C4](docs/architecture.md), an HTTP contract both repos test against the same JSON Schemas, and [Grafana dashboards and Jaeger search](docs/observability.md) that work out of the box. Next on GCP: phase 10, the first apply. See the [roadmap](#roadmap).
 
 ## Architecture
 
