@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // The organizer is seeded by compose (AUTH_DEV_SEED_ORGANIZER). These are
@@ -210,4 +211,57 @@ func TestServiceTokenThroughGateway(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized || body["error"] != "invalid_client" {
 		t.Fatalf("wrong secret: %d %v", resp.StatusCode, body)
 	}
+}
+
+// TestRefreshTokensThroughGateway is C9 end to end: a login's refresh token
+// rotates, a repeat within the grace window gets the same answer, and a spent
+// token that comes back later revokes its family.
+func TestRefreshTokensThroughGateway(t *testing.T) {
+	base := gatewayURL(t)
+	creds := map[string]string{"email": "refresh-" + suffix() + "@ticketmesh.test", "password": "a-long-buyer-password"}
+	if resp, body := do(t, http.MethodPost, base+"/v1/auth/register", creds, nil); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register: %d %s", resp.StatusCode, body)
+	}
+	type pair struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	read := func(resp *http.Response, body []byte) pair {
+		t.Helper()
+		var p pair
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &p) != nil || p.RefreshToken == "" {
+			t.Fatalf("want a pair: %d %s", resp.StatusCode, body)
+		}
+		return p
+	}
+	refresh := func(rt string) (*http.Response, []byte) {
+		return do(t, http.MethodPost, base+"/v1/auth/refresh", map[string]string{"refresh_token": rt}, nil)
+	}
+
+	first := read(do(t, http.MethodPost, base+"/v1/auth/token", creds, nil))
+	second := read(refresh(first.RefreshToken))
+	if second.RefreshToken == first.RefreshToken || claimsOf(t, second.AccessToken)["sub"] != claimsOf(t, first.AccessToken)["sub"] {
+		t.Fatal("refresh did not rotate, or changed the user")
+	}
+	if again := read(refresh(first.RefreshToken)); again.RefreshToken != second.RefreshToken {
+		t.Fatal("a repeat within the grace window must get the same refresh token")
+	}
+
+	// The new access token works where the old one did.
+	if r, b := do(t, http.MethodGet, base+"/v1/orders", nil, bearer(second.AccessToken)); r.StatusCode != http.StatusOK {
+		t.Fatalf("refreshed token refused: %d %s", r.StatusCode, b)
+	}
+
+	t.Run("a spent token after the grace window revokes the family", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("waits out the 5 s grace window")
+		}
+		time.Sleep(6 * time.Second)
+		for name, rt := range map[string]string{"the spent token": first.RefreshToken, "its successor": second.RefreshToken} {
+			r, b := refresh(rt)
+			if r.StatusCode != http.StatusUnauthorized || !strings.Contains(string(b), "invalid_refresh") {
+				t.Errorf("%s: %d %s", name, r.StatusCode, b)
+			}
+		}
+	})
 }

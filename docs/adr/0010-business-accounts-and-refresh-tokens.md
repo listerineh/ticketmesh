@@ -26,14 +26,17 @@ The organizer role cannot say whose events are whose. Access tokens last 15 minu
 - **Who checks the role:** auth itself. It has no sidecar in front; it verifies the bearer token with its own key set, exactly as a sidecar does with the published JWKS. The gateway routes `/v1/admin` to auth.
 
 **Refresh tokens (C9, task a3).**
-- **Issue:** `POST /v1/auth/token` returns a refresh token beside the access token. It is 32 random bytes, stored only as a SHA-256 hash; a high-entropy token needs no slow hash. It lasts 30 days.
-- **Rotate:** `POST /v1/auth/refresh` spends it and answers a new pair in the same family.
-- **Reuse:** a spent token presented again within a **5 s grace window** gets the same answer again. Two requests from one browser can race to spend one token, and the second must not log the user out. Later than that, the token is taken as stolen: the whole family is revoked and every token in it refused.
+- **Issue:** `POST /v1/auth/token` returns a refresh token beside the access token, and starts a family. The first token is 32 random bytes. Only SHA-256 hashes are stored; a high-entropy token needs no slow hash. A token lasts 30 days unused (`AUTH_REFRESH_TTL`).
+- **Rotate:** `POST /v1/auth/refresh` spends it and answers a new pair in the same family. The access token is minted from the account as it is now, so a changed role or business shows on the next refresh.
+- **The successor is derived, not random:** HMAC-SHA256 of the spent token, keyed by a hash of the signing key under its own label. Only auth can compute it, and nothing but its hash is stored.
+- **Reuse:** a spent token presented again within a **5 s grace window** (`AUTH_REFRESH_GRACE`) gets the same successor again, because the derivation is the same. Two requests from one browser can race to spend one token; the second must not log the user out, and the family gains one member, not two. A row lock makes concurrent spends take turns. Later than that, the token is taken as stolen: the whole family is revoked and every token in it refused.
 - **Revoked or expired:** 401 `invalid_refresh`. The client starts a new session.
 
 ## Consequences
 
 - **Ownership by business:** catalog and the venue library can check `business_id` against the resource's owner (task a4), instead of the user who created it.
 - **Revocation:** access tokens still cannot be revoked; they last 15 minutes. A revoked family stops renewing at once.
-- **The grace window:** within 5 s, a thief holding a just-spent token gets the same pair as the owner. This is the trade-off accepted for concurrent requests; the family dies on the next late reuse.
+- **The grace window:** within 5 s, a thief holding a just-spent token gets the same refresh token as the owner. This is the trade-off accepted for concurrent requests; the family dies on the next late reuse.
+- **Key rotation:** the derivation key changes with the signing key. A repeat that straddles a rotation, inside the 5 s window, gets a second successor in the same family instead of the first; both stay valid.
+- **Spent and expired rows stay** in `refresh_tokens` until a cleanup job exists; at 30 days a row, the table grows with logins and refreshes.
 - **No email verification yet:** an admin types the member's email, so the address is as good as the admin's word.

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,9 +21,57 @@ import (
 )
 
 type memUsers struct {
-	mu      sync.Mutex
-	users   map[string]store.User
-	clients map[string]store.Client
+	mu       sync.Mutex
+	users    map[string]store.User
+	clients  map[string]store.Client
+	refresh  map[string]*memRefresh // by hex of the hash
+	families map[string]bool        // revoked
+}
+
+type memRefresh struct {
+	family, userID string
+	expiresAt      time.Time
+	spentAt        *time.Time
+}
+
+// The in-memory store keeps the same rules as store.SpendRefresh; the
+// Postgres version is tested in store_integration_test.go.
+func (m *memUsers) IssueRefresh(_ context.Context, userID string, hash []byte, expiresAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refresh[string(hash)] = &memRefresh{family: "fam-" + string(hash[:4]), userID: userID, expiresAt: expiresAt}
+	return nil
+}
+
+func (m *memUsers) SpendRefresh(_ context.Context, oldHash, nextHash []byte, now time.Time, grace, ttl time.Duration) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.refresh[string(oldHash)]
+	if !ok || m.families[t.family] || !now.Before(t.expiresAt) {
+		return "", store.ErrRefreshInvalid
+	}
+	if t.spentAt != nil && now.Sub(*t.spentAt) > grace {
+		m.families[t.family] = true
+		return "", store.ErrRefreshReused
+	}
+	if t.spentAt == nil {
+		t.spentAt = &now
+	}
+	if _, ok := m.refresh[string(nextHash)]; !ok {
+		m.refresh[string(nextHash)] = &memRefresh{family: t.family, userID: t.userID, expiresAt: now.Add(ttl)}
+	}
+	return t.userID, nil
+}
+
+func (m *memUsers) ByID(_ context.Context, id string) (store.User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, u := range m.users {
+		if u.ID == id {
+			return u, nil
+		}
+	}
+	return store.User{}, store.ErrNotFound
 }
 
 func (m *memUsers) ClientByID(_ context.Context, id string) (store.Client, error) {
@@ -71,6 +120,17 @@ func (m *memUsers) Ping(context.Context) error { return nil }
 
 var now = time.Unix(1_800_000_000, 0)
 
+// clock moves the API's time forward from now; tests reset it (none run in parallel).
+var clock atomic.Value
+
+func init() { clock.Store(time.Duration(0)) }
+
+func advance(t *testing.T, d time.Duration) {
+	t.Helper()
+	clock.Store(clock.Load().(time.Duration) + d)
+	t.Cleanup(func() { clock.Store(time.Duration(0)) })
+}
+
 const ordersSecret = "test-orders-client-secret-0123456789"
 
 func setup(t *testing.T) (http.Handler, *memUsers, *token.KeySet) {
@@ -87,13 +147,13 @@ func setup(t *testing.T) (http.Handler, *memUsers, *token.KeySet) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	users := &memUsers{users: map[string]store.User{}, clients: map[string]store.Client{
+	users := &memUsers{users: map[string]store.User{}, refresh: map[string]*memRefresh{}, families: map[string]bool{}, clients: map[string]store.Client{
 		"orders": {ID: "orders", SecretHash: secretHash, Roles: []string{"service"}},
 	}}
 	h := New(users, ks, Config{
 		Issuer: "http://auth:8081", Audience: "ticketmesh", TokenTTL: 15 * time.Minute, ServiceTokenTTL: 5 * time.Minute,
 		Hashing: password.Params{MemoryKiB: 1024, Time: 1, Threads: 1},
-		Now:     func() time.Time { return now },
+		Now:     func() time.Time { return now.Add(clock.Load().(time.Duration)) },
 		Logger:  slog.New(slog.DiscardHandler),
 	})
 	return h, users, ks
@@ -339,7 +399,8 @@ func login(t *testing.T, h http.Handler, email string) string {
 
 func verify(t *testing.T, ks *token.KeySet, raw string) token.Claims {
 	t.Helper()
-	c, err := token.Verifier{Keys: ks.Lookup, Issuer: "http://auth:8081", Audience: "ticketmesh", Now: func() time.Time { return now }}.Verify(raw)
+	at := now.Add(clock.Load().(time.Duration))
+	c, err := token.Verifier{Keys: ks.Lookup, Issuer: "http://auth:8081", Audience: "ticketmesh", Now: func() time.Time { return at }}.Verify(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -436,5 +497,149 @@ func TestAdminEndpointRefuses(t *testing.T) {
 	}
 	if _, err := users.ByEmail(context.Background(), "new@biz.test"); err == nil {
 		t.Fatal("a refused request created an account")
+	}
+}
+
+type pair struct {
+	AccessToken      string `json:"access_token"`
+	ExpiresIn        int    `json:"expires_in"`
+	RefreshToken     string `json:"refresh_token"`
+	RefreshExpiresIn int    `json:"refresh_expires_in"`
+}
+
+func tokens(t *testing.T, rec *httptest.ResponseRecorder) pair {
+	t.Helper()
+	var p pair
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &p) != nil {
+		t.Fatalf("want a token pair, got %d %s", rec.Code, rec.Body)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("token pair is cacheable: %q", rec.Header().Get("Cache-Control"))
+	}
+	return p
+}
+
+func refreshWith(t *testing.T, h http.Handler, rt string) *httptest.ResponseRecorder {
+	t.Helper()
+	return call(t, h, http.MethodPost, "/v1/auth/refresh", map[string]string{"refresh_token": rt})
+}
+
+func expectInvalidRefresh(t *testing.T, rec *httptest.ResponseRecorder, what string) {
+	t.Helper()
+	if rec.Code != http.StatusUnauthorized || code(t, rec) != "invalid_refresh" {
+		t.Fatalf("%s: %d %s", what, rec.Code, rec.Body)
+	}
+}
+
+func TestLoginReturnsARefreshTokenThatRotates(t *testing.T) {
+	h, users, ks := setup(t)
+	seedUser(t, users, "ana@example.com", []string{"buyer"})
+	first := tokens(t, call(t, h, http.MethodPost, "/v1/auth/token", map[string]string{"email": "ana@example.com", "password": "a-long-password-1"}))
+	if !token.WellFormedRefresh(first.RefreshToken) || first.RefreshExpiresIn != 30*24*3600 {
+		t.Fatalf("login pair %+v", first)
+	}
+
+	advance(t, 14*time.Minute)
+	second := tokens(t, refreshWith(t, h, first.RefreshToken))
+	if second.RefreshToken == first.RefreshToken || second.AccessToken == first.AccessToken {
+		t.Fatal("a refresh must rotate both tokens")
+	}
+	c := verify(t, ks, second.AccessToken)
+	if c.Subject != "user-ana@example.com" || c.ExpiresAt != now.Add(14*time.Minute+15*time.Minute).Unix() {
+		t.Fatalf("refreshed claims %+v", c)
+	}
+	// The successor rotates in turn.
+	third := tokens(t, refreshWith(t, h, second.RefreshToken))
+	if third.RefreshToken == second.RefreshToken {
+		t.Fatal("the successor did not rotate")
+	}
+}
+
+func TestRefreshGraceReuseAndRevocation(t *testing.T) {
+	h, users, _ := setup(t)
+	seedUser(t, users, "ana@example.com", []string{"buyer"})
+	first := tokens(t, call(t, h, http.MethodPost, "/v1/auth/token", map[string]string{"email": "ana@example.com", "password": "a-long-password-1"}))
+	second := tokens(t, refreshWith(t, h, first.RefreshToken))
+
+	// Two requests raced: the late one, within 5 s, gets the same refresh token.
+	advance(t, 5*time.Second)
+	again := tokens(t, refreshWith(t, h, first.RefreshToken))
+	if again.RefreshToken != second.RefreshToken {
+		t.Fatal("a repeat within grace must answer the same successor")
+	}
+
+	// Later, the spent token is taken as stolen: refused, and the family with it.
+	advance(t, time.Second)
+	expectInvalidRefresh(t, refreshWith(t, h, first.RefreshToken), "late reuse")
+	expectInvalidRefresh(t, refreshWith(t, h, second.RefreshToken), "successor of a revoked family")
+
+	// A new login is a new family.
+	fresh := tokens(t, call(t, h, http.MethodPost, "/v1/auth/token", map[string]string{"email": "ana@example.com", "password": "a-long-password-1"}))
+	tokens(t, refreshWith(t, h, fresh.RefreshToken))
+}
+
+func TestRefreshRefusals(t *testing.T) {
+	h, users, _ := setup(t)
+	seedUser(t, users, "ana@example.com", []string{"buyer"})
+	p := tokens(t, call(t, h, http.MethodPost, "/v1/auth/token", map[string]string{"email": "ana@example.com", "password": "a-long-password-1"}))
+
+	expectInvalidRefresh(t, refreshWith(t, h, ""), "empty")
+	expectInvalidRefresh(t, refreshWith(t, h, "not-a-token"), "malformed")
+	expectInvalidRefresh(t, refreshWith(t, h, token.NewRefresh()), "unknown")
+	if rec := call(t, h, http.MethodPost, "/v1/auth/refresh", `{"refresh_token":"x","extra":1}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field: %d", rec.Code)
+	}
+	advance(t, 30*24*time.Hour)
+	expectInvalidRefresh(t, refreshWith(t, h, p.RefreshToken), "expired")
+}
+
+func TestRefreshMintsFromTheAccountAsItIsNow(t *testing.T) {
+	h, users, ks := setup(t)
+	seedUser(t, users, "ana@example.com", []string{"buyer"})
+	p := tokens(t, call(t, h, http.MethodPost, "/v1/auth/token", map[string]string{"email": "ana@example.com", "password": "a-long-password-1"}))
+	u := users.users["ana@example.com"]
+	u.Roles, u.BusinessID = []string{"business"}, "biz-1"
+	users.users["ana@example.com"] = u
+
+	c := verify(t, ks, tokens(t, refreshWith(t, h, p.RefreshToken)).AccessToken)
+	if !c.HasRole("business") || c.HasRole("buyer") || c.BusinessID != "biz-1" {
+		t.Fatalf("claims after a role change %+v", c)
+	}
+}
+
+func TestConcurrentRefreshesShareOneSuccessor(t *testing.T) {
+	h, users, _ := setup(t)
+	seedUser(t, users, "ana@example.com", []string{"buyer"})
+	p := tokens(t, call(t, h, http.MethodPost, "/v1/auth/token", map[string]string{"email": "ana@example.com", "password": "a-long-password-1"}))
+
+	var wg sync.WaitGroup
+	got := make(chan string, 20)
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := refreshWith(t, h, p.RefreshToken)
+			var q pair
+			_ = json.Unmarshal(rec.Body.Bytes(), &q)
+			if rec.Code != http.StatusOK {
+				got <- "status " + http.StatusText(rec.Code)
+				return
+			}
+			got <- q.RefreshToken
+		}()
+	}
+	wg.Wait()
+	close(got)
+	var first string
+	for rt := range got {
+		if first == "" {
+			first = rt
+		}
+		if rt != first || !token.WellFormedRefresh(rt) {
+			t.Fatalf("concurrent refreshes answered %q and %q", first, rt)
+		}
+	}
+	if len(users.refresh) != 2 {
+		t.Fatalf("family has %d tokens, want the spent one and one successor", len(users.refresh))
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -121,6 +122,21 @@ func (s *Store) ByEmail(ctx context.Context, email string) (User, error) {
 	return u, err
 }
 
+// ByID finds a user by id: a refresh mints the access token from the account as
+// it is now, so a changed role or business takes effect on the next refresh.
+func (s *Store) ByID(ctx context.Context, id string) (User, error) {
+	var u User
+	err := s.pool.QueryRow(ctx,
+		`SELECT u.id::text, u.email, u.password_hash, u.roles, coalesce(m.business_id::text, '')
+		   FROM users u LEFT JOIN business_members m ON m.user_id = u.id
+		  WHERE u.id::text = $1`, id).
+		Scan(&u.ID, &u.Email, &u.PasswordHash, &u.Roles, &u.BusinessID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return User{}, ErrNotFound
+	}
+	return u, err
+}
+
 // Upsert creates the user or resets its password and roles. Used only by the
 // dev seed; never exposed over HTTP.
 func (s *Store) Upsert(ctx context.Context, email, hash string, roles []string) error {
@@ -206,4 +222,78 @@ func (s *Store) CreateBusiness(ctx context.Context, name, email, hash string) (B
 		return Business{}, err
 	}
 	return b, tx.Commit(ctx)
+}
+
+var (
+	// ErrRefreshInvalid means the refresh token is unknown, expired or revoked.
+	ErrRefreshInvalid = errors.New("store: refresh token is not valid")
+	// ErrRefreshReused means a spent token came back after the grace window:
+	// its family is now revoked (ADR 0010).
+	ErrRefreshReused = errors.New("store: refresh token reused; family revoked")
+)
+
+// IssueRefresh starts a family for a login with its first token.
+func (s *Store) IssueRefresh(ctx context.Context, userID string, hash []byte, expiresAt time.Time) error {
+	_, err := s.pool.Exec(ctx,
+		`WITH f AS (INSERT INTO refresh_families (user_id) VALUES ($1::uuid) RETURNING id)
+		 INSERT INTO refresh_tokens (hash, family_id, expires_at) SELECT $2, id, $3 FROM f`,
+		userID, hash, expiresAt)
+	return err
+}
+
+// SpendRefresh spends the token hashed as oldHash and adds its successor,
+// hashed as nextHash, to the family, and returns the user. The successor is
+// derived from the spent token, so a repeat within grace adds nothing and the
+// caller hands back the same token. The row lock makes concurrent spends of one
+// token take turns: the first spends it, the rest are repeats.
+func (s *Store) SpendRefresh(ctx context.Context, oldHash, nextHash []byte, now time.Time, grace, ttl time.Duration) (string, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var (
+		family, userID string
+		expiresAt      time.Time
+		spentAt        *time.Time
+		revoked        bool
+	)
+	err = tx.QueryRow(ctx,
+		`SELECT t.family_id::text, f.user_id::text, t.expires_at, t.spent_at, f.revoked_at IS NOT NULL
+		   FROM refresh_tokens t JOIN refresh_families f ON f.id = t.family_id
+		  WHERE t.hash = $1 FOR UPDATE OF t, f`, oldHash).
+		Scan(&family, &userID, &expiresAt, &spentAt, &revoked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrRefreshInvalid
+	}
+	if err != nil {
+		return "", err
+	}
+	if revoked || !now.Before(expiresAt) {
+		return "", ErrRefreshInvalid
+	}
+	if spentAt != nil && now.Sub(*spentAt) > grace {
+		if _, err := tx.Exec(ctx, `UPDATE refresh_families SET revoked_at = $2 WHERE id = $1::uuid`, family, now); err != nil {
+			return "", err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return "", err
+		}
+		return "", ErrRefreshReused
+	}
+	if spentAt == nil {
+		if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET spent_at = $2 WHERE hash = $1`, oldHash, now); err != nil {
+			return "", err
+		}
+	}
+	// A repeat within grace finds the successor there already. It is added
+	// again only if the derivation key changed in between (a signing-key
+	// rotation inside the window), as a sibling in the same family.
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO refresh_tokens (hash, family_id, expires_at) VALUES ($1, $2::uuid, $3) ON CONFLICT (hash) DO NOTHING`,
+		nextHash, family, now.Add(ttl)); err != nil {
+		return "", err
+	}
+	return userID, tx.Commit(ctx)
 }

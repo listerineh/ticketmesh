@@ -292,6 +292,10 @@ services:
       AUTH_ISSUER: "http://auth:8081"
       AUTH_AUDIENCE: ticketmesh
       AUTH_TOKEN_TTL: 15m
+      # Refresh tokens (ADR 0010): 30 days unused; a spent one may come back
+      # within 5 s (two requests racing) and get the same answer.
+      AUTH_REFRESH_TTL: 720h
+      AUTH_REFRESH_GRACE: 5s
       AUTH_DRAIN_DELAY: 1s
       # Dev/e2e only: test credentials, also used by e2e/. Never set in a real deployment.
       AUTH_DEV_SEED_ORGANIZER: "organizer@ticketmesh.test:local-organizer-pass"

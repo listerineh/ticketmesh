@@ -33,6 +33,7 @@ var routes = []struct {
 }{
 	{"POST", regexp.MustCompile(`^/v1/auth/register$`), "auth.registered"},
 	{"POST", regexp.MustCompile(`^/v1/auth/token$`), "auth.token"},
+	{"POST", regexp.MustCompile(`^/v1/auth/refresh$`), "auth.token"},
 	{"POST", regexp.MustCompile(`^/v1/admin/businesses$`), "admin.business"},
 	{"GET", regexp.MustCompile(`^/v1/events$`), "catalog.event-page"},
 	{"POST", regexp.MustCompile(`^/v1/events$`), "catalog.event"},

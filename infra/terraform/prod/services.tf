@@ -66,6 +66,8 @@ module "auth" {
     AUTH_AUDIENCE          = "ticketmesh"
     AUTH_TOKEN_TTL         = "15m"
     AUTH_SERVICE_TOKEN_TTL = "5m"
+    AUTH_REFRESH_TTL       = "720h"
+    AUTH_REFRESH_GRACE     = "5s"
     AUTH_DRAIN_DELAY       = "1s"
   })
   secret_env = {

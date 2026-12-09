@@ -90,6 +90,8 @@ func serve(logger *slog.Logger) error {
 	seedAdmin := env.String("AUTH_DEV_SEED_ADMIN", "")
 	seedClients := env.String("AUTH_DEV_SEED_CLIENTS", "")
 	serviceTTL := env.Duration("AUTH_SERVICE_TOKEN_TTL", 5*time.Minute)
+	refreshTTL := env.Duration("AUTH_REFRESH_TTL", 30*24*time.Hour)
+	refreshGrace := env.Duration("AUTH_REFRESH_GRACE", 5*time.Second)
 	if err := env.Err(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -145,6 +147,7 @@ func serve(logger *slog.Logger) error {
 	lc := &httpx.Lifecycle{}
 	api := authapi.New(users, keys, authapi.Config{
 		Issuer: strings.TrimRight(issuer.String(), "/"), Audience: audience, TokenTTL: ttl, ServiceTokenTTL: serviceTTL,
+		RefreshTTL: refreshTTL, RefreshGrace: refreshGrace,
 		Hashing: password.Default, Lifecycle: lc, Logger: logger,
 	})
 	handler := otelhttp.NewHandler(api, "auth",

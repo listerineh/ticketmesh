@@ -2,11 +2,13 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io/fs"
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -25,7 +27,7 @@ func testPool(t *testing.T) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS business_members, businesses, users, clients, schema_migrations`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS refresh_tokens, refresh_families, business_members, businesses, users, clients, schema_migrations`); err != nil {
 		t.Fatal(err)
 	}
 	return pool
@@ -194,5 +196,121 @@ func TestCreateBusinessWithItsMember(t *testing.T) {
 	var n int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM businesses`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("businesses after a taken email: %d %v", n, err)
+	}
+}
+
+func refreshHash(s string) []byte { h := sha256.Sum256([]byte(s)); return h[:] }
+
+func TestRefreshRotationReuseGraceAndExpiry(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	if _, err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	s := New(pool)
+	uid, err := s.Create(ctx, "r@example.com", "h", []string{"buyer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	const grace, ttl = 5 * time.Second, time.Hour
+	if err := s.IssueRefresh(ctx, uid, refreshHash("r1"), t0.Add(ttl)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rotation: r1 is spent for r2, and the user comes back.
+	if got, err := s.SpendRefresh(ctx, refreshHash("r1"), refreshHash("r2"), t0, grace, ttl); err != nil || got != uid {
+		t.Fatalf("rotate: %q %v", got, err)
+	}
+	// Within grace, r1 again answers the same user and adds nothing.
+	if got, err := s.SpendRefresh(ctx, refreshHash("r1"), refreshHash("r2"), t0.Add(grace), grace, ttl); err != nil || got != uid {
+		t.Fatalf("repeat within grace: %q %v", got, err)
+	}
+	// r2 keeps working.
+	if _, err := s.SpendRefresh(ctx, refreshHash("r2"), refreshHash("r3"), t0.Add(10*time.Second), grace, ttl); err != nil {
+		t.Fatalf("successor: %v", err)
+	}
+	// r1 after the window: reuse, and the whole family goes.
+	if _, err := s.SpendRefresh(ctx, refreshHash("r1"), refreshHash("r2"), t0.Add(grace+time.Second), grace, ttl); !errors.Is(err, ErrRefreshReused) {
+		t.Fatalf("late reuse: %v", err)
+	}
+	if _, err := s.SpendRefresh(ctx, refreshHash("r3"), refreshHash("r4"), t0.Add(11*time.Second), grace, ttl); !errors.Is(err, ErrRefreshInvalid) {
+		t.Fatalf("a token of a revoked family: %v", err)
+	}
+
+	// Another login is another family, untouched by that revocation.
+	if err := s.IssueRefresh(ctx, uid, refreshHash("other"), t0.Add(ttl)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SpendRefresh(ctx, refreshHash("unknown"), refreshHash("x"), t0, grace, ttl); !errors.Is(err, ErrRefreshInvalid) {
+		t.Fatalf("unknown: %v", err)
+	}
+	// Expiry: at expires_at the token is refused, and that is not a reuse.
+	if _, err := s.SpendRefresh(ctx, refreshHash("other"), refreshHash("o2"), t0.Add(ttl), grace, ttl); !errors.Is(err, ErrRefreshInvalid) {
+		t.Fatalf("expired: %v", err)
+	}
+}
+
+func TestConcurrentRefreshesMakeOneSuccessor(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	if _, err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	s := New(pool)
+	uid, err := s.Create(ctx, "c@example.com", "h", []string{"buyer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now().UTC()
+	if err := s.IssueRefresh(ctx, uid, refreshHash("c1"), t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 20)
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := s.SpendRefresh(ctx, refreshHash("c1"), refreshHash("c2"), t0, 5*time.Second, time.Hour)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("a concurrent refresh failed: %v", err)
+		}
+	}
+	var members int
+	var revoked bool
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*), bool_or(f.revoked_at IS NOT NULL) FROM refresh_tokens t JOIN refresh_families f ON f.id = t.family_id`).
+		Scan(&members, &revoked); err != nil {
+		t.Fatal(err)
+	}
+	if members != 2 || revoked {
+		t.Fatalf("family: %d members (want the spent one and one successor), revoked=%v", members, revoked)
+	}
+}
+
+func TestByID(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	if _, err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	s := New(pool)
+	b, err := s.CreateBusiness(ctx, "Biz", "m@biz.test", "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, err := s.ByID(ctx, b.MemberID); err != nil || u.BusinessID != b.ID || u.Email != "m@biz.test" {
+		t.Fatalf("by id: %+v %v", u, err)
+	}
+	if _, err := s.ByID(ctx, "not-a-uuid"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown id: %v", err)
 	}
 }

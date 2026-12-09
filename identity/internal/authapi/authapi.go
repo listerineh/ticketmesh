@@ -25,6 +25,9 @@ type Users interface {
 	ByEmail(ctx context.Context, email string) (store.User, error)
 	ClientByID(ctx context.Context, id string) (store.Client, error)
 	CreateBusiness(ctx context.Context, name, email, hash string) (store.Business, error)
+	ByID(ctx context.Context, id string) (store.User, error)
+	IssueRefresh(ctx context.Context, userID string, hash []byte, expiresAt time.Time) error
+	SpendRefresh(ctx context.Context, oldHash, nextHash []byte, now time.Time, grace, ttl time.Duration) (string, error)
 	Ping(ctx context.Context) error
 }
 
@@ -43,10 +46,15 @@ type Config struct {
 	// ServiceTokenTTL is shorter than TokenTTL: services fetch a new token
 	// cheaply and often, so a leaked one is useful for less time.
 	ServiceTokenTTL time.Duration
-	Hashing         password.Params
-	Now             func() time.Time
-	Lifecycle       *httpx.Lifecycle
-	Logger          *slog.Logger
+	// RefreshTTL is how long a refresh token lasts unused (30 days); each
+	// refresh starts it again. RefreshGrace is how late a spent one may come
+	// back and still get the same answer (ADR 0010).
+	RefreshTTL   time.Duration
+	RefreshGrace time.Duration
+	Hashing      password.Params
+	Now          func() time.Time
+	Lifecycle    *httpx.Lifecycle
+	Logger       *slog.Logger
 }
 
 const maxBody = 16 << 10
@@ -56,10 +64,17 @@ func New(users Users, keys Keys, cfg Config) http.Handler {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.RefreshTTL == 0 {
+		cfg.RefreshTTL = 30 * 24 * time.Hour
+	}
+	if cfg.RefreshGrace == 0 {
+		cfg.RefreshGrace = 5 * time.Second
+	}
 	a := &api{users: users, keys: keys, cfg: cfg}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/auth/register", a.register)
 	mux.HandleFunc("POST /v1/auth/token", a.token)
+	mux.HandleFunc("POST /v1/auth/refresh", a.refresh)
 	mux.HandleFunc("POST /v1/admin/businesses", a.createBusiness)
 	mux.HandleFunc("GET /.well-known/jwks.json", a.jwks)
 	mux.HandleFunc("GET /.well-known/openid-configuration", a.discovery)
@@ -155,6 +170,57 @@ func (a *api) token(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	refresh := token.NewRefresh()
+	if err := a.users.IssueRefresh(r.Context(), u.ID, token.HashRefresh(refresh), a.cfg.Now().Add(a.cfg.RefreshTTL)); err != nil {
+		a.internal(w, r, err)
+		return
+	}
+	a.issue(w, r, u, refresh)
+}
+
+// refresh is C9: it spends a refresh token and answers the next pair. Every
+// refusal looks the same to the client; reuse is logged, since it may be theft.
+func (a *api) refresh(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := httpx.DecodeJSON(w, r, maxBody, &in); err != nil {
+		httpx.WriteError(w, r, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if !token.WellFormedRefresh(in.RefreshToken) {
+		a.invalidRefresh(w, r)
+		return
+	}
+	next := token.NextRefresh(a.keys.Signer(), in.RefreshToken)
+	userID, err := a.users.SpendRefresh(r.Context(), token.HashRefresh(in.RefreshToken), token.HashRefresh(next),
+		a.cfg.Now(), a.cfg.RefreshGrace, a.cfg.RefreshTTL)
+	switch {
+	case errors.Is(err, store.ErrRefreshReused):
+		a.cfg.Logger.WarnContext(r.Context(), "refresh token reused after the grace window; family revoked")
+		a.invalidRefresh(w, r)
+		return
+	case errors.Is(err, store.ErrRefreshInvalid):
+		a.invalidRefresh(w, r)
+		return
+	case err != nil:
+		a.internal(w, r, err)
+		return
+	}
+	u, err := a.users.ByID(r.Context(), userID)
+	if errors.Is(err, store.ErrNotFound) {
+		a.invalidRefresh(w, r)
+		return
+	}
+	if err != nil {
+		a.internal(w, r, err)
+		return
+	}
+	a.issue(w, r, u, next)
+}
+
+// issue answers an access token for the account as it is now, with a refresh token.
+func (a *api) issue(w http.ResponseWriter, r *http.Request, u store.User, refresh string) {
 	now := a.cfg.Now()
 	signer := a.keys.Signer()
 	raw, err := token.Sign(signer.Key, signer.Kid, token.Claims{
@@ -174,10 +240,17 @@ func (a *api) token(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
-		"access_token": raw,
-		"token_type":   "Bearer",
-		"expires_in":   int(a.cfg.TokenTTL.Seconds()),
+		"access_token":       raw,
+		"token_type":         "Bearer",
+		"expires_in":         int(a.cfg.TokenTTL.Seconds()),
+		"refresh_token":      refresh,
+		"refresh_expires_in": int(a.cfg.RefreshTTL.Seconds()),
 	})
+}
+
+func (a *api) invalidRefresh(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	httpx.WriteError(w, r, http.StatusUnauthorized, "invalid_refresh", "refresh token is not valid")
 }
 
 // oauthError writes an RFC 6749 §5.2 error. This endpoint answers OAuth
