@@ -8,3 +8,7 @@ services:
     environment:
       GATEWAY_RATELIMIT_WRITE_RPS: "0"
       GATEWAY_RATELIMIT_READ_RPS: "0"
+  # load/live.js opens 500 channels on one event from that one address.
+  notifier:
+    environment:
+      NOTIFIER_EVENT_SOCKETS_PER_IP: "1000"

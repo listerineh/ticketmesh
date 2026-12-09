@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it test-payments test-payments-it test-notifier test-notifier-it gen-python up down e2e load load-availability load-orders logs rotate-keys tf-init tf-check
+.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it test-payments test-payments-it test-notifier test-notifier-it gen-python up down e2e load load-availability load-orders load-live logs rotate-keys tf-init tf-check
 
 MONGO_IT_IMAGE := mongo:8.0.4
 K6_IMAGE       := grafana/k6:1.8.2
@@ -153,6 +153,17 @@ load-orders:
 	@mkdir -p load/results
 	docker run --rm -i --network ticketmesh_default -v "$(CURDIR)/load:/load" -e BASE_URL=http://gateway:8080 \
 	  $(K6_IMAGE) run --summary-export=/load/results/orders-summary.json /load/orders.js 2>&1 | tee load/results/orders-k6.txt; \
+	  status=$${PIPESTATUS[0]}; \
+	  docker compose -f docker-compose.yml up -d --wait >/dev/null; exit $$status
+
+# Load test of an event's live channel (load/live.js, TicketStudio f3): 500 anonymous sockets
+# on one event while a buyer holds and releases 10 times a second; every page must see all
+# 300 changes in order, delivered in p99 < 1 s. Rate limits off, per-client socket cap raised.
+load-live:
+	docker compose -f docker-compose.yml -f load/compose.load.yml up -d --build --wait
+	@mkdir -p load/results
+	docker run --rm -i --network ticketmesh_default -v "$(CURDIR)/load:/load" -e BASE_URL=http://gateway:8080 \
+	  $(K6_IMAGE) run --summary-export=/load/results/live-summary.json /load/live.js 2>&1 | tee load/results/live-k6.txt; \
 	  status=$${PIPESTATUS[0]}; \
 	  docker compose -f docker-compose.yml up -d --wait >/dev/null; exit $$status
 
