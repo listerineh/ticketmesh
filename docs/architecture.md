@@ -1,46 +1,249 @@
 # ticketmesh — architecture
 
-## The system at a glance (local, Docker Compose)
+## Architecture in C4
 
-Every service except the gateway, auth and (locally) payments sits behind its own **auth sidecar**:
+The views follow the [C4 model](https://c4model.com/): system context (level 1), containers (level 2), components of the two services with the most moving parts (level 3), and one dynamic view. The frontend draws its own side in [TicketStudio's architecture](https://github.com/listerineh/ticketstudio/blob/main/docs/architecture.md).
+
+In every view, a solid arrow is a call the caller waits for, and a dotted arrow is asynchronous or in the background: an event, a token fetch, a JWKS refresh. Each arrow names its protocol.
+
+### Level 1: system context
+
+```mermaid
+C4Context
+  title ticketmesh: system context
+
+  Person(buyer, "Buyer", "Browses events, holds seats and standing places, pays, follows the order")
+  Person(organizer, "Organizer", "Creates venues and events, publishes them")
+  Person(admin, "Admin", "Planned: business accounts, unpublish and cancel (phases 11, 13)")
+  System_Ext(studio, "TicketStudio", "SvelteKit storefront and studio; its server is the BFF that holds the session")
+  System(tm, "ticketmesh", "Catalog, seat and zone inventory, orders, the payment saga, notifications")
+  System_Ext(psp, "Payment provider", "Simulated inside payments today, chosen by paymentToken; a real one in phase 17")
+  Person(operator, "Operator", "Runs the stack, reads traces and metrics, plans Terraform")
+
+  Rel(buyer, studio, "Uses", "HTTPS")
+  Rel(organizer, studio, "Uses", "HTTPS")
+  Rel(admin, studio, "Will use", "HTTPS")
+  Rel(studio, tm, "Calls the API with the user's token", "HTTPS, JSON")
+  Rel(buyer, tm, "Order status, an event's live seat map", "WebSocket")
+  Rel(tm, psp, "Charges and refunds", "in process")
+  Rel(operator, tm, "Runs and observes", "Compose, Grafana, Jaeger")
+
+  UpdateLayoutConfig($c4ShapeInRow="3", $c4BoundaryInRow="1")
+```
+
+### Level 2: containers (local, `docker-compose.yml`)
+
+Every container in `docker-compose.yml` appears once. Every service except the gateway, auth and payments sits behind its own **auth sidecar**:
 - the service listens on `127.0.0.1` only, inside the sidecar's network namespace;
 - the sidecar is the only thing that can reach it, and the only thing that turns a credential into an identity (ADR 0004).
 
+**Calls and data.** Who calls whom, and where each service keeps its state.
+
 ```mermaid
-flowchart LR
-    client([client]) -->|HTTPS| gw[gateway<br/><sub>routing · rate limit · breakers · deadlines</sub>]
-    gw --> auth[auth<br/><sub>JWT RS256 · JWKS · OIDC discovery</sub>]
+flowchart TB
+    studio["<b>TicketStudio BFF</b><br/><sub>[Software system]</sub>"]
+    browser(["<b>Browser</b><br/><sub>[Person: buyer]</sub>"])
 
-    subgraph pc[catalog]
-        sc1[sidecar :4000] --> cat[catalog<br/><sub>127.0.0.1:3000</sub>]
+    subgraph tm["ticketmesh [Software system]"]
+        gw["<b>gateway</b><br/><sub>[Container: Go]<br/>routing, rate limit, breakers,<br/>deadlines, X-Client-Ip</sub>"]
+        subgraph pc["catalog pod"]
+            catsc["<b>catalog-sidecar</b><br/><sub>[Container: Go]</sub>"] --> cat["<b>catalog</b><br/><sub>[Container: Node, Fastify]<br/>venues, events, layouts</sub>"]
+        end
+        subgraph pi["inventory pod"]
+            invsc["<b>inventory-sidecar</b><br/><sub>[Container: Go]<br/>HTTP :4000, gRPC :4001</sub>"] --> inv["<b>inventory</b><br/><sub>[Container: Go]<br/>seats, zones, holds</sub>"]
+        end
+        subgraph po["orders pod"]
+            ordsc["<b>orders-sidecar</b><br/><sub>[Container: Go]</sub>"] --> ord["<b>orders</b><br/><sub>[Container: Python, FastAPI]<br/>orders, the saga</sub>"]
+        end
+        subgraph pn["notifier pod"]
+            notsc["<b>notifier-sidecar</b><br/><sub>[Container: Go]</sub>"] --> notif["<b>notifier</b><br/><sub>[Container: Node, Fastify]<br/>notifications, sockets</sub>"]
+        end
+        auth["<b>auth</b><br/><sub>[Container: Go]<br/>users, RS256 tokens, JWKS</sub>"]
+        keygen["<b>auth-keygen</b><br/><sub>[Container: Go, one-shot]<br/>first signing key</sub>"]
+        pay["<b>payments</b><br/><sub>[Container: Python]<br/>charges, refunds;<br/>events only, no HTTP API</sub>"]
+        authdb[("<b>auth-db</b><br/><sub>[Postgres]</sub>")]
+        invdb[("<b>inventory-db</b><br/><sub>[Postgres]</sub>")]
+        orddb[("<b>orders-db</b><br/><sub>[Postgres]</sub>")]
+        paydb[("<b>payments-db</b><br/><sub>[Postgres]</sub>")]
+        mongo[("<b>mongo</b><br/><sub>[MongoDB 8]</sub>")]
+        subgraph obs["telemetry"]
+            otel["<b>otel-collector</b><br/><sub>[Container]</sub>"] --> jaeger["<b>jaeger</b><br/><sub>[traces]</sub>"]
+            otel --> prom["<b>prometheus</b><br/><sub>[metrics]</sub>"]
+            grafana["<b>grafana</b><br/><sub>[dashboards]</sub>"] --> prom & jaeger
+        end
     end
-    subgraph pi[inventory]
-        sc2[sidecar :4000 HTTP<br/>:4001 gRPC] --> inv[inventory<br/><sub>127.0.0.1:8082 · gRPC :9090</sub>]
-    end
-    subgraph po[orders]
-        sc3[sidecar :4000] --> ord[orders<br/><sub>127.0.0.1:8083</sub>]
-    end
-    subgraph pn[notifier]
-        sc4[sidecar :4000<br/><sub>HTTP + WebSocket</sub>] --> notif[notifier<br/><sub>127.0.0.1:3001</sub>]
-    end
-    pay[payments<br/><sub>no HTTP API locally</sub>]
 
-    gw --> sc1 & sc2 & sc3 & sc4
-    ord -->|gRPC + service token| sc2
-    ord -.->|client_credentials| auth
-    sc1 & sc2 & sc3 & sc4 -.->|JWKS, cached| auth
-
-    auth --> pga[(Postgres auth)]
-    inv --> pgi[(Postgres inventory)]
-    ord --> pgo[(Postgres orders)]
-    pay --> pgp[(Postgres payments)]
-    cat & notif --> mongo[(MongoDB API)]
-
-    cat & ord & pay -.->|outbox relay| nats{{NATS JetStream<br/><sub>CATALOG · ORDERS · PAYMENTS · DLQ</sub>}}
-    nats -.->|durable consumers + inbox| inv & ord & pay & notif
+    studio -->|HTTPS, JSON, bearer token| gw
+    browser -->|WebSocket| gw
+    gw -->|HTTP| auth
+    gw -->|HTTP, WebSocket| catsc & invsc & ordsc & notsc
+    ord -->|gRPC h2c, service token| invsc
+    ord -.->|HTTP, client_credentials| auth
+    keygen -.->|key volume| auth
+    auth -->|SQL| authdb
+    inv -->|SQL| invdb
+    ord -->|SQL| orddb
+    pay -->|SQL| paydb
+    cat & notif -->|MongoDB wire| mongo
 ```
 
-Solid arrows are synchronous calls; dotted arrows are asynchronous or background (events, token fetches, JWKS refresh).
+Not drawn, to keep the view readable: every sidecar fetches auth's JWKS over HTTP and caches it, and every service exports traces and metrics to `otel-collector` over OTLP.
+
+**Events.** Each arrow names its NATS subject. "outbox" means written in the same transaction as the change and relayed to JetStream; "core" means plain NATS, fire and forget. Not drawn: the notifier's own fan-out between its replicas, on core `notifier.live.<buyer>` (see its level 3 view).
+
+```mermaid
+flowchart LR
+    cat["<b>catalog</b>"]
+    inv["<b>inventory</b>"]
+    ord["<b>orders</b>"]
+    pay["<b>payments</b>"]
+    notif["<b>notifier</b>"]
+    nats{{"<b>nats</b><br/><sub>[Container: NATS JetStream]<br/>streams CATALOG, ORDERS,<br/>PAYMENTS, DLQ</sub>"}}
+
+    cat -.->|outbox: catalog.event.published| nats
+    ord -.->|outbox: orders.order.*,<br/>orders.refund.requested| nats
+    pay -.->|outbox: payments.payment.*| nats
+    inv -.->|core: inventory.availability.changed| nats
+    nats -.->|catalog.event.published| inv
+    nats -.->|payments.payment.*| ord
+    nats -.->|orders.order.placed,<br/>orders.refund.requested| pay
+    nats -.->|orders.order.paid, cancelled,<br/>expired, refunded;<br/>core: inventory.availability.changed| notif
+```
+
+**On GCP** (`infra/terraform/`, [ADR 0009](adr/0009-gcp-cloud-run-and-pubsub.md)) the same containers are deployed as follows. Nothing is applied yet (phase 10).
+
+| Local container | On GCP |
+|---|---|
+| `gateway` | Cloud Run service `gateway`, the only public one |
+| `auth`, `auth-keygen` | Cloud Run service `auth`; the signing key is a Secret Manager secret mounted as a file, so there is no keygen job |
+| `catalog` + `catalog-sidecar`, `inventory` + `inventory-sidecar`, `orders` + `orders-sidecar`, `notifier` + `notifier-sidecar` | one Cloud Run service each, with the sidecar as the ingress container and the app on loopback |
+| `payments` | Cloud Run service `payments`, with a sidecar there: Pub/Sub push and Scheduler ticks reach `/internal/*` through it |
+| `auth-db`, `inventory-db`, `orders-db`, `payments-db` | one Postgres container on the free `e2-micro` VM, a database and role per service |
+| `mongo` | Firestore Enterprise with MongoDB compatibility, one database |
+| `nats` | Pub/Sub: one topic per stream plus `inventory`, one push subscription per consumer, a dead-letter topic; Cloud Scheduler ticks drain the outboxes |
+| `otel-collector`, `jaeger`, `prometheus`, `grafana` | not deployed; telemetry is off on GCP until ADR 0003 is decided for it |
+
+### Level 3: orders
+
+```mermaid
+flowchart LR
+    sc["<b>orders-sidecar</b><br/><sub>[Container]</sub>"]
+    subgraph orders["orders [Container: Python 3.12, FastAPI]"]
+        api["<b>api</b><br/><sub>[Component]<br/>POST and GET /v1/orders,<br/>GET /v1/orders/{id}; trusts X-User-Id</sub>"]
+        service["<b>service</b><br/><sub>[Component]<br/>placement: claim the Idempotency-Key,<br/>hold over gRPC, write order and outbox</sub>"]
+        saga["<b>saga</b><br/><sub>[Component]<br/>paid, cancelled, refunding, refunded;<br/>the expiry sweeper</sub>"]
+        invc["<b>inventory client</b><br/><sub>[Component]<br/>Hold, Confirm, Release, Get;<br/>deadline-sized timeouts</sub>"]
+        tokens["<b>tokens</b><br/><sub>[Component]<br/>client_credentials, refreshed early</sub>"]
+        consumer["<b>consumer</b><br/><sub>[Component]<br/>JetStream payments.payment.*,<br/>inbox, DLQ</sub>"]
+        push["<b>pubsub</b><br/><sub>[Component]<br/>GCP: /internal/pubsub/*, /internal/tick</sub>"]
+        outbox["<b>outbox relay</b><br/><sub>[Component]<br/>rows to JetStream, Nats-Msg-Id</sub>"]
+        models["<b>models</b><br/><sub>[Component]<br/>SQLAlchemy 2; schema by Alembic</sub>"]
+    end
+    invsc["<b>inventory-sidecar</b><br/><sub>[Container]</sub>"]
+    auth["<b>auth</b><br/><sub>[Container]</sub>"]
+    db[("<b>orders-db</b><br/><sub>[Postgres]</sub>")]
+    nats{{"<b>nats</b><br/><sub>[Container]</sub>"}}
+
+    sc -->|HTTP| api
+    sc -->|HTTP, google rule| push
+    api --> service
+    service --> invc
+    saga --> invc
+    invc -->|gRPC h2c| invsc
+    invc --> tokens
+    tokens -.->|HTTP| auth
+    consumer --> saga
+    push --> saga
+    nats -.->|payments.payment.*| consumer
+    service & saga --> models
+    models -->|SQL| db
+    outbox -->|SQL: unpublished rows| db
+    outbox -.->|orders.order.*, orders.refund.requested| nats
+```
+
+`service` cannot put the database and the gRPC hold in one transaction, so it splits the work: claim the `(buyer, Idempotency-Key)` row, hold with the key `order-<id>`, then write the order and its outbox row (ADR 0006). The saga's states are drawn under [The payment saga](#the-payment-saga-choreography-adr-0007).
+
+### Level 3: notifier
+
+```mermaid
+flowchart LR
+    sc["<b>notifier-sidecar</b><br/><sub>[Container]</sub>"]
+    subgraph notifier["notifier [Container: Node 22, Fastify]"]
+        app["<b>app</b><br/><sub>[Component]<br/>POST /v1/notifications/ws-ticket,<br/>GET /v1/notifications, GET …/ws,<br/>GET …/events/{eventId}/ws</sub>"]
+        store["<b>store</b><br/><sub>[Component]<br/>notifications once per event id;<br/>single-use tickets</sub>"]
+        hub["<b>hub</b><br/><sub>[Component]<br/>buyer sockets on this instance</sub>"]
+        ehub["<b>event hub</b><br/><sub>[Component]<br/>event sockets on this instance;<br/>4 per address and event, 10,000 in all</sub>"]
+        consumer["<b>consumer</b><br/><sub>[Component]<br/>JetStream orders.order.paid, cancelled,<br/>expired, refunded; inbox, DLQ</sub>"]
+        server["<b>server</b><br/><sub>[Component]<br/>core NATS subscriptions,<br/>drain on SIGTERM</sub>"]
+        push["<b>pubsub</b><br/><sub>[Component]<br/>GCP: /internal/pubsub/*</sub>"]
+        events["<b>events</b><br/><sub>[Component]<br/>zod readers of the contracts</sub>"]
+    end
+    gw["<b>gateway</b><br/><sub>[Container]</sub>"]
+    mongo[("<b>mongo</b><br/><sub>[MongoDB API]</sub>")]
+    nats{{"<b>nats</b><br/><sub>[Container]</sub>"}}
+
+    gw -->|HTTP, WebSocket, X-Client-Ip| sc
+    sc -->|HTTP, WebSocket| app
+    sc -->|HTTP, google rule| push
+    app --> store
+    app --> hub & ehub
+    store -->|MongoDB wire| mongo
+    nats -.->|orders.order.*| consumer
+    consumer --> events
+    consumer --> store
+    consumer -.->|core: notifier.live.buyer| nats
+    nats -.->|core: notifier.live.*,<br/>inventory.availability.changed| server
+    server --> hub & ehub
+    push --> events
+    push --> store & hub & ehub
+```
+
+Locally the consumer records a notification once, then publishes it on core NATS so that every replica pushes it to the sockets it holds. On GCP the notifier runs as one instance, and Pub/Sub push hands each message straight to its hubs.
+
+### Dynamic view: hold → order → payment → paid
+
+A buyer on TicketStudio holds two seats, pays with the approved sample card and sees "Paid" without a reload (C4, C5 and the order socket). The steps are numbered as in a C4 dynamic diagram.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor B as Buyer's browser
+    participant S as TicketStudio BFF
+    participant G as gateway
+    participant I as inventory<br/>(via its sidecar)
+    participant O as orders<br/>(via its sidecar)
+    participant N as nats
+    participant P as payments
+    participant W as notifier<br/>(via its sidecar)
+
+    B->>S: Hold 2 (form action)
+    S->>G: POST /v1/inventory/holds, HTTPS
+    G->>I: HTTP, buyer token checked by the sidecar
+    I-->>N: core: inventory.availability.changed
+    I->>G: 201 hold, expiresAt
+    G->>S: 201
+    B->>S: Pay with the sample card
+    S->>G: POST /v1/orders {holdId, paymentToken}, Idempotency-Key
+    G->>O: HTTP
+    O->>I: gRPC GetHold, service token
+    O-->>N: outbox: orders.order.placed
+    O->>S: 201 awaiting_payment
+    S->>B: the order page
+    B->>S: POST /orders/ws-ticket
+    S->>G: POST /v1/notifications/ws-ticket
+    G->>W: HTTP
+    W->>B: single-use ticket, through the BFF
+    B->>G: GET /v1/notifications/ws?ticket=…, WebSocket
+    G->>W: upgrade, ticket redeemed once
+    N-->>P: orders.order.placed
+    P-->>N: outbox: payments.payment.succeeded
+    N-->>O: payments.payment.succeeded
+    O->>I: gRPC ConfirmHold
+    I-->>N: core: inventory.availability.changed
+    O-->>N: outbox: orders.order.paid
+    N-->>W: orders.order.paid
+    W->>B: {type: paid}, WebSocket
+```
 
 ## Services
 

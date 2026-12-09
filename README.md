@@ -113,7 +113,7 @@ flowchart LR
     gw & sc & cat & auth & inv & ord & pay & notif -.->|OTLP| otel
 ```
 
-Thick arrows are the asynchronous flow. [docs/architecture.md](docs/architecture.md) explains each component, and the ADRs record why.
+Thick arrows are the asynchronous flow. [docs/architecture.md](docs/architecture.md#architecture-in-c4) draws the system in C4: context, containers (with how each maps to GCP), the components of orders and the notifier, and a hold followed through to "Paid". It also explains each component, and the ADRs record why.
 
 ### A request, end to end
 
@@ -614,7 +614,7 @@ Full plan: [docs/plan.md](docs/plan.md).
 ## Documentation
 
 - [Spec](docs/spec.md): goals, flows, non-functional requirements
-- [Architecture](docs/architecture.md): services, data, communication, testing strategy
+- [Architecture](docs/architecture.md): C4 views, services, data, communication, testing strategy
 - [Plan](docs/plan.md): phases as vertical slices
 - [Decisions (ADRs)](docs/adr/):
   - [0001](docs/adr/0001-document-store-mongodb-api-on-firestore.md) MongoDB API on Firestore, chosen on cost;

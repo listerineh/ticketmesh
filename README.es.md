@@ -113,7 +113,7 @@ flowchart LR
     gw & sc & cat & auth & inv & ord & pay & notif -.->|OTLP| otel
 ```
 
-Las flechas gruesas son el flujo asíncrono. [docs/architecture.md](docs/architecture.md) explica cada componente, y los ADRs explican por qué.
+Las flechas gruesas son el flujo asíncrono. [docs/architecture.md](docs/architecture.md#architecture-in-c4) dibuja el sistema en C4: contexto, contenedores (con su equivalente en GCP), los componentes de orders y del notifier, y un hold seguido hasta "Paid". También explica cada componente, y los ADRs explican por qué.
 
 ### Una request de punta a punta
 
@@ -614,7 +614,7 @@ Plan completo: [docs/plan.md](docs/plan.md).
 ## Documentación
 
 - [Spec](docs/spec.md): objetivos, flujos, requisitos no funcionales
-- [Arquitectura](docs/architecture.md): servicios, datos, comunicación, estrategia de tests
+- [Arquitectura](docs/architecture.md): vistas C4, servicios, datos, comunicación, estrategia de tests
 - [Plan](docs/plan.md): fases como slices verticales
 - [Decisiones (ADRs)](docs/adr/):
   - [0001](docs/adr/0001-document-store-mongodb-api-on-firestore.md) API de MongoDB sobre Firestore, elegida por costo;
