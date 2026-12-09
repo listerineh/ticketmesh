@@ -24,7 +24,7 @@ Es un proyecto de aprendizaje y portfolio, construido desde cero en slices verti
 > - notificaciones en vivo por WebSocket, probadas con k6;
 > - Terraform para GCP, probado con providers mock pero todavía sin aplicar.
 >
-> En curso: la fase 12, venues e inventario mixto, construida junto con [TicketStudio](https://github.com/listerineh/ticketstudio). Ya están: zonas de pie, límites de compra, órdenes desde un hold, la lista de órdenes del comprador un canal público en vivo por evento que actualiza todos los mapas de asientos abiertos, la [arquitectura en C4](docs/architecture.md), un contrato HTTP que los dos repos prueban contra los mismos JSON Schemas, y [dashboards de Grafana y búsqueda en Jaeger](docs/observability.md) que funcionan de entrada. Lo siguiente en GCP: la fase 10, el primer apply. Ver el [roadmap](#roadmap).
+> En curso: la fase 12, venues e inventario mixto, construida junto con [TicketStudio](https://github.com/listerineh/ticketstudio). Su mitad de la boletería se cerró el 2026-12-09 con el checkpoint F2 de TicketStudio; la biblioteca de venues llega con su estudio (F3). Ya están: zonas de pie, límites de compra, órdenes desde un hold, la lista de órdenes del comprador, un canal público en vivo por evento que actualiza todos los mapas de asientos abiertos, la [arquitectura en C4](docs/architecture.md), un contrato HTTP que los dos repos prueban contra los mismos JSON Schemas, y [dashboards de Grafana y búsqueda en Jaeger](docs/observability.md) que funcionan de entrada. Lo siguiente en GCP: la fase 10, el primer apply. Ver el [roadmap](#roadmap).
 
 ## Arquitectura
 
