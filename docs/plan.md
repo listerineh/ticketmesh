@@ -27,6 +27,12 @@ Each phase is a thin vertical slice: it runs end to end in `docker compose`, has
 
 **Frontend and order of work:** [TicketStudio](https://github.com/listerineh/ticketstudio) (SvelteKit) is the web product on this API: a buyer storefront, a business console (Studio) and an admin console. Phases 11–18 grow with it, and the whole system runs locally (`make up` here, TicketStudio against the gateway), so each backend phase is built and tested together with the frontend phase that needs it: B12 with the storefront, B11 and B12 with Studio, B14 with discovery, B15 with referrals, B13 and B16 with the admin console, B17 with real payments. Phase 10 (first apply on GCP) can run whenever a deployment is wanted; it does not block 11–18. **Speed is the product's differentiator:** every phase that touches a read or write path adds its k6 budget and records the numbers in verified-facts.
 
+**Architecture in C4 and HTTP contracts with TicketStudio** (asked by the owner, 2026-12-08; TicketStudio's slice (g), after (f), planned task by task in its `tasks/plan-storefront.md`):
+- **g1, here:** `docs/architecture.md` in C4 with Mermaid: L1 system context, L2 containers (every Compose service and Cloud Run service once, each arrow with its protocol), L3 for orders (the saga) and the notifier, and a dynamic view hold → order → payment → paid on the socket.
+- **g4, here:** `contracts/http/` holds JSON Schemas for the HTTP and WebSocket API TicketStudio calls (C1–C7, C3's channel messages, the error body), exported from TicketStudio's zod schemas. catalog, inventory, orders and the notifier validate their responses against them in integration tests, the Go e2e validates every response through the gateway, and the event rules on versions apply (a new optional field edits v1; anything else is v2 beside v1).
+- TicketStudio does its side: its own C4 (g2) and the export plus its mock tested against the same files (g3).
+- Defaults proposed, waiting for the owner's approval: Mermaid C4 (a flowchart in C4 notation where it renders badly), consumer-driven JSON Schema rather than Pact (no broker, no new dependency: ajv, `jsonschema` and `santhosh-tekuri/jsonschema` are already used here).
+
 ## Phase 1 in detail (historical: how the first slice was planned)
 
 1. `gateway/`, Go 1.27, stdlib only, packages:
