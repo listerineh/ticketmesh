@@ -497,6 +497,7 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
   - Poison messages are dead-lettered.
   - Tested by delivering one message twice, and ten times concurrently ([ADR 0002](docs/adr/0002-message-broker-nats-jetstream.md)).
 - **Contracts between services.** [`contracts/`](contracts/) holds versioned JSON Schemas. The producer validates what it emits, and the consumer validates the shared example and its own fixtures.
+- **Contracts with the frontend.** [`contracts/http/`](contracts/http/) holds what TicketStudio reads, exported from its zod schemas. Each service validates its answers against these files, the e2e validates every real answer through the gateway, and CI refuses a v1 edit that is not backward compatible.
 - **Observability from day one.**
   - OpenTelemetry traces and RED metrics in every service; logs carry `trace_id`.
   - The e2e suite asserts that one trace spans gateway → sidecar → catalog → MongoDB, and that one checkout trace crosses orders → inventory gRPC → NATS → payments → NATS → orders.
@@ -577,7 +578,7 @@ orders/       Python orders service (FastAPI, uv): idempotent placement, payment
 payments/     Python payments service (uv): simulated provider, inbox, outbox
 notifier/     Node/TS notifications: JetStream consumer, WebSocket with single-use tickets
 load/         k6 load test of the hold path and its Compose override
-contracts/    versioned event schemas shared by producers and consumers
+contracts/    versioned event schemas, and the HTTP contract TicketStudio reads
 e2e/          Go e2e suite, talks only to the gateway
 observability/  collector, Prometheus and Grafana provisioning
 infra/terraform/  GCP: bootstrap (state bucket), prod, modules network · data · service · messaging

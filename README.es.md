@@ -497,6 +497,7 @@ Las validaciones de Terraform rechazan una región de pago, un disco que pase lo
   - Los mensajes envenenados van al DLQ.
   - Probado entregando un mensaje dos veces, y diez veces a la vez ([ADR 0002](docs/adr/0002-message-broker-nats-jetstream.md)).
 - **Contratos entre servicios.** [`contracts/`](contracts/) guarda JSON Schemas versionados. El productor valida lo que emite, y el consumidor valida el ejemplo compartido y sus propios fixtures.
+- **Contratos con el frontend.** [`contracts/http/`](contracts/http/) guarda lo que lee TicketStudio, exportado desde sus esquemas zod. Cada servicio valida sus respuestas contra estos archivos, el e2e valida cada respuesta real a través del gateway, y CI rechaza una edición de v1 que no sea compatible hacia atrás.
 - **Observabilidad desde el día uno.**
   - Trazas OpenTelemetry y métricas RED en cada servicio; los logs llevan `trace_id`.
   - El e2e verifica que una sola traza cubre gateway → sidecar → catálogo → MongoDB, y que la traza de un checkout cruza orders → inventory gRPC → NATS → payments → NATS → orders.
@@ -577,7 +578,7 @@ orders/       servicio de órdenes en Python (FastAPI, uv): colocación idempote
 payments/     servicio de pagos en Python (uv): proveedor simulado, inbox, outbox
 notifier/     notificaciones en Node/TS: consumidor de JetStream, WebSocket con tickets de un solo uso
 load/         prueba de carga k6 de los holds y su override de Compose
-contracts/    schemas de eventos versionados, compartidos por productores y consumidores
+contracts/    schemas de eventos versionados, y el contrato HTTP que lee TicketStudio
 e2e/          suite e2e en Go, habla solo con el gateway
 observability/  configuración del collector, Prometheus y Grafana
 infra/terraform/  GCP: bootstrap (bucket del state), prod, módulos network · data · service · messaging
