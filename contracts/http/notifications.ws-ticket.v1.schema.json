@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/http/notifications.ws-ticket.v1.schema.json",
+  "title": "notifications.ws-ticket v1",
+  "description": "A single-use ticket that opens the order socket. Contract: platform. Sent by ticketmesh: POST /v1/notifications/ws-ticket → 201. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "type": "object",
+  "properties": {
+    "ticket": {
+      "type": "string",
+      "minLength": 1
+    },
+    "expiresInMs": {
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "maximum": 9007199254740991
+    }
+  },
+  "required": [
+    "ticket",
+    "expiresInMs"
+  ]
+}

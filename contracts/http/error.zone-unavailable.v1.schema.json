@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/http/error.zone-unavailable.v1.schema.json",
+  "title": "error.zone-unavailable v1",
+  "description": "The standing zones short of places, and what each has left. Contract: C4. Sent by ticketmesh: POST /v1/inventory/holds → 409 zone_unavailable, as error.details. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "type": "object",
+  "properties": {
+    "zones": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "zoneId": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,32}$"
+          },
+          "available": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "zoneId",
+          "available"
+        ]
+      }
+    }
+  },
+  "required": [
+    "zones"
+  ]
+}

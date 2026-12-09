@@ -1,0 +1,15 @@
+{
+  "type": "availability",
+  "availability": {
+    "eventId": "e0000000-0000-4000-8000-000000000002",
+    "seq": 42,
+    "seats": {
+      "platea-A-2": "held"
+    },
+    "zones": {
+      "pista": {
+        "available": 199
+      }
+    }
+  }
+}

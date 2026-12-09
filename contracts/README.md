@@ -18,6 +18,28 @@ The source of truth for messages between services. Producers and consumers each 
 | `payments.payment.refunded` | [`events/payments.payment.refunded.v1.schema.json`](events/payments.payment.refunded.v1.schema.json) | payments | orders |
 | `inventory.availability.changed` | [`events/inventory.availability.changed.v1.schema.json`](events/inventory.availability.changed.v1.schema.json) | inventory | notifier (public channel per event, C3) |
 
+## HTTP and WebSocket: what TicketStudio reads
+
+[`http/`](http/) holds the answers and socket messages [TicketStudio](https://github.com/listerineh/ticketstudio) reads, as JSON Schema (draft 2020-12) with an example each. They are consumer-driven: TicketStudio exports them from the zod schemas its BFF and browser parse (`npm run contracts:export -- ../ticketmesh/contracts/http`), and commits the same files in its own `contracts/http/`. Each schema's description names the routes that send it.
+
+| Contract | Schema | Sent by | Checked here |
+|---|---|---|---|
+| platform | [`auth.registered`](http/auth.registered.v1.schema.json), [`auth.token`](http/auth.token.v1.schema.json) | auth | e2e |
+| C1, C7 | [`catalog.event`](http/catalog.event.v1.schema.json), [`catalog.event-page`](http/catalog.event-page.v1.schema.json) | catalog | `catalog/test/http-contract.test.ts`, e2e |
+| C2 | [`inventory.availability`](http/inventory.availability.v1.schema.json), [`inventory.seats`](http/inventory.seats.v1.schema.json) | inventory | `inventory/internal/api/contract_test.go`, e2e |
+| C4, C6 | [`inventory.hold`](http/inventory.hold.v1.schema.json), [`inventory.active-holds`](http/inventory.active-holds.v1.schema.json) | inventory | the same |
+| C5, C6 | [`orders.order`](http/orders.order.v1.schema.json), [`orders.order-page`](http/orders.order-page.v1.schema.json) | orders | `orders/tests/test_http_contract.py`, e2e |
+| platform | [`notifications.list`](http/notifications.list.v1.schema.json), [`notifications.ws-ticket`](http/notifications.ws-ticket.v1.schema.json), [`notifications.order-channel-message`](http/notifications.order-channel-message.v1.schema.json) | notifier | `notifier/test/http-contract.test.ts`, e2e |
+| C3 | [`notifications.event-channel-message`](http/notifications.event-channel-message.v1.schema.json) | notifier (from `inventory.availability.changed`) | the same |
+| platform, C4 | [`error`](http/error.v1.schema.json); its `details` by code: [`error.seats-unavailable`](http/error.seats-unavailable.v1.schema.json), [`error.zone-unavailable`](http/error.zone-unavailable.v1.schema.json), [`error.limit-exceeded`](http/error.limit-exceeded.v1.schema.json) | every service, the gateway | every test above |
+
+- **Each service checks its own answers** in its HTTP tests, with fakes filled the way its store fills them.
+- **The Go e2e checks the real answers:** every JSON answer through the gateway and every message on both sockets is validated, and a whole run fails if any of these files was never met.
+- **Schemas allow fields TicketStudio does not read.** A v1 file may gain an optional field; anything else is a v2 file served beside v1. CI holds this: [`tools/http-compat.mjs`](tools/http-compat.mjs) compares every v1 file with the target branch on a pull request, and with the commit before the push on `main`; prose (`title`, `description`, `examples`) may change freely.
+- **A change starts in TicketStudio:** change the zod schema, export, and commit the files in both repos. TicketStudio's tests fail when its copy differs from its schemas, and its mock is checked against the same files.
+
+## Events and gRPC
+
 gRPC: [`proto/ticketmesh/inventory/v1/inventory.proto`](proto/ticketmesh/inventory/v1/inventory.proto) is served by inventory and called by orders. `buf lint` and `buf breaking` guard it.
 
 ## Rules

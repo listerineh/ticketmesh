@@ -1,0 +1,5 @@
+{
+  "access_token": "sample.jwt.token",
+  "token_type": "Bearer",
+  "expires_in": 900
+}

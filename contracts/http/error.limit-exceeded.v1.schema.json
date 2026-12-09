@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/http/error.limit-exceeded.v1.schema.json",
+  "title": "error.limit-exceeded v1",
+  "description": "The event's purchase limit the hold went over. Contract: C4. Sent by ticketmesh: POST /v1/inventory/holds → 422 limit_exceeded, as error.details. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "type": "object",
+  "properties": {
+    "limit": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "maxPerOrder": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            }
+          },
+          "required": [
+            "maxPerOrder"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "onePerAccount": {
+              "type": "boolean",
+              "const": true
+            }
+          },
+          "required": [
+            "onePerAccount"
+          ]
+        }
+      ]
+    }
+  },
+  "required": [
+    "limit"
+  ]
+}

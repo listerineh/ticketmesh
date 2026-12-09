@@ -1,0 +1,24 @@
+{
+  "items": [
+    {
+      "orderId": "a0000000-0000-4000-8000-000000000001",
+      "status": "awaiting_payment",
+      "eventId": "e0000000-0000-4000-8000-000000000001",
+      "seatIds": [
+        "floor-A-1",
+        "floor-A-2"
+      ],
+      "zones": [],
+      "holdId": "f0000000-0000-4000-8000-000000000001",
+      "totalCents": 5000,
+      "currency": "USD",
+      "holdExpiresAt": "2026-11-30T12:10:00Z",
+      "rejectionReason": null,
+      "unavailableSeats": null,
+      "paymentId": null,
+      "cancellationReason": null,
+      "createdAt": "2026-11-30T12:00:00Z"
+    }
+  ],
+  "nextCursor": null
+}

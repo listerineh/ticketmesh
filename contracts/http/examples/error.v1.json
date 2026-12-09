@@ -1,0 +1,12 @@
+{
+  "error": {
+    "code": "seats_unavailable",
+    "message": "some seats are not available",
+    "request_id": "req-0001",
+    "details": {
+      "unavailable": [
+        "floor-A-1"
+      ]
+    }
+  }
+}

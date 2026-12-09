@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/http/error.seats-unavailable.v1.schema.json",
+  "title": "error.seats-unavailable v1",
+  "description": "The seats someone else holds or bought. Contract: C4. Sent by ticketmesh: POST /v1/inventory/holds → 409 seats_unavailable, as error.details. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "type": "object",
+  "properties": {
+    "unavailable": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9-]{1,64}$"
+      }
+    }
+  },
+  "required": [
+    "unavailable"
+  ]
+}

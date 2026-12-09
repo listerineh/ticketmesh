@@ -1,0 +1,27 @@
+{
+  "items": [
+    {
+      "holdId": "f0000000-0000-4000-8000-000000000001",
+      "eventId": "e0000000-0000-4000-8000-000000000001",
+      "seatIds": [
+        "floor-A-1",
+        "floor-A-2"
+      ],
+      "status": "held",
+      "expiresAt": "2026-11-30T12:10:00Z",
+      "seats": [
+        {
+          "seatId": "floor-A-1",
+          "priceCents": 2500
+        },
+        {
+          "seatId": "floor-A-2",
+          "priceCents": 2500
+        }
+      ],
+      "zones": [],
+      "currency": "USD",
+      "totalCents": 5000
+    }
+  ]
+}

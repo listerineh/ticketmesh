@@ -24,6 +24,15 @@ jobs:
       - name: no breaking changes against the target branch
         if: github.event_name == 'pull_request'
         run: buf breaking --against ".git#branch=origin/${{ github.base_ref }}"
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: the HTTP contract checker's rules
+        run: node --test contracts/tools/http-compat.test.mjs
+      # Against the target branch on a pull request, and against the commit before the push on
+      # main (pushes go straight to main here). A new branch's first push has nothing to compare.
+      - name: contracts/http v1 files stay backward compatible
+        if: github.event_name == 'pull_request' || (github.event.before != '' && github.event.before != '0000000000000000000000000000000000000000')
+        run: node contracts/tools/http-compat.mjs "${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}"
       - name: generated code is up to date
         run: |
           buf generate

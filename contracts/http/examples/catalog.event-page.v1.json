@@ -1,0 +1,40 @@
+{
+  "items": [
+    {
+      "slug": "sample-night",
+      "name": "Sample night (sample data)",
+      "venue": {
+        "name": "Sample hall",
+        "city": "Quito"
+      },
+      "startsAt": "2027-02-12T21:00:00-05:00",
+      "currency": "USD",
+      "seatMap": {
+        "sections": [
+          {
+            "id": "floor",
+            "name": "Floor",
+            "priceCents": 2500,
+            "rows": [
+              {
+                "label": "A",
+                "seats": 10
+              },
+              {
+                "label": "B",
+                "seats": 10
+              }
+            ]
+          }
+        ]
+      },
+      "id": "e0000000-0000-4000-8000-000000000001",
+      "status": "published",
+      "capacity": 20,
+      "createdBy": "o0000000-0000-4000-8000-000000000001",
+      "createdAt": "2026-11-01T12:00:00Z",
+      "updatedAt": "2026-11-02T12:00:00Z"
+    }
+  ],
+  "nextCursor": null
+}

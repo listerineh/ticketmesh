@@ -1,0 +1,17 @@
+{
+  "eventId": "e0000000-0000-4000-8000-000000000001",
+  "capacity": 20,
+  "total": 20,
+  "available": 18,
+  "held": 2,
+  "sold": 0,
+  "sections": [
+    {
+      "section": "floor",
+      "total": 20,
+      "available": 18,
+      "held": 2,
+      "sold": 0
+    }
+  ]
+}
