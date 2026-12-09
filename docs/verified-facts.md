@@ -209,6 +209,7 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   - `TestLiveAvailabilityThroughTheGateway` passes: an upgrade with no token and no ticket gets 101; a hold reaches the socket numbered C2's `seq` + 1, **2.7 ms after the hold answered**, and its release + 2; a 5th channel from one client on one event is 429, an id that is not a UUID 400, both before the upgrade.
   - The first `make e2e` failed with 404: the notifier container still ran the previous image after `up --build`. `docker compose up -d --build --force-recreate` fixed it; the code was not at fault.
   - `make load-live` (k6 1.8.2): **500 anonymous sockets** on one event for 60 s while one buyer held and released a seat 10 times a second (300 changes). All thresholds passed: **150,000 of 150,000 changes received, 0 gaps in `seq`**, 501 sockets opened. Hold or release sent → change on a socket: **p50 9 ms, p95 18 ms, p99 23 ms, max 48 ms**. Upgrades took p95 258 ms while all 500 opened at once; holds and releases p99 15.2 ms, 0 failed of 307 requests.
+  - `make tf-check` passes with the `inventory` topic, the `notifier-availability` push subscription and inventory as that topic's only publisher: fmt, validate, tflint, trivy (0 misconfigurations) and 32 Terraform tests (prod 5, messaging 8, service 8, data 7, network 4). Not applied to GCP.
 
 - 2026-12-08, darwin/arm64, Docker Desktop, TicketStudio's task f2: **inventory numbers each change to an event's seats and zones** (`event_inventory.availability_seq`, bumped as each transaction's last statement) and publishes it after commit on core NATS (`inventory.availability.changed` v1).
   - `make test-inventory-it` (Postgres 17.6, NATS 2.15.2, `-race`): every inventory package passes, including 20 concurrent holds on one event → **seq 1 to 20, once each**, a refused hold taking no number; hold, release, confirm and sweep each passing on exactly what they changed; C2's state equal to the changes applied up to its `seq`.
@@ -221,4 +222,4 @@ Only numbers produced by a command in this repo go here, with date, machine and 
 
 | Metric | Command | Phase |
 |---|---|---|
-| Terraform: the `inventory` topic, the notifier's push subscription, inventory as its only publisher | `make tf-check` | TicketStudio f3 |
+| (none: every metric listed in the plan has been measured) | | |
