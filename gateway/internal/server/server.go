@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -102,6 +103,7 @@ func (s *Server) Handler() http.Handler {
 		// parent. Outsiders cannot choose our trace IDs or force sampling.
 		otelhttp.WithPublicEndpointFn(func(*http.Request) bool { return true }),
 		otelhttp.WithFilter(func(r *http.Request) bool { return !isProbe(r.URL.Path) }),
+		otelhttp.WithMetricAttributesFn(upgradeAttributes),
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 			if p := s.router.Prefix(r.URL.Path); p != "" {
 				return r.Method + " " + p
@@ -113,6 +115,16 @@ func (s *Server) Handler() http.Handler {
 }
 
 func isProbe(path string) bool { return path == "/healthz" || path == "/readyz" }
+
+// upgradeAttributes labels a WebSocket session's duration metric http.upgrade=websocket: its
+// "duration" is how long the socket stayed open, not how long a request took, so latency
+// panels leave it out ({http_upgrade=""}).
+func upgradeAttributes(r *http.Request) []attribute.KeyValue {
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return []attribute.KeyValue{attribute.String("http.upgrade", "websocket")}
+	}
+	return nil
+}
 
 type check struct {
 	Upstream string `json:"upstream"`
