@@ -61,6 +61,7 @@ func do(t *testing.T, method, url string, body any, headers map[string]string) (
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkContract(t, method, url, resp, b)
 	return resp, b
 }
 

@@ -19,10 +19,12 @@ import (
 
 // wsConn is a minimal, read-only RFC 6455 client: enough to prove that the
 // upgrade crosses the gateway and the sidecar and that frames arrive. The
-// stdlib has no WebSocket client, and the e2e module stays dependency-free.
+// stdlib has no WebSocket client; the e2e's one dependency is the JSON Schema
+// validator its contract checks need.
 type wsConn struct {
 	conn net.Conn
 	r    *bufio.Reader
+	path string // checked against its contract on every message (contract_test.go)
 }
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11" // RFC 6455 §1.3
@@ -61,7 +63,7 @@ func dialWS(t *testing.T, base, path string) (*wsConn, int) {
 	if got, want := resp.Header.Get("Sec-WebSocket-Accept"), base64.StdEncoding.EncodeToString(sum[:]); got != want {
 		t.Fatalf("Sec-WebSocket-Accept %q, want %q", got, want)
 	}
-	return &wsConn{conn: conn, r: r}, resp.StatusCode
+	return &wsConn{conn: conn, r: r, path: path}, resp.StatusCode
 }
 
 // next returns the next text message, skipping control frames (the server's
@@ -97,6 +99,9 @@ func (c *wsConn) next(timeout time.Duration) (map[string]any, error) {
 		}
 		switch opcode {
 		case 0x1: // text
+			if err := checkMessage(c.path, payload); err != nil {
+				return nil, err
+			}
 			var m map[string]any
 			return m, json.Unmarshal(payload, &m)
 		case 0x8: // close
