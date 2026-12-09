@@ -35,8 +35,8 @@ run "urls_are_deterministic_run_app_names" {
 
 run "each_publisher_publishes_to_its_own_topic_only" {
   assert {
-    condition     = toset(keys(google_pubsub_topic_iam_member.publishes)) == toset(["catalog", "orders", "payments"])
-    error_message = "Only catalog, orders and payments publish."
+    condition     = toset(keys(google_pubsub_topic_iam_member.publishes)) == toset(["catalog", "inventory", "orders", "payments"])
+    error_message = "Only catalog, inventory, orders and payments publish."
   }
   assert {
     condition     = alltrue([for k, m in google_pubsub_topic_iam_member.publishes : m.role == "roles/pubsub.publisher"])

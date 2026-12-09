@@ -1,7 +1,9 @@
 # Events between services (ADR 0009). Routing mirrors the NATS consumers:
 # inventory <- catalog.event.published, orders <- payments.payment.*,
 # payments <- orders.order.placed / orders.refund.requested,
-# notifier <- the four final order states.
+# notifier <- the four final order states, and inventory.availability.changed
+# for the events' public channels (C3; the notifier runs as one instance, so
+# the instance that gets the push holds every page's socket).
 
 # Signs every push and tick. It holds no roles: the sidecars admit it by email.
 resource "google_service_account" "invoker" {
@@ -17,7 +19,7 @@ module "messaging" {
   project_id    = var.project_id
   region        = var.region
   invoker_email = google_service_account.invoker.email
-  topics        = ["catalog", "orders", "payments"]
+  topics        = ["catalog", "inventory", "orders", "payments"]
 
   subscriptions = {
     inventory-catalog = {
@@ -39,6 +41,11 @@ module "messaging" {
       topic       = "orders"
       service_uri = local.url.payments
       subjects    = ["orders.refund.requested"]
+    }
+    notifier-availability = {
+      topic       = "inventory"
+      service_uri = local.url.notifier
+      subjects    = ["inventory.availability.changed"]
     }
     notifier-outcomes = {
       topic       = "orders"
@@ -63,9 +70,10 @@ module "messaging" {
 # Each publisher may publish to its own stream only.
 resource "google_pubsub_topic_iam_member" "publishes" {
   for_each = {
-    catalog  = module.catalog.service_account_member
-    orders   = module.orders.service_account_member
-    payments = module.payments.service_account_member
+    catalog   = module.catalog.service_account_member
+    inventory = module.inventory.service_account_member
+    orders    = module.orders.service_account_member
+    payments  = module.payments.service_account_member
   }
 
   project = var.project_id

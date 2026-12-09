@@ -132,6 +132,7 @@ module "inventory" {
     INVENTORY_ADDR        = "127.0.0.1:8082"
     INVENTORY_GRPC_ADDR   = "127.0.0.1:9090"
     INVENTORY_BUS         = "pubsub"
+    PUBSUB_PROJECT        = var.project_id
     INVENTORY_HOLD_TTL    = "10m"
     INVENTORY_DRAIN_DELAY = "1s"
   })
@@ -260,6 +261,7 @@ module "notifier" {
       SIDECAR_POLICY = join(";", [
         "POST /v1/notifications/ws-ticket=role:buyer",
         "GET /v1/notifications/ws=public",
+        "GET /v1/notifications/events=public",
         "GET /v1/notifications=role:buyer",
         "POST /internal/pubsub=google",
       ])
