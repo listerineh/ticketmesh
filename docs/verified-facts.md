@@ -235,6 +235,13 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   - `make e2e`: every test passes, twice, among them `TestBusinessListsItsEvents` (two businesses each see only their own events, across pages; a buyer gets 403) and `TestContractRoutes` with the new route.
   - TicketStudio against this stack (`E2E_GATEWAY=real`): **101 passed**, 4 skipped (mock only). A draft created through the gateway shows in the Studio as not on sale, then on sale with 220 of 220 left once published.
   - C11's list is byte-identical in both repos (`diff -rq contracts/http` prints nothing).
+- 2026-12-10, darwin/arm64, Docker Desktop, **TicketStudio F3 slice (c): a business keeps a venue library** (ticketmesh 3640ff1).
+  - `GET/POST /v1/business/venues` and `GET/PUT /v1/business/venues/{id}` (C10, `catalog.venue`, `catalog.venue-page`): venues with up to 10 saved layouts, blocks without prices; `PUT` replaces the venue with the `version` it read (stale 409); another business's venue is 404. Sidecar policy adds `POST` and `PUT /v1/business=role:business` (Compose and Terraform).
+  - catalog: 88 unit tests without MongoDB; `make test-catalog-it` **103 of 103**, among them ten concurrent `PUT`s of one version, of which exactly one wins.
+  - `make e2e`: every test passes, among them `TestBusinessKeepsItsVenues` (two businesses, create, edit, conflict, another business 404, a buyer 403) and `TestContractRoutes` with the four new routes.
+  - TicketStudio against this stack (`E2E_GATEWAY=real`): the venue pages' e2e **6 of 6** (create with a seated section and a standing zone, reload, a second tab's stale save, another business's 404, axe in both languages and themes).
+  - C10 is byte-identical in both repos (`diff -rq contracts/http` prints nothing).
+  - Checkpoint (c), same day: `make test-catalog-it` passes; `make e2e` passes but for `TestRefreshTokensThroughGateway`, whose last step refreshed "the spent token" and "its successor" in a Go map's random order. With the successor first, that refresh is a fair one (200) and the test failed; it has passed before only by order. The loop now goes in a fixed order (spent token first). TicketStudio against this stack: **109 passed**, 4 skipped (mock only).
 
 ## Pending runs
 
