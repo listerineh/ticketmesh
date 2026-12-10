@@ -57,6 +57,7 @@ export function setup() {
       { kind: 'seated', id: 'sala', name: 'Sala', priceCents: 4000, rows },
       { kind: 'standing', id: 'pista', name: 'Pista', priceCents: 1500, capacity: 500 },
     ] },
+    limits: { maxPerOrder: 10 },
   }), { headers: auth }), 201, 'create v2 event').json('id');
   // No Content-Type without a body: Fastify rejects an empty JSON body.
   must(http.post(`${BASE}/v1/events/${ev}/publish`, null, { headers: { Authorization: auth.Authorization } }), 200, 'publish');

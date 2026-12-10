@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/listerineh/ticketmesh/contracts/http/error.v1.schema.json",
   "title": "error v1",
-  "description": "The error body. `details` depends on `code`: see error.seats-unavailable, error.zone-unavailable and error.limit-exceeded. Contract: platform. Sent by ticketmesh: every 4xx and 5xx. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "description": "The error body. `details` depends on `code`: see error.seats-unavailable, error.zone-unavailable, error.limit-exceeded and error.event-incomplete. Contract: platform. Sent by ticketmesh: every 4xx and 5xx. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
   "type": "object",
   "properties": {
     "error": {

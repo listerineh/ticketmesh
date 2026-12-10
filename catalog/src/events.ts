@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { type CatalogEvent, type Limits, isV2 } from './domain.js';
+import { type CatalogEvent, type Limits, SeatMap, isV2 } from './domain.js';
 
 // Shapes of contracts/events/catalog.event.published.v{1,2}.schema.json. The
 // contract tests validate buildPublishedEnvelope's output against those files.
@@ -50,6 +50,8 @@ export type EventPublishedEnvelope = EventPublishedV1 | EventPublishedV2;
  * consumers need crosses the boundary: no names, venue or createdBy.
  */
 export function buildPublishedEnvelope(ev: CatalogEvent, now: Date, id: string = randomUUID()): EventPublishedEnvelope {
+  // Only a complete event is published (`missingParts`), so its layout is the priced one.
+  const seatMap = SeatMap.parse(ev.seatMap);
   const head = {
     specversion: '1.0' as const,
     id,
@@ -65,14 +67,14 @@ export function buildPublishedEnvelope(ev: CatalogEvent, now: Date, id: string =
     currency: ev.currency,
     capacity: ev.capacity,
   };
-  if (!isV2(ev.seatMap)) {
+  if (!isV2(seatMap)) {
     return {
       ...head,
       type: EVENT_PUBLISHED_TYPE,
       data: {
         ...common,
         seatMap: {
-          sections: ev.seatMap.sections.map((s) => ({
+          sections: seatMap.sections.map((s) => ({
             id: s.id,
             priceCents: s.priceCents,
             rows: s.rows.map((r) => ({ label: r.label, seats: r.seats })),
@@ -81,7 +83,7 @@ export function buildPublishedEnvelope(ev: CatalogEvent, now: Date, id: string =
       },
     };
   }
-  const blocks: V2Block[] = ev.seatMap.blocks.map((b) =>
+  const blocks: V2Block[] = seatMap.blocks.map((b) =>
     b.kind === 'standing'
       ? { kind: 'standing', id: b.id, priceCents: b.priceCents, capacity: b.capacity }
       : {

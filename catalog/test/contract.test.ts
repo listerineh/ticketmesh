@@ -23,6 +23,7 @@ function catalogEvent(): CatalogEvent {
     startsAt: '2027-03-15T01:00:00.000Z',
     id: '7c9e6679-7425-40de-944b-e07fc1f90ae7',
     status: 'published',
+    version: 2,
     capacity: 30,
     createdBy: 'org-1',
     createdAt: '2027-01-01T00:00:00.000Z',

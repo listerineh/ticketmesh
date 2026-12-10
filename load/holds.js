@@ -85,6 +85,7 @@ export function setup() {
   const ev = must(http.post(`${BASE}/v1/events`, JSON.stringify({
     slug, name: 'Load test night', venue: { name: 'Teatro Sucre', city: 'Quito' },
     startsAt: '2027-06-01T20:00:00-05:00', currency: 'USD', seatMap: seatMap(),
+    limits: { maxPerOrder: 10 },
   }), { headers: auth }), 201, 'create event').json('id');
   // No body, so no Content-Type: Fastify rejects an empty JSON body.
   must(http.post(`${BASE}/v1/events/${ev}/publish`, null, { headers: { Authorization: `Bearer ${org}` } }), 200, 'publish');

@@ -89,7 +89,7 @@ services:
       SIDECAR_AUDIENCE: ticketmesh
       # POST /v1/events also covers /v1/events/{id}/publish. GET /v1/business lists a
       # business's own events, drafts included (C11); catalog reads the business from the token.
-      SIDECAR_POLICY: "GET /v1/events=public;POST /v1/events=role:business;GET /v1/business=role:business;POST /v1/business=role:business;PUT /v1/business=role:business"
+      SIDECAR_POLICY: "GET /v1/events=public;POST /v1/events=role:business;PATCH /v1/events=role:business;GET /v1/business=role:business;POST /v1/business=role:business;PUT /v1/business=role:business"
       SIDECAR_DRAIN_DELAY: 1s
     depends_on:
       catalog: { condition: service_healthy }

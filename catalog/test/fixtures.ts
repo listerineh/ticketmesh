@@ -13,6 +13,8 @@ export function eventInput(overrides: Partial<EventCreate> = {}): EventCreate {
         { id: 'balcony', name: 'Balcony', priceCents: 6_000, rows: [{ label: 'A', seats: 8 }] },
       ],
     },
+    // Publishing asks for a limit since F3 slice d.
+    limits: { maxPerOrder: 10 },
     ...overrides,
   };
 }

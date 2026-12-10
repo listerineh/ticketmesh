@@ -26,9 +26,10 @@ func mixedEvent(t *testing.T, base string, pista int, limits map[string]any) str
 			map[string]any{"kind": "standing", "id": "pista", "name": "Pista", "priceCents": 1500, "capacity": pista},
 		}},
 	}
-	if limits != nil {
-		ev["limits"] = limits
+	if limits == nil {
+		limits = map[string]any{"maxPerOrder": 10} // publishing asks for one since F3 slice d
 	}
+	ev["limits"] = limits
 	resp, body := do(t, http.MethodPost, base+"/v1/events", ev, asOrganizer(t))
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create: %d %s", resp.StatusCode, body)

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/http/error.event-incomplete.v1.schema.json",
+  "title": "error.event-incomplete v1",
+  "description": "What a draft still needs before it is published: its venue, a layout (`seatMap`), a price for every block (`prices`) or the purchase limit (`limits`). Contract: C11. Sent by ticketmesh: POST /v1/events/{id}/publish → 422 event_incomplete, as error.details. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "type": "object",
+  "properties": {
+    "missing": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "venue",
+          "seatMap",
+          "prices",
+          "limits"
+        ]
+      }
+    }
+  },
+  "required": [
+    "missing"
+  ]
+}

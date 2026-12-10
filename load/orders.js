@@ -54,6 +54,7 @@ export function setup() {
     seatMap: { blocks: [
       { kind: 'seated', id: 'sala', name: 'Sala', priceCents: 4000, rows: [{ label: 'A', seats: ORDERS }] },
     ] },
+    limits: { maxPerOrder: 10 },
   }), { headers: auth }), 201, 'create event').json('id');
   // No Content-Type without a body: Fastify rejects an empty JSON body.
   must(http.post(`${BASE}/v1/events/${ev}/publish`, null, { headers: { Authorization: auth.Authorization } }),

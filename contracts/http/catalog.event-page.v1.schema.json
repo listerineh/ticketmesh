@@ -258,6 +258,10 @@
               }
             ]
           },
+          "description": {
+            "type": "string",
+            "maxLength": 2000
+          },
           "id": {
             "type": "string",
             "format": "uuid",

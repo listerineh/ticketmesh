@@ -41,7 +41,9 @@ var routes = []struct {
 	{"POST", regexp.MustCompile(`^/v1/business/venues$`), "catalog.venue"},
 	{"GET", regexp.MustCompile(`^/v1/business/venues/[^/]+$`), "catalog.venue"},
 	{"PUT", regexp.MustCompile(`^/v1/business/venues/[^/]+$`), "catalog.venue"},
-	{"POST", regexp.MustCompile(`^/v1/events$`), "catalog.event"},
+	{"POST", regexp.MustCompile(`^/v1/events$`), "catalog.event-draft"},
+	{"GET", regexp.MustCompile(`^/v1/business/events/[^/]+$`), "catalog.event-draft"},
+	{"PATCH", regexp.MustCompile(`^/v1/events/[0-9a-f-]{36}$`), "catalog.event-draft"},
 	{"GET", regexp.MustCompile(`^/v1/events/slug/[^/]+$`), "catalog.event"},
 	{"GET", regexp.MustCompile(`^/v1/events/[0-9a-f-]{36}$`), "catalog.event"},
 	{"POST", regexp.MustCompile(`^/v1/events/[0-9a-f-]{36}/publish$`), "catalog.event"},
@@ -61,6 +63,7 @@ var errorDetails = map[string]string{
 	"seats_unavailable": "error.seats-unavailable",
 	"zone_unavailable":  "error.zone-unavailable",
 	"limit_exceeded":    "error.limit-exceeded",
+	"event_incomplete":  "error.event-incomplete",
 }
 
 var (

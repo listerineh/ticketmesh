@@ -20,6 +20,7 @@ const example = JSON.parse(readFileSync(`${contracts}examples/catalog.event.publ
 const published = (input = eventInputV2()): CatalogEvent => ({
   ...input,
   startsAt: '2027-03-07T01:30:00.000Z',
+  version: 2,
   id: '7c9e6679-7425-40de-944b-e07fc1f90ae8',
   status: 'published',
   capacity: capacityOf(input.seatMap),

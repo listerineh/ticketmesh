@@ -3,10 +3,15 @@ import { MongoServerError, type Collection, type Db, type Filter, type MongoClie
 import {
   type CatalogEvent,
   type EventCreate,
+  type EventPatch,
   type ListQuery,
   type BusinessListQuery,
   ConflictError,
   ForbiddenError,
+  IncompleteError,
+  NotDraftError,
+  VersionConflictError,
+  missingParts,
   owns,
   type Caller,
   InvalidCursorError,
@@ -31,9 +36,17 @@ export interface EventsRepo {
   list(q: ListQuery): Promise<Page>;
   /** A business's events in every status, newest first (C11), by its own keyset cursor. */
   listByBusiness(businessId: string, q: BusinessListQuery): Promise<Page>;
+  /** One event of the caller's business, any status (C11); null when it is not theirs (404). */
+  getMine(id: string, caller: Caller): Promise<CatalogEvent | null>;
   /**
-   * draft -> published, by a member of the owning business only, and queues
-   * the integration event in the outbox in the same transaction.
+   * A merge patch of a draft of the caller's business at the version it was read at, as one
+   * atomic write: of two patches of one version, one wins and the other is VersionConflictError.
+   * NotFoundError when not theirs, NotDraftError once published.
+   */
+  patch(id: string, patch: EventPatch, caller: Caller): Promise<CatalogEvent>;
+  /**
+   * draft -> published, by a member of the owning business only, once nothing is missing
+   * (IncompleteError), and queues the integration event in the outbox in the same transaction.
    */
   publish(id: string, caller: Caller, traceparent?: string): Promise<CatalogEvent>;
 }
@@ -106,6 +119,7 @@ function build(input: EventCreate, caller: Caller, now: Date): StoredEvent {
     startsAt: new Date(input.startsAt).toISOString(),
     id: randomUUID(),
     status: 'draft',
+    version: 1,
     capacity: capacityOf(input.seatMap),
     createdBy: caller.userId,
     ...(caller.businessId ? { businessId: caller.businessId } : {}),
@@ -119,16 +133,46 @@ function shown({ businessId: _, ...ev }: StoredEvent): CatalogEvent {
   return ev;
 }
 
-interface EventDoc extends Omit<StoredEvent, 'id' | 'startsAt' | 'createdAt' | 'updatedAt'> {
+interface EventDoc extends Omit<StoredEvent, 'id' | 'startsAt' | 'createdAt' | 'updatedAt' | 'version'> {
   _id: string;
+  version?: number;
   startsAt: Date;
   createdAt: Date;
   updatedAt: Date;
 }
 
-function fromDoc({ _id, startsAt, createdAt, updatedAt, businessId: _, ...rest }: EventDoc): CatalogEvent {
-  return { ...rest, id: _id, startsAt: startsAt.toISOString(), createdAt: createdAt.toISOString(), updatedAt: updatedAt.toISOString() };
+function fromDoc({ _id, startsAt, createdAt, updatedAt, businessId: _, version, ...rest }: EventDoc): CatalogEvent {
+  return {
+    ...rest,
+    id: _id,
+    // An event stored before F3 slice d has no version: it reads as 1.
+    version: version ?? 1,
+    startsAt: startsAt.toISOString(),
+    createdAt: createdAt.toISOString(),
+    updatedAt: updatedAt.toISOString(),
+  };
 }
+
+const NOT_FOUND = (id: string) => new NotFoundError(`event ${id} not found`);
+const STALE = (current: number, sent: number) => new VersionConflictError(`event is at version ${current}, not ${sent}`);
+const NOT_DRAFT = (status: string) => new NotDraftError(`event is ${status}; only a draft changes`);
+
+/** The draft after a merge patch: set what the patch names, remove what it nulls. */
+function patched<T extends Omit<CatalogEvent, 'id'>>(ev: T, patch: EventPatch, now: Date): T {
+  const { version: _, description, ...fields } = patch;
+  const next: T = { ...ev, ...Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined)) };
+  if (fields.startsAt) next.startsAt = new Date(fields.startsAt).toISOString();
+  if (description === null) delete next.description;
+  else if (description !== undefined) next.description = description;
+  next.capacity = capacityOf(next.seatMap);
+  next.version = ev.version + 1;
+  next.updatedAt = now.toISOString();
+  return next;
+}
+
+/** A filter on the version read: an event from before slice d has none and reads as 1. */
+const atVersion = (v: number): Filter<EventDoc> =>
+  v === 1 ? { $or: [{ version: 1 }, { version: { $exists: false } }] } : { version: v };
 
 export class MongoEventsRepo implements EventsRepo {
   private readonly events: Collection<EventDoc>;
@@ -206,6 +250,32 @@ export class MongoEventsRepo implements EventsRepo {
     return { items, nextCursor: docs.length > q.limit && last ? encodeCreatedCursor(last) : null };
   }
 
+  async getMine(id: string, caller: Caller): Promise<CatalogEvent | null> {
+    const doc = await this.events.findOne({ _id: id });
+    return doc && owns(doc, caller) ? fromDoc(doc) : null;
+  }
+
+  async patch(id: string, patch: EventPatch, caller: Caller): Promise<CatalogEvent> {
+    const doc = await this.events.findOne({ _id: id });
+    if (!doc || !owns(doc, caller)) throw NOT_FOUND(id);
+    if (doc.status !== 'draft') throw NOT_DRAFT(doc.status);
+    const read = fromDoc(doc);
+    if (read.version !== patch.version) throw STALE(read.version, patch.version);
+    const { id: _, createdAt: _c, startsAt, updatedAt, ...rest } = patched(read, patch, new Date());
+    const unset = patch.description === null ? { $unset: { description: '' as const } } : {};
+    const updated = await this.events.findOneAndUpdate(
+      { _id: id, status: 'draft', ...atVersion(patch.version) },
+      { $set: { ...rest, startsAt: new Date(startsAt), updatedAt: new Date(updatedAt) }, ...unset },
+      { returnDocument: 'after' },
+    );
+    if (updated) return fromDoc(updated);
+    // Another write won between the read and this one: say which.
+    const now = await this.events.findOne({ _id: id });
+    if (!now) throw NOT_FOUND(id);
+    if (now.status !== 'draft') throw NOT_DRAFT(now.status);
+    throw STALE(now.version ?? 1, patch.version);
+  }
+
   async publish(id: string, caller: Caller, traceparent?: string): Promise<CatalogEvent> {
     const session = this.client.startSession();
     try {
@@ -218,14 +288,18 @@ export class MongoEventsRepo implements EventsRepo {
         if (!doc) throw new NotFoundError(`event ${id} not found`);
         if (!owns(doc, caller)) throw new ForbiddenError(NOT_OWNER);
         if (doc.status !== 'draft') throw new ConflictError(`event is ${doc.status}, not draft`);
+        const read = fromDoc(doc);
+        const missing = missingParts(read);
+        if (missing.length) throw new IncompleteError(missing);
 
         const now = new Date();
         const updated = await this.events.findOneAndUpdate(
-          { _id: id, status: 'draft' },
-          { $set: { status: 'published', updatedAt: now } },
+          { _id: id, status: 'draft', ...atVersion(read.version) },
+          { $set: { status: 'published', version: read.version + 1, updatedAt: now } },
           { session, returnDocument: 'after' },
         );
-        if (!updated) throw new ConflictError('event is no longer draft');
+        // A patch landed between the read and this write: the caller publishes what it saw, or not at all.
+        if (!updated) throw new ConflictError('event changed while publishing; read it again');
         const ev = fromDoc(updated);
         const envelope = buildPublishedEnvelope(ev, now);
         await this.outbox.insertOne(newOutboxDoc(EVENT_PUBLISHED_SUBJECT, envelope.id, envelope, traceparent, now), { session });
@@ -287,13 +361,30 @@ export class MemoryEventsRepo implements EventsRepo {
     return { items, nextCursor: sorted.length > q.limit && last ? encodeCreatedCursor(last) : null };
   }
 
+  async getMine(id: string, caller: Caller): Promise<CatalogEvent | null> {
+    const ev = this.byId.get(id);
+    return ev && owns(ev, caller) ? shown(ev) : null;
+  }
+
+  async patch(id: string, patch: EventPatch, caller: Caller): Promise<CatalogEvent> {
+    const ev = this.byId.get(id);
+    if (!ev || !owns(ev, caller)) throw NOT_FOUND(id);
+    if (ev.status !== 'draft') throw NOT_DRAFT(ev.status);
+    if (ev.version !== patch.version) throw STALE(ev.version, patch.version);
+    const stored = patched(ev, patch, new Date());
+    this.byId.set(id, stored);
+    return shown(stored);
+  }
+
   async publish(id: string, caller: Caller, traceparent?: string): Promise<CatalogEvent> {
     const ev = this.byId.get(id);
     if (!ev) throw new NotFoundError(`event ${id} not found`);
     if (!owns(ev, caller)) throw new ForbiddenError(NOT_OWNER);
     if (ev.status !== 'draft') throw new ConflictError(`event is ${ev.status}, not draft`);
+    const missing = missingParts(ev);
+    if (missing.length) throw new IncompleteError(missing);
     const now = new Date();
-    const stored: StoredEvent = { ...ev, status: 'published', updatedAt: now.toISOString() };
+    const stored: StoredEvent = { ...ev, status: 'published', version: ev.version + 1, updatedAt: now.toISOString() };
     this.byId.set(id, stored);
     const published = shown(stored);
     this.outbox.push({ subject: EVENT_PUBLISHED_SUBJECT, payload: buildPublishedEnvelope(published, now), traceparent });

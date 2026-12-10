@@ -43,9 +43,20 @@ const StandingBlock = z.object({
 const Block = z.discriminatedUnion('kind', [SeatedBlock, StandingBlock]);
 const SeatMapV2 = z.object({ blocks: z.array(Block).min(1).max(50) }).strict();
 
+/** A published event's layout: every block priced. */
 export const SeatMap = z.union([SeatMapV1, SeatMapV2]);
 export type SeatMap = z.infer<typeof SeatMap>;
 export type SeatMapBlock = z.infer<typeof Block>;
+
+// A draft's layout (F3 slice d): the wizard copies a layout first and prices it at the next
+// step, so a v2 block's price may still be missing. Publishing asks for every one.
+const DraftBlock = z.discriminatedUnion('kind', [
+  SeatedBlock.extend({ priceCents: price.optional() }).strict(),
+  StandingBlock.extend({ priceCents: price.optional() }).strict(),
+]);
+const DraftSeatMapV2 = z.object({ blocks: z.array(DraftBlock).min(1).max(50) }).strict();
+export const DraftSeatMap = z.union([SeatMapV1, DraftSeatMapV2]);
+export type DraftSeatMap = z.infer<typeof DraftSeatMap>;
 
 /** Purchase limit (R2): a maximum per order, or one purchase per buyer account. */
 export const Limits = z.union([
@@ -54,33 +65,69 @@ export const Limits = z.union([
 ]);
 export type Limits = z.infer<typeof Limits>;
 
-export const isV2 = (m: SeatMap): m is z.infer<typeof SeatMapV2> => 'blocks' in m;
+export const isV2 = <M extends DraftSeatMap>(m: M): m is Extract<M, { blocks: unknown }> => 'blocks' in m;
 
+/** An event's description: plain text, optional (C1, C11; F3 slice d). */
+export const DESCRIPTION_MAX = 2000;
+const name = z.string().trim().min(1).max(200);
+const startsAt = z.iso.datetime({ offset: true });
+const description = z.string().trim().max(DESCRIPTION_MAX);
+const Venue = z.object({ name: z.string().trim().min(1).max(200), city: z.string().trim().min(1).max(100) }).strict();
+/** The business's venue layout a draft's layout was copied from (R9), kept for the record. */
+const VenueRef = z.object({ venueId: z.uuid(), layoutId: blockId }).strict();
+
+/** Ids unique across blocks, and each block's rows as `checkRows` wants them. */
+function layoutRules(ev: { seatMap?: DraftSeatMap | undefined }, ctx: z.RefinementCtx): void {
+  if (!ev.seatMap) return;
+  const groups = isV2(ev.seatMap)
+    ? ev.seatMap.blocks.map((b, i) => ({ id: b.id, path: ['seatMap', 'blocks', i], rows: b.kind === 'seated' ? b.rows : [] }))
+    : ev.seatMap.sections.map((s, i) => ({ id: s.id, path: ['seatMap', 'sections', i], rows: s.rows }));
+  const ids = new Set<string>();
+  for (const g of groups) {
+    if (ids.has(g.id)) ctx.addIssue({ code: 'custom', path: [...g.path, 'id'], message: 'duplicate block id' });
+    ids.add(g.id);
+    checkRows(g.rows, g.path, ctx);
+  }
+}
+
+/**
+ * `POST /v1/events`: a draft of the caller's business. Since F3 slice d it may be partial: only
+ * its details (slug, name, date, currency) are required; the venue, layout, prices and limit
+ * come later by `PATCH`, and publishing asks for them. A whole event is a draft too.
+ */
 export const EventCreate = z
   .object({
     slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, 'kebab-case').max(80),
-    name: z.string().trim().min(1).max(200),
-    venue: z.object({
-      name: z.string().trim().min(1).max(200),
-      city: z.string().trim().min(1).max(100),
-    }),
-    startsAt: z.iso.datetime({ offset: true }),
+    name,
+    startsAt,
     currency: z.string().regex(/^[A-Z]{3}$/, 'ISO 4217 code'),
-    seatMap: SeatMap,
+    description: description.optional(),
+    venue: Venue.optional(),
+    venueRef: VenueRef.optional(),
+    seatMap: DraftSeatMap.optional(),
     limits: Limits.optional(),
   })
   .strict()
-  .superRefine((ev, ctx) => {
-    const groups = isV2(ev.seatMap)
-      ? ev.seatMap.blocks.map((b, i) => ({ id: b.id, path: ['seatMap', 'blocks', i], rows: b.kind === 'seated' ? b.rows : [] }))
-      : ev.seatMap.sections.map((s, i) => ({ id: s.id, path: ['seatMap', 'sections', i], rows: s.rows }));
-    const ids = new Set<string>();
-    for (const g of groups) {
-      if (ids.has(g.id)) ctx.addIssue({ code: 'custom', path: [...g.path, 'id'], message: 'duplicate block id' });
-      ids.add(g.id);
-      checkRows(g.rows, g.path, ctx);
-    }
-  });
+  .superRefine(layoutRules);
+
+/**
+ * `PATCH /v1/events/{id}`: a JSON merge patch of a draft's top-level fields, with the version it
+ * was read at. `description: null` removes it; the slug and the currency never change.
+ */
+export const EventPatch = z
+  .object({
+    version: z.number().int().min(1),
+    name: name.optional(),
+    startsAt: startsAt.optional(),
+    description: description.nullable().optional(),
+    venue: Venue.optional(),
+    venueRef: VenueRef.optional(),
+    seatMap: DraftSeatMap.optional(),
+    limits: Limits.optional(),
+  })
+  .strict()
+  .superRefine(layoutRules);
+export type EventPatch = z.infer<typeof EventPatch>;
 
 type CheckedRow = { label: string; seats: number; gaps?: number[] | undefined; removed?: number[] | undefined };
 
@@ -115,6 +162,8 @@ export type EventStatus = z.infer<typeof EventStatus>;
 export interface CatalogEvent extends EventCreate {
   id: string;
   status: EventStatus;
+  /** Goes up by one on every change (PATCH, publish); events from before slice d read as 1. */
+  version: number;
   capacity: number;
   /** The member who created the event: X-User-Id set by the auth sidecar. */
   createdBy: string;
@@ -122,8 +171,9 @@ export interface CatalogEvent extends EventCreate {
   updatedAt: string;
 }
 
-/** Places on sale: seats that exist (removed ones excluded) plus standing capacity. */
-export function capacityOf(seatMap: SeatMap): number {
+/** Places on sale: seats that exist (removed ones excluded) plus standing capacity; 0 with no layout. */
+export function capacityOf(seatMap: DraftSeatMap | undefined): number {
+  if (!seatMap) return 0;
   const rowSeats = (r: { seats: number; removed?: number[] | undefined }) => r.seats - new Set(r.removed ?? []).size;
   if (!isV2(seatMap)) {
     return seatMap.sections.reduce((sum, s) => sum + s.rows.reduce((n, r) => n + rowSeats(r), 0), 0);
@@ -167,7 +217,29 @@ export function owns(ev: { createdBy: string; businessId?: string | undefined },
   return ev.businessId ? ev.businessId === caller.businessId : ev.createdBy === caller.userId;
 }
 
+/** What publishing still needs (422 `event_incomplete`, `details.missing`). */
+export type DraftPart = 'venue' | 'seatMap' | 'prices' | 'limits';
+
+export function missingParts(ev: Pick<CatalogEvent, 'venue' | 'seatMap' | 'limits'>): DraftPart[] {
+  const missing: DraftPart[] = [];
+  if (!ev.venue) missing.push('venue');
+  if (!ev.seatMap) missing.push('seatMap');
+  else if (isV2(ev.seatMap) && ev.seatMap.blocks.some((b) => b.priceCents === undefined)) missing.push('prices');
+  if (!ev.limits) missing.push('limits');
+  return missing;
+}
+
 export class ConflictError extends Error {}
+/** 409 `version_conflict`: the draft changed since the caller read it. */
+export class VersionConflictError extends Error {}
+/** 409 `event_not_draft`: a published or cancelled event's draft fields are fixed. */
+export class NotDraftError extends Error {}
+/** 422 `event_incomplete`: publishing a draft that still misses parts. */
+export class IncompleteError extends Error {
+  constructor(readonly missing: DraftPart[]) {
+    super(`the event still needs: ${missing.join(', ')}`);
+  }
+}
 export class NotFoundError extends Error {}
 export class ForbiddenError extends Error {}
 export class InvalidCursorError extends Error {}

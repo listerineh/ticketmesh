@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/listerineh/ticketmesh/contracts/http/catalog.event.v1.schema.json",
   "title": "catalog.event v1",
-  "description": "One event with its layout: v2 blocks (seated sections and standing zones, C1), or v1 sections. By id or by slug (C7), the same document. Contract: C1, C7. Sent by ticketmesh: GET /v1/events/{id} → 200; GET /v1/events/slug/{slug} → 200; POST /v1/events → 201; POST /v1/events/{id}/publish → 200. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "description": "One event with its layout: v2 blocks (seated sections and standing zones, C1), or v1 sections. By id or by slug (C7), the same document. `description` is optional plain text (slice d). Contract: C1, C7. Sent by ticketmesh: GET /v1/events/{id} → 200; GET /v1/events/slug/{slug} → 200; POST /v1/events/{id}/publish → 200. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
   "type": "object",
   "properties": {
     "slug": {
@@ -252,6 +252,10 @@
           ]
         }
       ]
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 2000
     },
     "id": {
       "type": "string",

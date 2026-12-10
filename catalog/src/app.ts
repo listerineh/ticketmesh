@@ -2,7 +2,20 @@ import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, type FastifyServerOptions } from 'fastify';
 import { context, propagation } from '@opentelemetry/api';
 import { ZodError } from 'zod';
-import { BusinessListQuery, type Caller, ConflictError, EventCreate, ForbiddenError, InvalidCursorError, ListQuery, NotFoundError } from './domain.js';
+import {
+  BusinessListQuery,
+  type Caller,
+  ConflictError,
+  EventCreate,
+  EventPatch,
+  ForbiddenError,
+  IncompleteError,
+  InvalidCursorError,
+  ListQuery,
+  NotDraftError,
+  NotFoundError,
+  VersionConflictError,
+} from './domain.js';
 import { registerTick } from './pubsub.js';
 import type { EventsRepo } from './repo.js';
 import { VenueCreate, VenueListQuery, VenueUpdate, type VenuesRepo } from './venues.js';
@@ -57,6 +70,9 @@ export function buildApp(deps: AppDeps): App {
       return sendError(reply, req, 400, 'validation_failed', 'request is invalid', err.issues.map((i) => ({ path: i.path.join('.'), message: i.message })));
     }
     if (err instanceof ConflictError) return sendError(reply, req, 409, 'conflict', err.message);
+    if (err instanceof VersionConflictError) return sendError(reply, req, 409, 'version_conflict', err.message);
+    if (err instanceof NotDraftError) return sendError(reply, req, 409, 'event_not_draft', err.message);
+    if (err instanceof IncompleteError) return sendError(reply, req, 422, 'event_incomplete', err.message, { missing: err.missing });
     if (err instanceof NotFoundError) return sendError(reply, req, 404, 'not_found', err.message);
     if (err instanceof ForbiddenError) return sendError(reply, req, 403, 'forbidden', err.message);
     if (err instanceof InvalidCursorError) return sendError(reply, req, 400, 'invalid_cursor', err.message);
@@ -109,6 +125,15 @@ export function buildApp(deps: AppDeps): App {
     return ev;
   });
 
+  // C11, slice d: a draft of the caller's business changes at the version it was read at.
+  // Another business's event is 404, as if it were not there.
+  app.patch<{ Params: { id: string } }>('/v1/events/:id', async (req, reply) => {
+    const caller = callerOf(req);
+    if (!caller) return sendError(reply, req, 401, 'unauthorized', 'missing caller identity');
+    if (!caller.businessId) return sendError(reply, req, 403, 'forbidden', 'events are changed by a business member');
+    return deps.repo.patch(req.params.id, EventPatch.parse(req.body), caller);
+  });
+
   app.get('/v1/events', async (req) => deps.repo.list(ListQuery.parse(req.query)));
 
   // C11: the caller's business's events, drafts included, newest first. The sidecar lets only
@@ -118,6 +143,14 @@ export function buildApp(deps: AppDeps): App {
     if (!caller) return sendError(reply, req, 401, 'unauthorized', 'missing caller identity');
     if (!caller.businessId) return sendError(reply, req, 403, 'forbidden', 'only a business member lists its events');
     return deps.repo.listByBusiness(caller.businessId, BusinessListQuery.parse(req.query));
+  });
+
+  app.get<{ Params: { id: string } }>('/v1/business/events/:id', async (req, reply) => {
+    const caller = callerOf(req);
+    if (!caller) return sendError(reply, req, 401, 'unauthorized', 'missing caller identity');
+    if (!caller.businessId) return sendError(reply, req, 403, 'forbidden', 'only a business member reads its events');
+    const ev = await deps.repo.getMine(req.params.id, caller);
+    return ev ?? sendError(reply, req, 404, 'not_found', `event ${req.params.id} not found`);
   });
 
   // C10: the business's venue library. Same door as C11: role business at the sidecar, the

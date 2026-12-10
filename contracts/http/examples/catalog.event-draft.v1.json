@@ -1,0 +1,14 @@
+{
+  "id": "e0000000-0000-4000-8000-000000000005",
+  "slug": "noche-de-cumbia-4k2p",
+  "name": "Noche de cumbia",
+  "startsAt": "2027-02-14T01:00:00Z",
+  "currency": "USD",
+  "description": "Two bands, one long night.",
+  "status": "draft",
+  "version": 2,
+  "capacity": 0,
+  "createdBy": "member-1",
+  "createdAt": "2026-12-10T15:00:00Z",
+  "updatedAt": "2026-12-10T15:02:00Z"
+}

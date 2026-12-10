@@ -32,7 +32,7 @@ describe('catalog answers keep the HTTP contract', () => {
     for (const input of [eventInput(), eventInputV2()]) {
       const created = await app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: input });
       expect(created.statusCode).toBe(201);
-      expectContract('catalog.event', created.json());
+      expectContract('catalog.event-draft', created.json());
       const { id } = created.json() as { id: string };
       const published = await app.inject({ method: 'POST', url: `/v1/events/${id}/publish`, headers: org });
       expect(published.statusCode).toBe(200);
@@ -51,6 +51,36 @@ describe('catalog answers keep the HTTP contract', () => {
     expect(page.statusCode).toBe(200);
     expectContract('catalog.business-event-page', page.json());
     expect((page.json() as { items: Array<{ status: string }> }).items[0]?.status).toBe('draft');
+  });
+
+  it('drafts: catalog.event-draft, the conflicts and error.event-incomplete (C11, slice d)', async () => {
+    const created = await app.inject({
+      method: 'POST',
+      url: '/v1/events',
+      headers: org,
+      payload: { slug: 'contract-draft-a1b2', name: 'Contract draft', startsAt: '2027-02-14T01:00:00Z', currency: 'USD' },
+    });
+    expect(created.statusCode).toBe(201);
+    expectContract('catalog.event-draft', created.json());
+    const { id } = created.json() as { id: string };
+    expectContract('catalog.event-draft', (await app.inject({ url: `/v1/business/events/${id}`, headers: org })).json());
+    const unpriced = { blocks: [{ kind: 'standing', id: 'pista', name: 'Pista', capacity: 50 }] };
+    const patched = await app.inject({
+      method: 'PATCH',
+      url: `/v1/events/${id}`,
+      headers: org,
+      payload: { version: 1, description: 'Two bands.', venue: { name: 'Hall', city: 'Quito' }, seatMap: unpriced },
+    });
+    expect(patched.statusCode).toBe(200);
+    expectContract('catalog.event-draft', patched.json());
+    expectContract('catalog.business-event-page', (await app.inject({ url: '/v1/business/events', headers: org })).json());
+    const stale = await app.inject({ method: 'PATCH', url: `/v1/events/${id}`, headers: org, payload: { version: 1 } });
+    expect(stale.statusCode).toBe(409);
+    expectContract('error', stale.json());
+    const incomplete = await app.inject({ method: 'POST', url: `/v1/events/${id}/publish`, headers: org });
+    expect(incomplete.statusCode).toBe(422);
+    expectContract('error', incomplete.json());
+    expectContract('error.event-incomplete', (incomplete.json() as { error: { details: unknown } }).error.details);
   });
 
   it('the venue library: catalog.venue and catalog.venue-page (C10)', async () => {

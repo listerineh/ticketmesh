@@ -78,6 +78,8 @@ func event(slug string) map[string]any {
 				map[string]any{"label": "B", "seats": 20},
 			}},
 		}},
+		// Publishing asks for a purchase limit since TicketStudio F3 slice d.
+		"limits": map[string]any{"maxPerOrder": 10},
 	}
 }
 

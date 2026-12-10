@@ -64,6 +64,7 @@ export function setup() {
     startsAt: '2030-01-01T20:00:00-05:00',
     currency: 'USD',
     seatMap: { blocks: [{ kind: 'seated', id: 'sala', name: 'Sala', priceCents: 4000, rows: [{ label: 'A', seats: 20 }] }] },
+    limits: { maxPerOrder: 10 },
   }), { headers: { ...json, Authorization: `Bearer ${org}` } }), 201, 'create event').json('id');
   must(http.post(`${BASE}/v1/events/${ev}/publish`, null, { headers: { Authorization: `Bearer ${org}` } }), 200, 'publish');
   for (let i = 0; i < 60 && http.get(`${BASE}/v1/inventory/events/${ev}/availability`, {
