@@ -319,7 +319,7 @@ stateDiagram-v2
 
 ### Negocios y sesiones que se renuevan (fase 11)
 
-Un admin crea un negocio y su primer miembro en una sola llamada (`POST /v1/admin/businesses`). El token del miembro lleva `business` y un claim `business_id`; el sidecar lo reenvía como `X-Business-Id`, y catalog deja que solo los miembros de ese negocio publiquen sus eventos. Los tokens de acceso siguen durando 15 minutos. El login también devuelve un refresh token, que auth cambia por un par nuevo una vez y solo una:
+Un admin crea un negocio y su primer miembro en una sola llamada (`POST /v1/admin/businesses`). El token del miembro lleva `business` y un claim `business_id`; el sidecar lo reenvía como `X-Business-Id`, y catalog deja que solo los miembros de ese negocio publiquen sus eventos. Un miembro lista los eventos de su negocio, borradores incluidos y del más nuevo al más viejo, con `GET /v1/business/events`; las lecturas públicas (`GET /v1/events…`) muestran solo eventos publicados, así que un borrador da 404 hasta que se publica. Los tokens de acceso siguen durando 15 minutos. El login también devuelve un refresh token, que auth cambia por un par nuevo una vez y solo una:
 
 ```mermaid
 sequenceDiagram

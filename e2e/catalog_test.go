@@ -110,15 +110,25 @@ func TestCreateThenReadThroughGateway(t *testing.T) {
 		t.Fatalf("created = %+v", created)
 	}
 
+	// A draft is not public (F3 b2): its Location is a 404 until the business publishes it.
 	loc := resp.Header.Get("Location")
+	if resp, body := do(t, http.MethodGet, base+loc, nil, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("draft read publicly: %d %s", resp.StatusCode, body)
+	}
+	resp, body = do(t, http.MethodPost, base+loc+"/publish", nil, asOrganizer(t))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("publish: %d %s", resp.StatusCode, body)
+	}
+	var published catalogEvent
+	_ = json.Unmarshal(body, &published)
 	resp, body = do(t, http.MethodGet, base+loc, nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("get %s: %d %s", loc, resp.StatusCode, body)
 	}
 	var fetched catalogEvent
 	_ = json.Unmarshal(body, &fetched)
-	if fetched != created {
-		t.Fatalf("fetched %+v, want %+v", fetched, created)
+	if fetched != published || fetched.ID != created.ID || fetched.Status != "published" {
+		t.Fatalf("fetched %+v, want %+v", fetched, published)
 	}
 
 	resp, body = do(t, http.MethodPost, base+"/v1/events", event(slug), asOrganizer(t))
@@ -130,8 +140,15 @@ func TestCreateThenReadThroughGateway(t *testing.T) {
 func TestListPaginatesThroughGateway(t *testing.T) {
 	base := gatewayURL(t)
 	for range 3 {
-		if resp, body := do(t, http.MethodPost, base+"/v1/events", event("e2e-page-"+suffix()), asOrganizer(t)); resp.StatusCode != http.StatusCreated {
+		resp, body := do(t, http.MethodPost, base+"/v1/events", event("e2e-page-"+suffix()), asOrganizer(t))
+		if resp.StatusCode != http.StatusCreated {
 			t.Fatalf("seed: %d %s", resp.StatusCode, body)
+		}
+		// The public list shows published events only.
+		var ev catalogEvent
+		_ = json.Unmarshal(body, &ev)
+		if resp, body := do(t, http.MethodPost, base+"/v1/events/"+ev.ID+"/publish", nil, asOrganizer(t)); resp.StatusCode != http.StatusOK {
+			t.Fatalf("publish: %d %s", resp.StatusCode, body)
 		}
 	}
 	seen := map[string]bool{}

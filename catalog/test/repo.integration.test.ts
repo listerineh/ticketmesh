@@ -49,7 +49,11 @@ describe.skipIf(!url)('MongoEventsRepo (integration)', () => {
 
   it('pages by (startsAt, id) including ties on startsAt', async () => {
     const tie = '2030-01-01T00:00:00Z';
-    for (let i = 0; i < 5; i++) await repo.create(eventInput({ slug: `tie-${i}`, startsAt: tie }), member);
+    // The public list shows published events only.
+    for (let i = 0; i < 5; i++) {
+      const ev = await repo.create(eventInput({ slug: `tie-${i}`, startsAt: tie }), member);
+      await repo.publish(ev.id, member);
+    }
     const seen: string[] = [];
     let cursor: string | undefined;
     for (;;) {
@@ -62,9 +66,43 @@ describe.skipIf(!url)('MongoEventsRepo (integration)', () => {
   });
 
   it('filters by status using the compound index', async () => {
-    const page = await repo.list({ status: 'published', limit: 10 });
-    expect(page.items).toEqual([]);
+    await repo.create(eventInput({ slug: `still-draft-${randomUUID().slice(0, 8)}` }), member);
+    const page = await repo.list({ status: 'published', limit: 100 });
+    expect(page.items.length).toBeGreaterThan(0);
+    expect(page.items.every((e) => e.status === 'published')).toBe(true);
     const plan = await db.collection('events').find({ status: 'draft' }).sort({ startsAt: 1, _id: 1 }).explain();
     expect(JSON.stringify(plan)).toContain('status_startsAt');
+  });
+
+  it('lists a business’s events, every status, newest first, by the business index', async () => {
+    const biz = `biz-${randomUUID().slice(0, 8)}`;
+    const ids: string[] = [];
+    for (const n of [0, 1, 2]) {
+      ids.push((await repo.create(eventInput({ slug: `${biz}-${n}` }), { userId: 'org-1', businessId: biz })).id);
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await repo.publish(ids[1]!, { userId: 'org-1', businessId: biz });
+    const one = await repo.listByBusiness(biz, { limit: 2 });
+    expect(one.items.map((e) => e.id)).toEqual([ids[2], ids[1]]);
+    expect(one.items.map((e) => e.status)).toEqual(['draft', 'published']);
+    const two = await repo.listByBusiness(biz, { limit: 2, cursor: one.nextCursor! });
+    expect(two).toEqual({ items: [expect.objectContaining({ id: ids[0] })], nextCursor: null });
+    expect(await repo.listByBusiness('biz-nobody', { limit: 2 })).toEqual({ items: [], nextCursor: null });
+    const plan = await db.collection('events').find({ businessId: biz }).sort({ createdAt: -1, _id: -1 }).explain();
+    expect(JSON.stringify(plan)).toContain('business_createdAt');
+  });
+
+  it('the public list never has a draft', async () => {
+    const draft = await repo.create(eventInput({ slug: `hidden-${randomUUID().slice(0, 8)}` }), member);
+    const seen: string[] = [];
+    for (let cursor: string | undefined, n = 0; n < 100; n++) {
+      const page = await repo.list({ limit: 100, ...(cursor ? { cursor } : {}) });
+      seen.push(...page.items.map((e) => e.status));
+      if (!page.nextCursor) break;
+      cursor = page.nextCursor;
+    }
+    expect(seen).not.toContain('draft');
+    expect(await repo.list({ status: 'draft', limit: 10 })).toEqual({ items: [], nextCursor: null });
+    expect((await repo.get(draft.id))?.status).toBe('draft');
   });
 });

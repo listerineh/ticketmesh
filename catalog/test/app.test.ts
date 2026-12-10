@@ -52,7 +52,9 @@ describe('POST /v1/events', () => {
 describe('GET /v1/events', () => {
   it('paginates with a keyset cursor and no duplicates', async () => {
     for (let d = 1; d <= 5; d++) {
-      await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: eventInput({ slug: `show-${d}`, startsAt: `2027-01-0${d}T20:00:00Z` }) });
+      const created = await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: eventInput({ slug: `show-${d}`, startsAt: `2027-01-0${d}T20:00:00Z` }) });
+      // The public list shows published events only.
+      await ctx.app.inject({ method: 'POST', url: `/v1/events/${created.json().id}/publish`, headers: org });
     }
     const seen: string[] = [];
     let cursor: string | null = null;

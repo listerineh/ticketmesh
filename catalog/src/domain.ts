@@ -133,6 +133,15 @@ export const ListQuery = z
   .strict();
 export type ListQuery = z.infer<typeof ListQuery>;
 
+/** `GET /v1/business/events` (C11): a page of the caller's business's events, every status. */
+export const BusinessListQuery = z
+  .object({
+    limit: z.coerce.number().int().min(1).max(100).default(20),
+    cursor: z.string().max(200).optional(),
+  })
+  .strict();
+export type BusinessListQuery = z.infer<typeof BusinessListQuery>;
+
 /** Who calls, from the headers the auth sidecar sets after checking the token. */
 export interface Caller {
   userId: string;

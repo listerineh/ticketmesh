@@ -44,12 +44,22 @@ describe('catalog answers keep the HTTP contract', () => {
     expect((page.json() as { nextCursor: unknown }).nextCursor).not.toBeNull();
   });
 
+  it('my business’s events: catalog.business-event-page (C11)', async () => {
+    await app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: eventInput({ slug: 'a-draft-for-c11' }) });
+    const page = await app.inject({ url: '/v1/business/events?limit=1', headers: org });
+    expect(page.statusCode).toBe(200);
+    expectContract('catalog.business-event-page', page.json());
+    expect((page.json() as { items: Array<{ status: string }> }).items[0]?.status).toBe('draft');
+  });
+
   it('errors: the error body', async () => {
     for (const res of [
       await app.inject({ method: 'POST', url: '/v1/events', payload: eventInput() }),
       await app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: { ...eventInput(), currency: 'usd' } }),
       await app.inject({ url: '/v1/events/slug/no-such-event' }),
       await app.inject({ url: '/v1/events/00000000-0000-4000-8000-000000000000' }),
+      await app.inject({ url: '/v1/business/events?cursor=nope', headers: org }),
+      await app.inject({ url: '/v1/business/events', headers: { 'x-user-id': 'buyer-1' } }),
     ]) {
       expect(res.statusCode).toBeGreaterThanOrEqual(400);
       expectContract('error', res.json());

@@ -265,7 +265,7 @@ sequenceDiagram
 | `gateway` | Go (`net/http`, `httputil.ReverseProxy`) | none (rate-limit buckets and breakers in memory, ADR 0008) | Single entry point. It does no authorization. Route table from config, request ID, body limits, per-IP rate limit (strict writes, lenient reads), per-upstream circuit breaker, request deadline (`X-Request-Deadline`), WebSocket pass-through, aggregated readiness |
 | `auth` | Go | Postgres | Users and roles, businesses and their members (ADR 0010), login, RS256 access tokens, `POST /v1/admin/businesses` (checks the admin's token itself), rotating refresh tokens with reuse detection (`POST /v1/auth/refresh`), `client_credentials` service tokens (ADR 0006), `/.well-known/openid-configuration`, `/.well-known/jwks.json`, key rotation by adding a `.pem` |
 | `sidecar` | Go (same module as auth, `identity/`) | none (JWKS cache) | Runs next to each service. Default-deny route policy, token checks, trusted identity headers, deadline check, HTTP and gRPC (see [The sidecar](#the-sidecar)) |
-| `catalog` | Node 22 + TypeScript (Fastify) | MongoDB API | Venues, events, seat maps (document-shaped, variable layout). Publish writes `catalog.event.published` to an outbox |
+| `catalog` | Node 22 + TypeScript (Fastify) | MongoDB API | Venues, events, seat maps (document-shaped, variable layout). Publish writes `catalog.event.published` to an outbox. Public reads show published events only; `GET /v1/business/events` lists the caller's business's events in every status, newest first (C11) |
 | `inventory` | Go | Postgres (seats and holds; no Redis, ADR 0005) | Materialises seats from `catalog.event.published`. Seat state machine `available → held → sold`: atomic, idempotent holds with a TTL, swept. Buyer HTTP API, plus gRPC `Hold/Confirm/Release/Get` for services |
 | `orders` | Python 3.12, FastAPI, SQLAlchemy 2, Alembic | Postgres | Orders with `Idempotency-Key`, holding seats over gRPC with a service token. Owns the order state machine of the payment saga (choreography, ADR 0007): confirm, release, refund request, expiry |
 | `payments` | Python 3.12, FastAPI (health only locally) | Postgres | Charges on `orders.order.placed`, refunds on `orders.refund.requested`. Simulated provider chosen by the client's `paymentToken`. Idempotent per `order_id` and per payment |
@@ -299,7 +299,7 @@ The rules and what uses them:
 |---|---|---|
 | `public` | anyone | event and seat reads; the WebSocket upgrade, whose credential is the single-use ticket; an event's live channel |
 | `authenticated` | any valid user token | reading one's own orders and holds |
-| `role:buyer`, `role:business` | a user token with that role | holds, orders, WebSocket tickets / creating and publishing events, which catalog then checks belong to the caller's business (`X-Business-Id`, ADR 0010) |
+| `role:buyer`, `role:business` | a user token with that role | holds, orders, WebSocket tickets / creating, publishing and listing (`GET /v1/business/events`) events, which catalog then checks belong to the caller's business (`X-Business-Id`, ADR 0010) |
 | `role:service` | a `client_credentials` token | inventory's gRPC service (orders) |
 | `google` | a Google-signed OIDC token for this service, from the invoker account | `/internal/pubsub/*` and `/internal/tick` on GCP (ADR 0009) |
 

@@ -4,6 +4,7 @@ import {
   type CatalogEvent,
   type EventCreate,
   type ListQuery,
+  type BusinessListQuery,
   ConflictError,
   ForbiddenError,
   owns,
@@ -26,7 +27,10 @@ export interface EventsRepo {
   get(id: string): Promise<CatalogEvent | null>;
   /** The public URL is /events/{slug}; slugs are unique (index slug_unique). */
   getBySlug(slug: string): Promise<CatalogEvent | null>;
+  /** The public list: drafts never show, and `status=draft` is an empty page. */
   list(q: ListQuery): Promise<Page>;
+  /** A business's events in every status, newest first (C11), by its own keyset cursor. */
+  listByBusiness(businessId: string, q: BusinessListQuery): Promise<Page>;
   /**
    * draft -> published, by a member of the owning business only, and queues
    * the integration event in the outbox in the same transaction.
@@ -60,6 +64,35 @@ export function decodeCursor(raw: string): Cursor {
   }
   throw new InvalidCursorError('invalid cursor');
 }
+
+// The business list's keyset cursor runs over (createdAt, id), newest first: an event created
+// between two pages belongs to page one, so it neither repeats nor shifts page two.
+interface CreatedCursor {
+  c: string;
+  i: string;
+}
+
+export function encodeCreatedCursor(ev: Pick<CatalogEvent, 'createdAt' | 'id'>): string {
+  return Buffer.from(JSON.stringify({ c: ev.createdAt, i: ev.id } satisfies CreatedCursor)).toString('base64url');
+}
+
+export function decodeCreatedCursor(raw: string): CreatedCursor {
+  try {
+    const c: unknown = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+    if (
+      typeof c === 'object' && c !== null &&
+      typeof (c as CreatedCursor).c === 'string' && typeof (c as CreatedCursor).i === 'string' &&
+      !Number.isNaN(Date.parse((c as CreatedCursor).c))
+    ) {
+      return c as CreatedCursor;
+    }
+  } catch {
+    // fall through
+  }
+  throw new InvalidCursorError('invalid cursor');
+}
+
+const EMPTY: Page = { items: [], nextCursor: null };
 
 /** An event as stored: the public shape plus the owning business, which the API does not show. */
 type StoredEvent = CatalogEvent & { businessId?: string };
@@ -114,6 +147,7 @@ export class MongoEventsRepo implements EventsRepo {
       { key: { slug: 1 }, name: 'slug_unique', unique: true },
       { key: { status: 1, startsAt: 1, _id: 1 }, name: 'status_startsAt' },
       { key: { startsAt: 1, _id: 1 }, name: 'startsAt' },
+      { key: { businessId: 1, createdAt: -1, _id: -1 }, name: 'business_createdAt' },
     ]);
   }
 
@@ -146,8 +180,8 @@ export class MongoEventsRepo implements EventsRepo {
   }
 
   async list(q: ListQuery): Promise<Page> {
-    const filter: Filter<EventDoc> = {};
-    if (q.status) filter.status = q.status;
+    if (q.status === 'draft') return EMPTY;
+    const filter: Filter<EventDoc> = { status: q.status ?? { $ne: 'draft' } };
     if (q.cursor) {
       const c = decodeCursor(q.cursor);
       const s = new Date(c.s);
@@ -157,6 +191,19 @@ export class MongoEventsRepo implements EventsRepo {
     const items = docs.slice(0, q.limit).map(fromDoc);
     const last = items.at(-1);
     return { items, nextCursor: docs.length > q.limit && last ? encodeCursor(last) : null };
+  }
+
+  async listByBusiness(businessId: string, q: BusinessListQuery): Promise<Page> {
+    const filter: Filter<EventDoc> = { businessId };
+    if (q.cursor) {
+      const c = decodeCreatedCursor(q.cursor);
+      const at = new Date(c.c);
+      filter.$or = [{ createdAt: { $lt: at } }, { createdAt: at, _id: { $lt: c.i } }];
+    }
+    const docs = await this.events.find(filter).sort({ createdAt: -1, _id: -1 }).limit(q.limit + 1).toArray();
+    const items = docs.slice(0, q.limit).map(fromDoc);
+    const last = items.at(-1);
+    return { items, nextCursor: docs.length > q.limit && last ? encodeCreatedCursor(last) : null };
   }
 
   async publish(id: string, caller: Caller, traceparent?: string): Promise<CatalogEvent> {
@@ -218,14 +265,26 @@ export class MemoryEventsRepo implements EventsRepo {
   }
 
   async list(q: ListQuery): Promise<Page> {
+    if (q.status === 'draft') return EMPTY;
     const after = q.cursor ? decodeCursor(q.cursor) : null;
     const sorted = [...this.byId.values()]
-      .filter((e) => !q.status || e.status === q.status)
+      .filter((e) => e.status !== 'draft' && (!q.status || e.status === q.status))
       .sort((a, b) => a.startsAt.localeCompare(b.startsAt) || a.id.localeCompare(b.id))
       .filter((e) => !after || e.startsAt > after.s || (e.startsAt === after.s && e.id > after.i));
     const items = sorted.slice(0, q.limit).map(shown);
     const last = items.at(-1);
     return { items, nextCursor: sorted.length > q.limit && last ? encodeCursor(last) : null };
+  }
+
+  async listByBusiness(businessId: string, q: BusinessListQuery): Promise<Page> {
+    const after = q.cursor ? decodeCreatedCursor(q.cursor) : null;
+    const sorted = [...this.byId.values()]
+      .filter((e) => e.businessId === businessId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))
+      .filter((e) => !after || e.createdAt < after.c || (e.createdAt === after.c && e.id < after.i));
+    const items = sorted.slice(0, q.limit).map(shown);
+    const last = items.at(-1);
+    return { items, nextCursor: sorted.length > q.limit && last ? encodeCreatedCursor(last) : null };
   }
 
   async publish(id: string, caller: Caller, traceparent?: string): Promise<CatalogEvent> {

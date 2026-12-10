@@ -319,7 +319,7 @@ stateDiagram-v2
 
 ### Businesses and sessions that renew (phase 11)
 
-An admin creates a business and its first member in one call (`POST /v1/admin/businesses`). The member's token carries `business` and a `business_id` claim; the sidecar forwards it as `X-Business-Id`, and catalog lets only that business's members publish its events. Access tokens still last 15 minutes. Logging in also returns a refresh token, which auth turns into a new pair once and only once:
+An admin creates a business and its first member in one call (`POST /v1/admin/businesses`). The member's token carries `business` and a `business_id` claim; the sidecar forwards it as `X-Business-Id`, and catalog lets only that business's members publish its events. A member lists its business's events, drafts included and newest first, with `GET /v1/business/events`; public reads (`GET /v1/events…`) show published events only, so a draft is a 404 until it is published. Access tokens still last 15 minutes. Logging in also returns a refresh token, which auth turns into a new pair once and only once:
 
 ```mermaid
 sequenceDiagram

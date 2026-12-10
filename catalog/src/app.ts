@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, type FastifyServerOptions } from 'fastify';
 import { context, propagation } from '@opentelemetry/api';
 import { ZodError } from 'zod';
-import { type Caller, ConflictError, EventCreate, ForbiddenError, InvalidCursorError, ListQuery, NotFoundError } from './domain.js';
+import { BusinessListQuery, type Caller, ConflictError, EventCreate, ForbiddenError, InvalidCursorError, ListQuery, NotFoundError } from './domain.js';
 import { registerTick } from './pubsub.js';
 import type { EventsRepo } from './repo.js';
 
@@ -108,18 +108,28 @@ export function buildApp(deps: AppDeps): App {
 
   app.get('/v1/events', async (req) => deps.repo.list(ListQuery.parse(req.query)));
 
+  // C11: the caller's business's events, drafts included, newest first. The sidecar lets only
+  // role business through; the business itself comes from X-Business-Id.
+  app.get('/v1/business/events', async (req, reply) => {
+    const caller = callerOf(req);
+    if (!caller) return sendError(reply, req, 401, 'unauthorized', 'missing caller identity');
+    if (!caller.businessId) return sendError(reply, req, 403, 'forbidden', 'only a business member lists its events');
+    return deps.repo.listByBusiness(caller.businessId, BusinessListQuery.parse(req.query));
+  });
+
   if (deps.tick) registerTick(app, deps.tick);
 
   // Public event pages use the slug (TicketStudio's /events/{slug}).
   app.get<{ Params: { slug: string } }>('/v1/events/slug/:slug', async (req, reply) => {
     const ev = await deps.repo.getBySlug(req.params.slug);
-    if (!ev) return sendError(reply, req, 404, 'not_found', `event ${req.params.slug} not found`);
+    // Public reads never show a draft (decided 2026-12-09): it is not found until published.
+    if (!ev || ev.status === 'draft') return sendError(reply, req, 404, 'not_found', `event ${req.params.slug} not found`);
     return ev;
   });
 
   app.get<{ Params: { id: string } }>('/v1/events/:id', async (req, reply) => {
     const ev = await deps.repo.get(req.params.id);
-    if (!ev) return sendError(reply, req, 404, 'not_found', `event ${req.params.id} not found`);
+    if (!ev || ev.status === 'draft') return sendError(reply, req, 404, 'not_found', `event ${req.params.id} not found`);
     return ev;
   });
 

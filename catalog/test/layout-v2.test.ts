@@ -100,6 +100,8 @@ describe('GET /v1/events/slug/:slug', () => {
     const created = await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: { 'x-user-id': 'org-1', 'x-business-id': 'biz-1' }, payload: eventInputV2() });
     expect(created.statusCode).toBe(201);
     expect(created.json().capacity).toBe(142);
+    // A draft is not public: publish it first.
+    await ctx.app.inject({ method: 'POST', url: `/v1/events/${created.json().id}/publish`, headers: { 'x-user-id': 'org-1', 'x-business-id': 'biz-1' } });
     const res = await ctx.app.inject({ method: 'GET', url: '/v1/events/slug/sample-band-live' });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ id: created.json().id, limits: { maxPerOrder: 6 } });

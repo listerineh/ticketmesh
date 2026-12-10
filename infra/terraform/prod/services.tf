@@ -25,6 +25,7 @@ module "gateway" {
     GATEWAY_ADDR = ":8080"
     GATEWAY_ROUTES = join(",", [
       "/v1/events=${local.url.catalog}",
+      "/v1/business=${local.url.catalog}",
       "/v1/inventory=${local.url.inventory}",
       "/v1/orders=${local.url.orders}",
       "/v1/notifications=${local.url.notifier}",
@@ -114,7 +115,7 @@ module "catalog" {
     command = ["/sidecar"]
     env = merge(local.sidecar_common, {
       SIDECAR_GOOGLE_AUDIENCE = local.url.catalog
-      SIDECAR_POLICY          = "GET /v1/events=public;POST /v1/events=role:business;${local.internal_routes}"
+      SIDECAR_POLICY          = "GET /v1/events=public;POST /v1/events=role:business;GET /v1/business=role:business;${local.internal_routes}"
     })
   }
 }

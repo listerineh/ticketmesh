@@ -17,7 +17,7 @@ services:
       GATEWAY_ADDR: ":8080"
       # catalog:4000 is the catalog's sidecar; the catalog itself listens on
       # loopback only and cannot be reached from the gateway.
-      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/inventory=http://inventory:4000,/v1/orders=http://orders:4000,/v1/notifications=http://notifier:4000,/v1/auth=http://auth:8081,/v1/admin=http://auth:8081,/.well-known=http://auth:8081"
+      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/business=http://catalog:4000,/v1/inventory=http://inventory:4000,/v1/orders=http://orders:4000,/v1/notifications=http://notifier:4000,/v1/auth=http://auth:8081,/v1/admin=http://auth:8081,/.well-known=http://auth:8081"
       GATEWAY_UPSTREAM_TIMEOUT: 5s
       GATEWAY_REQUEST_TIMEOUT: 10s
       GATEWAY_DRAIN_DELAY: 1s
@@ -87,8 +87,9 @@ services:
       SIDECAR_JWKS_URL: "http://auth:8081/.well-known/jwks.json"
       SIDECAR_ISSUER: "http://auth:8081"
       SIDECAR_AUDIENCE: ticketmesh
-      # POST /v1/events also covers /v1/events/{id}/publish.
-      SIDECAR_POLICY: "GET /v1/events=public;POST /v1/events=role:business"
+      # POST /v1/events also covers /v1/events/{id}/publish. GET /v1/business lists a
+      # business's own events, drafts included (C11); catalog reads the business from the token.
+      SIDECAR_POLICY: "GET /v1/events=public;POST /v1/events=role:business;GET /v1/business=role:business"
       SIDECAR_DRAIN_DELAY: 1s
     depends_on:
       catalog: { condition: service_healthy }
