@@ -257,10 +257,15 @@ func TestRefreshTokensThroughGateway(t *testing.T) {
 			t.Skip("waits out the 5 s grace window")
 		}
 		time.Sleep(6 * time.Second)
-		for name, rt := range map[string]string{"the spent token": first.RefreshToken, "its successor": second.RefreshToken} {
-			r, b := refresh(rt)
+		// In this order: the spent token's return is what revokes the family. Its
+		// successor first would be a fair refresh (200); a map's order is random.
+		for _, c := range []struct{ name, token string }{
+			{"the spent token", first.RefreshToken},
+			{"its successor", second.RefreshToken},
+		} {
+			r, b := refresh(c.token)
 			if r.StatusCode != http.StatusUnauthorized || !strings.Contains(string(b), "invalid_refresh") {
-				t.Errorf("%s: %d %s", name, r.StatusCode, b)
+				t.Errorf("%s: %d %s", c.name, r.StatusCode, b)
 			}
 		}
 	})
