@@ -17,7 +17,7 @@ const compiled = new Map<string, ReturnType<typeof ajv.compile>>();
 function expectContract(name: string, body: unknown) {
   let validate = compiled.get(name);
   if (!validate) {
-    validate = ajv.compile(JSON.parse(readFileSync(`${contracts}${name}.v1.schema.json`, 'utf8')));
+    validate = ajv.compile(JSON.parse(readFileSync(`${contracts}${/\.v\d+$/.test(name) ? name : `${name}.v1`}.schema.json`, 'utf8')));
     compiled.set(name, validate);
   }
   expect(validate(body), `${name}: ${JSON.stringify(validate.errors)}`).toBe(true);
@@ -45,11 +45,11 @@ describe('catalog answers keep the HTTP contract', () => {
     expect((page.json() as { nextCursor: unknown }).nextCursor).not.toBeNull();
   });
 
-  it('my business’s events: catalog.business-event-page (C11)', async () => {
+  it('my business’s events: catalog.business-event-page v2 (C11)', async () => {
     await app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: eventInput({ slug: 'a-draft-for-c11' }) });
     const page = await app.inject({ url: '/v1/business/events?limit=1', headers: org });
     expect(page.statusCode).toBe(200);
-    expectContract('catalog.business-event-page', page.json());
+    expectContract('catalog.business-event-page.v2', page.json());
     expect((page.json() as { items: Array<{ status: string }> }).items[0]?.status).toBe('draft');
   });
 
@@ -73,7 +73,7 @@ describe('catalog answers keep the HTTP contract', () => {
     });
     expect(patched.statusCode).toBe(200);
     expectContract('catalog.event-draft', patched.json());
-    expectContract('catalog.business-event-page', (await app.inject({ url: '/v1/business/events', headers: org })).json());
+    expectContract('catalog.business-event-page.v2', (await app.inject({ url: '/v1/business/events', headers: org })).json());
     const stale = await app.inject({ method: 'PATCH', url: `/v1/events/${id}`, headers: org, payload: { version: 1 } });
     expect(stale.statusCode).toBe(409);
     expectContract('error', stale.json());

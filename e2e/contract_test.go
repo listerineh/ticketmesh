@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -36,7 +37,7 @@ var routes = []struct {
 	{"POST", regexp.MustCompile(`^/v1/auth/refresh$`), "auth.token"},
 	{"POST", regexp.MustCompile(`^/v1/admin/businesses$`), "admin.business"},
 	{"GET", regexp.MustCompile(`^/v1/events$`), "catalog.event-page"},
-	{"GET", regexp.MustCompile(`^/v1/business/events$`), "catalog.business-event-page"},
+	{"GET", regexp.MustCompile(`^/v1/business/events$`), "catalog.business-event-page.v2"},
 	{"GET", regexp.MustCompile(`^/v1/business/venues$`), "catalog.venue-page"},
 	{"POST", regexp.MustCompile(`^/v1/business/venues$`), "catalog.venue"},
 	{"GET", regexp.MustCompile(`^/v1/business/venues/[^/]+$`), "catalog.venue"},
@@ -78,7 +79,7 @@ func schemaFor(name string) (*jsonschema.Schema, error) {
 	if s, ok := schemas[name]; ok {
 		return s, nil
 	}
-	raw, err := os.ReadFile(filepath.Join(httpContracts, name+".v1.schema.json"))
+	raw, err := os.ReadFile(filepath.Join(httpContracts, stem(name)+".schema.json"))
 	if err != nil {
 		return nil, err
 	}
@@ -193,8 +194,12 @@ func TestMain(m *testing.M) {
 		var missing []string
 		entries, _ := os.ReadDir(httpContracts)
 		for _, e := range entries {
-			if name, ok := strings.CutSuffix(e.Name(), ".v1.schema.json"); ok && met[name] == 0 {
-				missing = append(missing, name)
+			name, ok := strings.CutSuffix(e.Name(), ".schema.json")
+			if !ok || superseded(name) {
+				continue
+			}
+			if key := strings.TrimSuffix(name, ".v1"); met[key] == 0 {
+				missing = append(missing, key)
 			}
 		}
 		sort.Strings(missing)
@@ -204,4 +209,25 @@ func TestMain(m *testing.M) {
 		}
 	}
 	os.Exit(code)
+}
+
+var versioned = regexp.MustCompile(`\.v(\d+)$`)
+
+// stem is a contract's file name without .schema.json: `name` means v1, `name.vN` a later one.
+func stem(name string) string {
+	if versioned.MatchString(name) {
+		return name
+	}
+	return name + ".v1"
+}
+
+// superseded says a newer version of the contract sits beside this one, so nothing sends it.
+func superseded(s string) bool {
+	m := versioned.FindStringSubmatchIndex(s)
+	if m == nil {
+		return false
+	}
+	n, _ := strconv.Atoi(s[m[2]:m[3]])
+	_, err := os.Stat(filepath.Join(httpContracts, fmt.Sprintf("%s.v%d.schema.json", s[:m[0]], n+1)))
+	return err == nil
 }

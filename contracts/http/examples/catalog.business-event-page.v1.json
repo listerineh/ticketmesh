@@ -1,19 +1,74 @@
 {
   "items": [
     {
-      "slug": "sample-draft-night",
-      "name": "Sample draft night (sample data)",
-      "startsAt": "2027-02-12T21:00:00-05:00",
-      "currency": "USD",
+      "slug": "sample-band-live",
+      "name": "Sample band live (sample data)",
       "venue": {
-        "name": "Sample hall",
-        "city": "Quito"
+        "name": "Sample theatre",
+        "city": "Cuenca"
       },
+      "startsAt": "2027-03-06T20:30:00-05:00",
+      "currency": "USD",
       "seatMap": {
-        "sections": [
+        "blocks": [
           {
-            "id": "floor",
-            "name": "Floor",
+            "kind": "seated",
+            "id": "platea",
+            "name": "Platea",
+            "priceCents": 3500,
+            "rows": [
+              {
+                "label": "A",
+                "seats": 12,
+                "gaps": [
+                  6
+                ],
+                "removed": [
+                  1,
+                  12
+                ]
+              },
+              {
+                "label": "B",
+                "seats": 12,
+                "gaps": [
+                  6
+                ]
+              },
+              {
+                "label": "C",
+                "seats": 12,
+                "gaps": [
+                  6
+                ]
+              },
+              {
+                "label": "D",
+                "seats": 12,
+                "gaps": [
+                  6
+                ]
+              },
+              {
+                "label": "E",
+                "seats": 12,
+                "gaps": [
+                  6
+                ]
+              },
+              {
+                "label": "F",
+                "seats": 12,
+                "gaps": [
+                  6
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "seated",
+            "id": "balcon",
+            "name": "Balcón",
             "priceCents": 2500,
             "rows": [
               {
@@ -23,19 +78,32 @@
               {
                 "label": "B",
                 "seats": 10
+              },
+              {
+                "label": "C",
+                "seats": 10
               }
             ]
+          },
+          {
+            "kind": "standing",
+            "id": "pista",
+            "name": "Pista",
+            "priceCents": 1500,
+            "capacity": 120
           }
         ]
       },
-      "id": "e0000000-0000-4000-8000-000000000004",
-      "status": "draft",
-      "version": 1,
-      "capacity": 20,
+      "limits": {
+        "maxPerOrder": 6
+      },
+      "id": "e0000000-0000-4000-8000-000000000002",
+      "status": "published",
+      "capacity": 220,
       "createdBy": "o0000000-0000-4000-8000-000000000001",
-      "createdAt": "2026-12-01T12:00:00Z",
-      "updatedAt": "2026-12-01T12:00:00Z"
+      "createdAt": "2026-11-20T12:00:00Z",
+      "updatedAt": "2026-11-21T12:00:00Z"
     }
   ],
-  "nextCursor": "WyIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImUwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwNCJd"
+  "nextCursor": null
 }
