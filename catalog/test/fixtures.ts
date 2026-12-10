@@ -44,3 +44,22 @@ export function eventInputV2(overrides: Partial<EventCreate> = {}): EventCreate 
     ...overrides,
   };
 }
+
+/** A C10 venue body: details and one saved layout, blocks without prices. */
+export const venueInput = (over: Record<string, unknown> = {}) => ({
+  name: 'Spec hall',
+  address: 'Spec avenue 4',
+  city: 'Quito',
+  coordinates: { lat: -0.18, lng: -78.47 },
+  layouts: [
+    {
+      id: 'standard',
+      name: 'Standard',
+      blocks: [
+        { kind: 'seated', id: 'platea', name: 'Platea', rows: [{ label: 'A', seats: 12, gaps: [6], removed: [1] }] },
+        { kind: 'standing', id: 'pista', name: 'Pista', capacity: 50 },
+      ],
+    },
+  ],
+  ...over,
+});

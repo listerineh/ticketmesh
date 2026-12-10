@@ -5,9 +5,12 @@ import { ZodError } from 'zod';
 import { BusinessListQuery, type Caller, ConflictError, EventCreate, ForbiddenError, InvalidCursorError, ListQuery, NotFoundError } from './domain.js';
 import { registerTick } from './pubsub.js';
 import type { EventsRepo } from './repo.js';
+import { VenueCreate, VenueListQuery, VenueUpdate, type VenuesRepo } from './venues.js';
 
 export interface AppDeps {
   repo: EventsRepo;
+  /** The venue library (C10). Without it, its routes do not exist (tests about events only). */
+  venues?: VenuesRepo;
   /** Resolves when every dependency answers; rejects otherwise. */
   ping: () => Promise<void>;
   logger?: FastifyServerOptions['logger'];
@@ -116,6 +119,50 @@ export function buildApp(deps: AppDeps): App {
     if (!caller.businessId) return sendError(reply, req, 403, 'forbidden', 'only a business member lists its events');
     return deps.repo.listByBusiness(caller.businessId, BusinessListQuery.parse(req.query));
   });
+
+  // C10: the business's venue library. Same door as C11: role business at the sidecar, the
+  // business from X-Business-Id. Another business's venue is 404, never 403.
+  const venues = deps.venues;
+  if (venues) {
+    const businessOf = (req: FastifyRequest, reply: FastifyReply): string | null => {
+      const caller = callerOf(req);
+      if (!caller) {
+        void sendError(reply, req, 401, 'unauthorized', 'missing caller identity');
+        return null;
+      }
+      if (!caller.businessId) {
+        void sendError(reply, req, 403, 'forbidden', 'only a business member keeps venues');
+        return null;
+      }
+      return caller.businessId;
+    };
+
+    app.get('/v1/business/venues', async (req, reply) => {
+      const business = businessOf(req, reply);
+      if (!business) return reply;
+      return venues.list(business, VenueListQuery.parse(req.query));
+    });
+
+    app.post('/v1/business/venues', async (req, reply) => {
+      const business = businessOf(req, reply);
+      if (!business) return reply;
+      const venue = await venues.create(VenueCreate.parse(req.body), business);
+      return reply.status(201).header('location', `/v1/business/venues/${venue.id}`).send(venue);
+    });
+
+    app.get<{ Params: { id: string } }>('/v1/business/venues/:id', async (req, reply) => {
+      const business = businessOf(req, reply);
+      if (!business) return reply;
+      const venue = await venues.get(req.params.id, business);
+      return venue ?? sendError(reply, req, 404, 'not_found', `venue ${req.params.id} not found`);
+    });
+
+    app.put<{ Params: { id: string } }>('/v1/business/venues/:id', async (req, reply) => {
+      const business = businessOf(req, reply);
+      if (!business) return reply;
+      return venues.put(req.params.id, VenueUpdate.parse(req.body), business);
+    });
+  }
 
   if (deps.tick) registerTick(app, deps.tick);
 

@@ -5,7 +5,8 @@ import addFormats from 'ajv-formats';
 import { afterAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { MemoryEventsRepo } from '../src/repo.js';
-import { eventInput, eventInputV2 } from './fixtures.js';
+import { MemoryVenuesRepo } from '../src/venues.js';
+import { eventInput, eventInputV2, venueInput } from './fixtures.js';
 
 // Producer side of the HTTP contract TicketStudio reads (contracts/http, slice g): every answer
 // the catalog gives on the routes TicketStudio calls validates against the committed schema.
@@ -23,7 +24,7 @@ function expectContract(name: string, body: unknown) {
 }
 
 const org = { 'x-user-id': 'org-1', 'x-business-id': 'biz-1' };
-const { app } = buildApp({ repo: new MemoryEventsRepo(), ping: async () => {} });
+const { app } = buildApp({ repo: new MemoryEventsRepo(), venues: new MemoryVenuesRepo(), ping: async () => {} });
 afterAll(() => app.close());
 
 describe('catalog answers keep the HTTP contract', () => {
@@ -50,6 +51,21 @@ describe('catalog answers keep the HTTP contract', () => {
     expect(page.statusCode).toBe(200);
     expectContract('catalog.business-event-page', page.json());
     expect((page.json() as { items: Array<{ status: string }> }).items[0]?.status).toBe('draft');
+  });
+
+  it('the venue library: catalog.venue and catalog.venue-page (C10)', async () => {
+    const created = await app.inject({ method: 'POST', url: '/v1/business/venues', headers: org, payload: venueInput() });
+    expect(created.statusCode).toBe(201);
+    expectContract('catalog.venue', created.json());
+    const { id } = created.json() as { id: string };
+    expectContract('catalog.venue', (await app.inject({ url: `/v1/business/venues/${id}`, headers: org })).json());
+    const saved = await app.inject({ method: 'PUT', url: `/v1/business/venues/${id}`, headers: org, payload: { ...venueInput(), version: 1 } });
+    expect(saved.statusCode).toBe(200);
+    expectContract('catalog.venue', saved.json());
+    expectContract('catalog.venue-page', (await app.inject({ url: '/v1/business/venues', headers: org })).json());
+    const stale = await app.inject({ method: 'PUT', url: `/v1/business/venues/${id}`, headers: org, payload: { ...venueInput(), version: 1 } });
+    expect(stale.statusCode).toBe(409);
+    expectContract('error', stale.json());
   });
 
   it('errors: the error body', async () => {

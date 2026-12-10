@@ -299,7 +299,7 @@ The rules and what uses them:
 |---|---|---|
 | `public` | anyone | event and seat reads; the WebSocket upgrade, whose credential is the single-use ticket; an event's live channel |
 | `authenticated` | any valid user token | reading one's own orders and holds |
-| `role:buyer`, `role:business` | a user token with that role | holds, orders, WebSocket tickets / creating, publishing and listing (`GET /v1/business/events`) events, which catalog then checks belong to the caller's business (`X-Business-Id`, ADR 0010) |
+| `role:buyer`, `role:business` | a user token with that role | holds, orders, WebSocket tickets / creating, publishing and listing (`GET /v1/business/events`) events and keeping venues (`GET`, `POST`, `PUT /v1/business/venues`), which catalog then checks belong to the caller's business (`X-Business-Id`, ADR 0010) |
 | `role:service` | a `client_credentials` token | inventory's gRPC service (orders) |
 | `google` | a Google-signed OIDC token for this service, from the invoker account | `/internal/pubsub/*` and `/internal/tick` on GCP (ADR 0009) |
 

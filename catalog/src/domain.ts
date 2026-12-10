@@ -7,7 +7,7 @@ const Row = z.object({
   seats: z.number().int().min(1).max(200),
 });
 
-const blockId = z.string().regex(/^[a-z0-9-]{1,32}$/, 'lowercase letters, digits and dashes');
+export const blockId = z.string().regex(/^[a-z0-9-]{1,32}$/, 'lowercase letters, digits and dashes');
 const price = z.number().int().min(0).max(10_000_000);
 
 // Layout v1: sections of rows x seats (the events seeded and published so far).
@@ -22,7 +22,7 @@ const SeatMapV1 = z.object({ sections: z.array(Section).min(1).max(50) }).strict
 // Layout v2 (phase 12): blocks, seated or standing, mixed in one venue.
 // Seat numbers never change: a removed seat is skipped, an aisle is a gap
 // after a seat, so inventory's seat ids (block-row-number) stay stable.
-const SeatedRow = Row.extend({
+export const SeatedRow = Row.extend({
   gaps: z.array(z.number().int().min(1)).max(50).optional(),
   removed: z.array(z.number().int().min(1)).max(200).optional(),
 }).strict();
@@ -78,24 +78,34 @@ export const EventCreate = z
     for (const g of groups) {
       if (ids.has(g.id)) ctx.addIssue({ code: 'custom', path: [...g.path, 'id'], message: 'duplicate block id' });
       ids.add(g.id);
-      const labels = new Set<string>();
-      g.rows.forEach((r: { label: string; seats: number; gaps?: number[] | undefined; removed?: number[] | undefined }, j) => {
-        const rowPath = [...g.path, 'rows', j];
-        if (labels.has(r.label)) ctx.addIssue({ code: 'custom', path: [...rowPath, 'label'], message: 'duplicate row label' });
-        labels.add(r.label);
-        if ((r.gaps ?? []).some((n) => n >= r.seats)) {
-          ctx.addIssue({ code: 'custom', path: [...rowPath, 'gaps'], message: 'an aisle must follow a seat before the last one' });
-        }
-        const removed = new Set(r.removed ?? []);
-        if ([...removed].some((n) => n > r.seats)) {
-          ctx.addIssue({ code: 'custom', path: [...rowPath, 'removed'], message: 'removed seat beyond the row' });
-        }
-        if (removed.size >= r.seats) {
-          ctx.addIssue({ code: 'custom', path: [...rowPath, 'removed'], message: 'a row needs at least one seat' });
-        }
-      });
+      checkRows(g.rows, g.path, ctx);
     }
   });
+
+type CheckedRow = { label: string; seats: number; gaps?: number[] | undefined; removed?: number[] | undefined };
+
+/**
+ * The rules a row's bounds cannot say, for events and for a venue's saved layouts (C10): labels
+ * unique in a block, an aisle before the last seat, removed seats inside the row, one seat left.
+ */
+export function checkRows(rows: CheckedRow[], path: (string | number)[], ctx: z.RefinementCtx): void {
+  const labels = new Set<string>();
+  rows.forEach((r, j) => {
+    const rowPath = [...path, 'rows', j];
+    if (labels.has(r.label)) ctx.addIssue({ code: 'custom', path: [...rowPath, 'label'], message: 'duplicate row label' });
+    labels.add(r.label);
+    if ((r.gaps ?? []).some((n) => n >= r.seats)) {
+      ctx.addIssue({ code: 'custom', path: [...rowPath, 'gaps'], message: 'an aisle must follow a seat before the last one' });
+    }
+    const removed = new Set(r.removed ?? []);
+    if ([...removed].some((n) => n > r.seats)) {
+      ctx.addIssue({ code: 'custom', path: [...rowPath, 'removed'], message: 'removed seat beyond the row' });
+    }
+    if (removed.size >= r.seats) {
+      ctx.addIssue({ code: 'custom', path: [...rowPath, 'removed'], message: 'a row needs at least one seat' });
+    }
+  });
+}
 
 export type EventCreate = z.infer<typeof EventCreate>;
 

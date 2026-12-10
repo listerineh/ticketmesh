@@ -115,7 +115,7 @@ module "catalog" {
     command = ["/sidecar"]
     env = merge(local.sidecar_common, {
       SIDECAR_GOOGLE_AUDIENCE = local.url.catalog
-      SIDECAR_POLICY          = "GET /v1/events=public;POST /v1/events=role:business;GET /v1/business=role:business;${local.internal_routes}"
+      SIDECAR_POLICY          = "GET /v1/events=public;POST /v1/events=role:business;GET /v1/business=role:business;POST /v1/business=role:business;PUT /v1/business=role:business;${local.internal_routes}"
     })
   }
 }

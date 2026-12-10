@@ -319,7 +319,7 @@ stateDiagram-v2
 
 ### Businesses and sessions that renew (phase 11)
 
-An admin creates a business and its first member in one call (`POST /v1/admin/businesses`). The member's token carries `business` and a `business_id` claim; the sidecar forwards it as `X-Business-Id`, and catalog lets only that business's members publish its events. A member lists its business's events, drafts included and newest first, with `GET /v1/business/events`; public reads (`GET /v1/events…`) show published events only, so a draft is a 404 until it is published. Access tokens still last 15 minutes. Logging in also returns a refresh token, which auth turns into a new pair once and only once:
+An admin creates a business and its first member in one call (`POST /v1/admin/businesses`). The member's token carries `business` and a `business_id` claim; the sidecar forwards it as `X-Business-Id`, and catalog lets only that business's members publish its events. A member lists its business's events, drafts included and newest first, with `GET /v1/business/events`; public reads (`GET /v1/events…`) show published events only, so a draft is a 404 until it is published. A business also keeps a venue library (`/v1/business/venues`): venues with saved layouts, blocks without prices, each save carrying the version it read, so a stale one is 409; another business's venue is 404. Access tokens still last 15 minutes. Logging in also returns a refresh token, which auth turns into a new pair once and only once:
 
 ```mermaid
 sequenceDiagram
@@ -475,7 +475,7 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
 | [`gateway`](gateway/) | Go (stdlib) | none | Prefix routing, request IDs, body limits, readiness that aggregates upstreams, graceful drain; rate limit per IP, a circuit breaker per upstream, request deadlines. It is a public trace root. | done |
 | [`identity`](identity/) · auth | Go | Postgres | Registration, argon2id passwords, RS256 tokens, JWKS, OIDC discovery, key rotation. Roles `buyer`, `business`, `admin`; businesses created by an admin; rotating refresh tokens with reuse detection (phase 11) | done |
 | [`identity`](identity/) · sidecar | Go | JWKS cache | Default-deny route policy, token and role checks, trusted identity headers (the caller's business included) | done |
-| [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | MongoDB API | Events and seat-map layouts, keyset pagination. Publish writes to a transactional outbox, and a relay sends it to NATS. | done |
+| [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | MongoDB API | Events and seat-map layouts, each business's venue library, keyset pagination. Publish writes to a transactional outbox, and a relay sends it to NATS. | done |
 | [`inventory`](inventory/) | Go | Postgres | Materialises seats from `catalog.event.published` (inbox, DLQ). Availability API. Seat holds: atomic, idempotent, TTL, swept. gRPC `Hold/Confirm/Release/Get` for services. | done |
 | [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Idempotent order placement (`Idempotency-Key`) over gRPC seat holds, service token, outbox → NATS. The payment saga: confirm, release, refund, expiry. Orders from the buyer's own hold (C5, phase 12). The buyer's orders, newest first, by an opaque keyset cursor (`GET /v1/orders`, C6). | done |
 | [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Charges and refunds from order events, idempotent by order and payment id. Simulated provider chosen by token, with transient failures. | done |

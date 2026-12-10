@@ -6,6 +6,7 @@ import { NatsPublisher } from './nats.js';
 import { PubSubPublisher, drain } from './pubsub.js';
 import { MongoOutboxStore, Relay } from './outbox.js';
 import { MongoEventsRepo } from './repo.js';
+import { MongoVenuesRepo } from './venues.js';
 import { shutdownTelemetry } from './telemetry.js';
 
 const cfg = loadConfig(process.env);
@@ -15,6 +16,8 @@ await mongo.connect();
 const db = mongo.db(cfg.MONGO_DB);
 const repo = new MongoEventsRepo(db, mongo);
 await repo.ensureIndexes();
+const venues = new MongoVenuesRepo(db);
+await venues.ensureIndexes();
 const outbox = new MongoOutboxStore(db);
 await outbox.ensureIndexes();
 
@@ -26,6 +29,7 @@ const publisher = nats ?? new PubSubPublisher(cfg.PUBSUB_PROJECT!, { emulatorHos
 
 const { app, startDraining } = buildApp({
   repo,
+  venues,
   // Ready only when both the database and the broker answer.
   ping: async () => {
     await repo.ping();
