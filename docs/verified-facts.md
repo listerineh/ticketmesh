@@ -222,6 +222,13 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   - `docker stats` near 400 holds/s: inventory-db 31.5% CPU (21% before), inventory-sidecar 24%, inventory 19%, gateway 17%. No container saturated. 0 "not published" warnings in inventory's log.
   - Still far inside ADR 0005's rule (p99 < 300 ms at 200 holds/s); one laptop run, so the size of the tail is a first number, not a settled one. If it matters on Cloud SQL: number changes per section instead of per event, or bump in a short transaction of its own after commit.
 
+- 2026-12-09, darwin/arm64, Docker Desktop, **phase 11 (TicketStudio F3 slice a): businesses, roles and refresh tokens**.
+  - `make test-identity-it` (Postgres 17.6, `-race`): every identity package passes, including the refresh store (concurrent spends of one token take turns on a row lock; a late reuse revokes the family) and the dev seed that makes the organizer a business member twice without a second business.
+  - `make test-catalog-it` (MongoDB 8.0.4): **79 of 79**. The owning business is stored on the event and never returned; a publish by another business leaves no outbox message.
+  - `make e2e` on fresh volumes: every test passes, among them `TestAdminCreatesABusiness`, `TestRefreshTokensThroughGateway` (a spent token reused after the 5 s grace window revokes the family; the test waits 6 s) and `TestBusinessesOwnTheirEvents` (the owner publishes; a rival business, the seeded organizer's business and a buyer cannot). `TestContractRoutes` found no contract left unmet.
+  - TicketStudio against this stack (`E2E_GATEWAY=real`): **98 passed**, 2 skipped (mock only). A business made per run through the admin endpoint logs in, lands on the Studio, and keeps its session after losing the access cookie: the BFF trades the refresh token and gets a new one.
+  - C8 (`admin.business`) and C9 (`auth.token`) are byte-identical in both repos (`diff -r contracts/http`).
+
 ## Pending runs
 
 | Metric | Command | Phase |

@@ -15,9 +15,10 @@ A distributed ticketing backend for **flash sales**: thousands of buyers compete
 
 It is a learning and portfolio project, built from scratch one thin vertical slice at a time. The gateway, the auth service and sidecar, events and sagas, and the observability pipeline are all built here, without frameworks that hide how they work. Every phase runs end to end in Docker Compose and ships with tests against real dependencies.
 
-> **Status:** phases 0–9 are done. The stack has:
+> **Status:** phases 0–9 and 11 are done. The stack has:
 > - a gateway with rate limiting, circuit breakers and deadlines;
 > - the catalog, auth, and observability;
+> - roles and business accounts: an admin creates a business, its members alone publish its events, and sessions renew with rotating refresh tokens (phase 11);
 > - asynchronous flows over NATS JetStream;
 > - seat holds with a tested no-oversell guarantee;
 > - idempotent orders over gRPC with service identity, and a payment saga with compensations;
@@ -316,6 +317,25 @@ stateDiagram-v2
     rejected --> [*]
 ```
 
+### Businesses and sessions that renew (phase 11)
+
+An admin creates a business and its first member in one call (`POST /v1/admin/businesses`). The member's token carries `business` and a `business_id` claim; the sidecar forwards it as `X-Business-Id`, and catalog lets only that business's members publish its events. Access tokens still last 15 minutes. Logging in also returns a refresh token, which auth turns into a new pair once and only once:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as BFF or client
+    participant A as auth
+    B->>A: POST /v1/auth/refresh (token r1)
+    A-->>B: new access token + r2 (r1 spent)
+    B->>A: r1 again, within 5 s (a racing request)
+    A-->>B: the same r2, not a third token
+    B->>A: r1 again, later
+    A-->>B: 401 invalid_refresh, and the whole family is revoked
+```
+
+Only SHA-256 hashes of refresh tokens are stored, and the successor is derived from the spent token, so a repeat inside the grace window gets the same answer. [ADR 0010](docs/adr/0010-business-accounts-and-refresh-tokens.md) has the trade-offs.
+
 ### Telling the buyer: notifications over a WebSocket
 
 Every final order state is an event. The notifier stores it once (the notification's `_id` is the event id) and fans it out on core NATS, so whichever replica holds the buyer's socket pushes it. Browsers cannot send `Authorization` on a WebSocket upgrade, so an authenticated request first trades the token for a **single-use, 30-second ticket**, and the JWT never appears in a URL. [ADR 0008](docs/adr/0008-notifier-and-gateway-resilience.md) has the details.
@@ -453,8 +473,8 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
 | Component | Language | Store | Responsibilities | Status |
 |---|---|---|---|---|
 | [`gateway`](gateway/) | Go (stdlib) | none | Prefix routing, request IDs, body limits, readiness that aggregates upstreams, graceful drain; rate limit per IP, a circuit breaker per upstream, request deadlines. It is a public trace root. | done |
-| [`identity`](identity/) · auth | Go | Postgres | Registration, argon2id passwords, RS256 tokens, JWKS, OIDC discovery, key rotation | done |
-| [`identity`](identity/) · sidecar | Go | JWKS cache | Default-deny route policy, token and role checks, trusted identity headers | done |
+| [`identity`](identity/) · auth | Go | Postgres | Registration, argon2id passwords, RS256 tokens, JWKS, OIDC discovery, key rotation. Roles `buyer`, `business`, `admin`; businesses created by an admin; rotating refresh tokens with reuse detection (phase 11) | done |
+| [`identity`](identity/) · sidecar | Go | JWKS cache | Default-deny route policy, token and role checks, trusted identity headers (the caller's business included) | done |
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | MongoDB API | Events and seat-map layouts, keyset pagination. Publish writes to a transactional outbox, and a relay sends it to NATS. | done |
 | [`inventory`](inventory/) | Go | Postgres | Materialises seats from `catalog.event.published` (inbox, DLQ). Availability API. Seat holds: atomic, idempotent, TTL, swept. gRPC `Hold/Confirm/Release/Get` for services. | done |
 | [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Idempotent order placement (`Idempotency-Key`) over gRPC seat holds, service token, outbox → NATS. The payment saga: confirm, release, refund, expiry. Orders from the buyer's own hold (C5, phase 12). The buyer's orders, newest first, by an opaque keyset cursor (`GET /v1/orders`, C6). | done |
@@ -609,7 +629,7 @@ docs/         spec, architecture, plan, ADRs, verified facts
 | 8 | Notifier (WebSocket), rate limiting, circuit breaker, deadlines, load tests | ✅ |
 | 9 | GCP in Terraform: Cloud Run to zero, Pub/Sub push, Postgres on the free VM, Firestore; `terraform test` in CI | ✅ written and tested on mocks |
 | 10 | First apply: image build in CI (Workload Identity Federation), `plan` in CI, a Pub/Sub emulator e2e, telemetry on GCP | 🚧 next |
-| 11 | Accounts and roles: buyer, business, admin; business accounts created by an admin; refresh tokens; email verification later | 🚧 in progress: ADR 0010, businesses and the admin endpoint, refresh tokens, events owned by businesses |
+| 11 | Accounts and roles: buyer, business, admin; business accounts created by an admin; refresh tokens; email verification later | ✅ ADR 0010, businesses and the admin endpoint, refresh tokens, events owned by businesses; email verification after v1 |
 | 12 | Venues and mixed inventory: a reusable venue library, seated blocks and standing zones, purchase limits chosen per event (up to N per order, or one per account; enforced at the hold), live seat changes | 🚧 in progress: layout v2, event by slug, seat availability, the buyer's active holds, orders from a hold, standing places in holds and orders, purchase limits at the hold, the buyer's order list, live seat changes on a public channel per event |
 | 13 | Event lifecycle and admin controls: unpublish to draft, cancel with refunds, audit log | 🗓 planned |
 | 14 | Discovery: by city and by distance, public event data cached at the edge | 🗓 planned |

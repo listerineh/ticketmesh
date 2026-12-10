@@ -27,7 +27,7 @@ C4Context
 
   Person(buyer, "Buyer", "Browses events, holds seats and standing places, pays, follows the order")
   Person(organizer, "Business member", "Creates venues and events for their business, publishes them")
-  Person(admin, "Admin", "Planned: business accounts, unpublish and cancel (phases 11, 13)")
+  Person(admin, "Admin", "Creates business accounts (phase 11); unpublish and cancel are planned (phase 13)")
   System_Ext(studio, "TicketStudio", "SvelteKit storefront and studio; its server is the BFF that holds the session")
   System(tm, "ticketmesh", "Catalog, seat and zone inventory, orders, the payment saga, notifications")
   System_Ext(psp, "Payment provider", "Simulated inside payments today, chosen by paymentToken; a real one in phase 17")
@@ -71,7 +71,7 @@ flowchart TB
         subgraph pn["notifier pod"]
             notsc["<b>notifier-sidecar</b><br/><sub>[Container: Go]</sub>"] --> notif["<b>notifier</b><br/><sub>[Container: Node, Fastify]<br/>notifications, sockets</sub>"]
         end
-        auth["<b>auth</b><br/><sub>[Container: Go]<br/>users, RS256 tokens, JWKS</sub>"]
+        auth["<b>auth</b><br/><sub>[Container: Go]<br/>users, businesses, RS256 tokens,<br/>refresh tokens, JWKS</sub>"]
         keygen["<b>auth-keygen</b><br/><sub>[Container: Go, one-shot]<br/>first signing key</sub>"]
         pay["<b>payments</b><br/><sub>[Container: Python]<br/>charges, refunds;<br/>events only, no HTTP API</sub>"]
         authdb[("<b>auth-db</b><br/><sub>[Postgres]</sub>")]

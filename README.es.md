@@ -15,9 +15,10 @@ Backend distribuido de venta de entradas para **flash sales**: miles de comprado
 
 Es un proyecto de aprendizaje y portfolio, construido desde cero en slices verticales delgados. El gateway, el servicio de auth y su sidecar, los eventos y las sagas y el pipeline de observabilidad se construyen aquí, sin frameworks que escondan cómo funcionan. Cada fase corre de punta a punta en Docker Compose y trae tests contra dependencias reales.
 
-> **Estado:** las fases 0 a 9 están listas. El stack tiene:
+> **Estado:** las fases 0 a 9 y la 11 están listas. El stack tiene:
 > - un gateway con rate limiting, circuit breakers y deadlines;
 > - el catálogo, auth y observabilidad;
+> - roles y cuentas de negocio: un admin crea un negocio, solo sus miembros publican sus eventos, y las sesiones se renuevan con refresh tokens que rotan (fase 11);
 > - flujos asíncronos sobre NATS JetStream;
 > - holds de asientos con la no sobreventa probada por tests;
 > - órdenes idempotentes por gRPC con identidad de servicio, y una saga de pagos con compensaciones;
@@ -316,6 +317,25 @@ stateDiagram-v2
     rejected --> [*]
 ```
 
+### Negocios y sesiones que se renuevan (fase 11)
+
+Un admin crea un negocio y su primer miembro en una sola llamada (`POST /v1/admin/businesses`). El token del miembro lleva `business` y un claim `business_id`; el sidecar lo reenvía como `X-Business-Id`, y catalog deja que solo los miembros de ese negocio publiquen sus eventos. Los tokens de acceso siguen durando 15 minutos. El login también devuelve un refresh token, que auth cambia por un par nuevo una vez y solo una:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as BFF o cliente
+    participant A as auth
+    B->>A: POST /v1/auth/refresh (token r1)
+    A-->>B: token de acceso nuevo + r2 (r1 gastado)
+    B->>A: r1 otra vez, dentro de 5 s (una petición que compite)
+    A-->>B: el mismo r2, no un tercer token
+    B->>A: r1 otra vez, más tarde
+    A-->>B: 401 invalid_refresh, y se revoca toda la familia
+```
+
+De los refresh tokens solo se guardan hashes SHA-256, y el sucesor se deriva del token gastado, así que una repetición dentro de la ventana de gracia recibe la misma respuesta. El [ADR 0010](docs/adr/0010-business-accounts-and-refresh-tokens.md) tiene los trade-offs.
+
 ### Avisarle al comprador: notificaciones por WebSocket
 
 Cada estado final de una orden es un evento. El notifier lo guarda una sola vez (el `_id` de la notificación es el id del evento) y lo reparte por NATS core, así que la réplica que tenga el socket del comprador es la que lo empuja. Los navegadores no pueden mandar `Authorization` en el upgrade de un WebSocket, así que primero una petición autenticada cambia el token por un **ticket de un solo uso que dura 30 segundos**, y el JWT nunca aparece en una URL. El [ADR 0008](docs/adr/0008-notifier-and-gateway-resilience.md) tiene los detalles.
@@ -453,8 +473,8 @@ Las validaciones de Terraform rechazan una región de pago, un disco que pase lo
 | Componente | Lenguaje | Store | Responsabilidades | Estado |
 |---|---|---|---|---|
 | [`gateway`](gateway/) | Go (stdlib) | ninguno | Ruteo por prefijo, request IDs, límite de body, readiness que agrega la de los upstreams, drain ordenado; rate limit por IP, un circuit breaker por upstream y deadlines por petición. Inicia sus propias trazas como raíz pública. | listo |
-| [`identity`](identity/) · auth | Go | Postgres | Registro, contraseñas argon2id, tokens RS256, JWKS, discovery OIDC, rotación de llaves | listo |
-| [`identity`](identity/) · sidecar | Go | caché de JWKS | Política por ruta que niega por defecto, verificación de token y rol, headers de identidad confiables | listo |
+| [`identity`](identity/) · auth | Go | Postgres | Registro, contraseñas argon2id, tokens RS256, JWKS, discovery OIDC, rotación de llaves. Roles `buyer`, `business`, `admin`; negocios creados por un admin; refresh tokens que rotan y detectan reúso (fase 11) | listo |
+| [`identity`](identity/) · sidecar | Go | caché de JWKS | Política por ruta que niega por defecto, verificación de token y rol, headers de identidad confiables (incluido el negocio de quien llama) | listo |
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | API de MongoDB | Eventos y layout del mapa de asientos, paginación por cursor. Publicar escribe en un outbox transaccional, y un relay lo envía a NATS. | listo |
 | [`inventory`](inventory/) | Go | Postgres | Crea los asientos a partir de `catalog.event.published` (inbox, DLQ). API de disponibilidad. Holds de asientos: atómicos, idempotentes, con TTL y barrido. gRPC `Hold/Confirm/Release/Get` para servicios. | listo |
 | [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Colocación idempotente de órdenes (`Idempotency-Key`) sobre holds por gRPC, token de servicio, outbox → NATS. La saga de pagos: confirmar, liberar, reembolsar, expirar. Órdenes desde el hold del propio comprador (C5, fase 12). Las órdenes del comprador, de la más nueva a la más vieja, con un cursor keyset opaco (`GET /v1/orders`, C6). | listo |
@@ -609,7 +629,7 @@ docs/         spec, arquitectura, plan, ADRs, hechos verificados
 | 8 | Notifier (WebSocket), rate limiting, circuit breaker, deadlines, pruebas de carga | ✅ |
 | 9 | GCP en Terraform: Cloud Run a cero, push de Pub/Sub, Postgres en la VM gratis, Firestore; `terraform test` en CI | ✅ escrito y probado con mocks |
 | 10 | Primer apply: build de imágenes en CI (Workload Identity Federation), `plan` en CI, un e2e con el emulador de Pub/Sub, telemetría en GCP | 🚧 siguiente |
-| 11 | Cuentas y roles: comprador, negocio, admin; cuentas de negocio creadas por un admin; refresh tokens; verificación de email más adelante | 🚧 en curso: ADR 0010, negocios y el endpoint de admin, refresh tokens, eventos de cada negocio |
+| 11 | Cuentas y roles: comprador, negocio, admin; cuentas de negocio creadas por un admin; refresh tokens; verificación de email más adelante | ✅ ADR 0010, negocios y el endpoint de admin, refresh tokens, eventos de cada negocio; la verificación de email, después de v1 |
 | 12 | Venues e inventario mixto: una biblioteca de venues reutilizables, bloques con asientos y zonas de pie, límites de compra elegidos por evento (hasta N por orden, o uno por cuenta; aplicados en la reserva), cambios de asientos en vivo | 🚧 en curso: layout v2, evento por slug, disponibilidad por asiento, holds activos del comprador, órdenes desde un hold, lugares de pie en los holds y las órdenes, límites de compra en el hold, la lista de órdenes del comprador, cambios de asientos en vivo por un canal público por evento |
 | 13 | Ciclo de vida del evento y controles de admin: volver a borrador, cancelar con reembolsos, registro de auditoría | 🗓 planificada |
 | 14 | Descubrimiento: por ciudad y por distancia, datos públicos del evento cacheados en el borde | 🗓 planificada |
