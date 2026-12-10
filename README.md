@@ -18,7 +18,7 @@ It is a learning and portfolio project, built from scratch one thin vertical sli
 > **Status:** phases 0–9 and 11 are done. The stack has:
 > - a gateway with rate limiting, circuit breakers and deadlines;
 > - the catalog, auth, and observability;
-> - roles and business accounts: an admin creates a business, its members alone publish its events, and sessions renew with rotating refresh tokens (phase 11);
+> - roles and business accounts: an admin creates a business, its members alone publish and list its events (drafts stay private to the business), and sessions renew with rotating refresh tokens (phase 11);
 > - asynchronous flows over NATS JetStream;
 > - seat holds with a tested no-oversell guarantee;
 > - idempotent orders over gRPC with service identity, and a payment saga with compensations;

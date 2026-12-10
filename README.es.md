@@ -18,7 +18,7 @@ Es un proyecto de aprendizaje y portfolio, construido desde cero en slices verti
 > **Estado:** las fases 0 a 9 y la 11 están listas. El stack tiene:
 > - un gateway con rate limiting, circuit breakers y deadlines;
 > - el catálogo, auth y observabilidad;
-> - roles y cuentas de negocio: un admin crea un negocio, solo sus miembros publican sus eventos, y las sesiones se renuevan con refresh tokens que rotan (fase 11);
+> - roles y cuentas de negocio: un admin crea un negocio, solo sus miembros publican y listan sus eventos (los borradores son privados del negocio), y las sesiones se renuevan con refresh tokens que rotan (fase 11);
 > - flujos asíncronos sobre NATS JetStream;
 > - holds de asientos con la no sobreventa probada por tests;
 > - órdenes idempotentes por gRPC con identidad de servicio, y una saga de pagos con compensaciones;

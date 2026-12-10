@@ -228,6 +228,13 @@ Only numbers produced by a command in this repo go here, with date, machine and 
   - `make e2e` on fresh volumes: every test passes, among them `TestAdminCreatesABusiness`, `TestRefreshTokensThroughGateway` (a spent token reused after the 5 s grace window revokes the family; the test waits 6 s) and `TestBusinessesOwnTheirEvents` (the owner publishes; a rival business, the seeded organizer's business and a buyer cannot). `TestContractRoutes` found no contract left unmet.
   - TicketStudio against this stack (`E2E_GATEWAY=real`): **98 passed**, 2 skipped (mock only). A business made per run through the admin endpoint logs in, lands on the Studio, and keeps its session after losing the access cookie: the BFF trades the refresh token and gets a new one.
   - C8 (`admin.business`) and C9 (`auth.token`) are byte-identical in both repos (`diff -r contracts/http`).
+- 2026-12-10, darwin/arm64, Docker Desktop, **TicketStudio F3 slice (b): a business lists its events**.
+  - `GET /v1/business/events?limit&cursor` (C11's list, `catalog.business-event-page`): every status, newest first by `createdAt` then id, keyset cursor; only the caller's business. Gateway prefix `/v1/business` → catalog; sidecar policy `GET /v1/business=role:business` (Compose and Terraform).
+  - Public reads hide drafts: `GET /v1/events` lists published events only (`?status=draft` is empty), and a draft by id or slug is 404.
+  - catalog: `tsc` clean and 76 unit tests pass; three mutations of the new code each failed a test. `make test-catalog-it` (MongoDB 8.0.4) passes after the older tests were made to publish before reading.
+  - `make e2e`: every test passes, twice, among them `TestBusinessListsItsEvents` (two businesses each see only their own events, across pages; a buyer gets 403) and `TestContractRoutes` with the new route.
+  - TicketStudio against this stack (`E2E_GATEWAY=real`): **101 passed**, 4 skipped (mock only). A draft created through the gateway shows in the Studio as not on sale, then on sale with 220 of 220 left once published.
+  - C11's list is byte-identical in both repos (`diff -rq contracts/http` prints nothing).
 
 ## Pending runs
 
