@@ -189,6 +189,35 @@ func TestIdentityHeadersComeOnlyFromTheToken(t *testing.T) {
 	}
 }
 
+func TestBusinessIdComesOnlyFromTheToken(t *testing.T) {
+	hs := newHarness(t)
+	now := time.Now()
+	member, err := token.Sign(hs.key, hs.kid, token.Claims{
+		Issuer: iss, Subject: "user-7", Audience: token.Audience{aud},
+		IssuedAt: now.Unix(), NotBefore: now.Unix(), ExpiresAt: now.Add(time.Minute).Unix(),
+		Roles: []string{"organizer"}, BusinessID: "biz-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := hs.do("POST", "/v1/events", member, map[string]string{"X-Business-Id": "biz-other"}); rec.Code != http.StatusTeapot {
+		t.Fatalf("member: %d %s", rec.Code, rec.Body)
+	}
+	if got := hs.upstream.Header.Get("X-Business-Id"); got != "biz-1" {
+		t.Errorf("member's business = %q, want the claim's", got)
+	}
+
+	// A token without the claim forwards none, whatever the client sent.
+	hs.do("POST", "/v1/events", hs.token(t, "organizer"), map[string]string{"X-Business-Id": "biz-other"})
+	if got := hs.upstream.Header.Get("X-Business-Id"); got != "" {
+		t.Errorf("spoofed X-Business-Id reached the service: %q", got)
+	}
+	hs.do("GET", "/v1/events", "", map[string]string{"X-Business-Id": "biz-other"})
+	if got := hs.upstream.Header.Get("X-Business-Id"); got != "" {
+		t.Errorf("public route forwarded spoofed X-Business-Id %q", got)
+	}
+}
+
 func TestJWKSRefreshOnUnknownKidIsRateLimited(t *testing.T) {
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
 	var fetches atomic.Int32

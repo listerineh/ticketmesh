@@ -314,3 +314,36 @@ func TestByID(t *testing.T) {
 		t.Fatalf("unknown id: %v", err)
 	}
 }
+
+func TestEnsureBusinessMemberIsIdempotent(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	if _, err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	s := New(pool)
+	// The seeded organizer of an older stack: role organizer, no business.
+	if err := s.Upsert(ctx, "organizer@example.com", "h0", []string{"organizer"}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.EnsureBusinessMember(ctx, "organizer@example.com", "h1", "Sample productions")
+	if err != nil || first.ID == "" {
+		t.Fatalf("first run: %+v %v", first, err)
+	}
+	again, err := s.EnsureBusinessMember(ctx, "ORGANIZER@example.com", "h2", "Another name")
+	if err != nil || again.ID != first.ID || again.MemberID != first.MemberID || again.Name != "Sample productions" {
+		t.Fatalf("second run: %+v, first %+v, %v", again, first, err)
+	}
+	u, err := s.ByEmail(ctx, "organizer@example.com")
+	if err != nil || u.PasswordHash != "h2" || len(u.Roles) != 1 || u.Roles[0] != "business" || u.BusinessID != first.ID {
+		t.Fatalf("member: %+v %v", u, err)
+	}
+	fresh, err := s.EnsureBusinessMember(ctx, "new@example.com", "h", "Fresh")
+	if err != nil || fresh.ID == first.ID {
+		t.Fatalf("a new account gets its own business: %+v %v", fresh, err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM businesses`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("businesses: %d %v", n, err)
+	}
+}

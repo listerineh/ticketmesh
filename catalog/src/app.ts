@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, type FastifyServerOptions } from 'fastify';
 import { context, propagation } from '@opentelemetry/api';
 import { ZodError } from 'zod';
-import { ConflictError, EventCreate, ForbiddenError, InvalidCursorError, ListQuery, NotFoundError } from './domain.js';
+import { type Caller, ConflictError, EventCreate, ForbiddenError, InvalidCursorError, ListQuery, NotFoundError } from './domain.js';
 import { registerTick } from './pubsub.js';
 import type { EventsRepo } from './repo.js';
 
@@ -80,27 +80,23 @@ export function buildApp(deps: AppDeps): App {
   });
 
   app.post('/v1/events', async (req, reply) => {
-    // Set only by the auth sidecar after it verified the token and the role.
-    // Refusing writes without it is defense in depth, not the access check.
-    const userId = req.headers['x-user-id'];
-    if (typeof userId !== 'string' || userId === '') {
-      return sendError(reply, req, 401, 'unauthorized', 'missing caller identity');
-    }
+    const caller = callerOf(req);
+    if (!caller) return sendError(reply, req, 401, 'unauthorized', 'missing caller identity');
+    // Events belong to a business (ADR 0010); the sidecar lets only members through.
+    if (!caller.businessId) return sendError(reply, req, 403, 'forbidden', 'events are created by a business member');
     const input = EventCreate.parse(req.body);
-    const ev = await deps.repo.create(input, userId);
+    const ev = await deps.repo.create(input, caller);
     return reply.status(201).header('location', `/v1/events/${ev.id}`).send(ev);
   });
 
   app.post<{ Params: { id: string } }>('/v1/events/:id/publish', async (req, reply) => {
-    const userId = req.headers['x-user-id'];
-    if (typeof userId !== 'string' || userId === '') {
-      return sendError(reply, req, 401, 'unauthorized', 'missing caller identity');
-    }
+    const caller = callerOf(req);
+    if (!caller) return sendError(reply, req, 401, 'unauthorized', 'missing caller identity');
     // Capture this request's trace context so the event, published later by
     // the relay, continues the same trace on the consumer side.
     const carrier: Record<string, string> = {};
     propagation.inject(context.active(), carrier);
-    const ev = await deps.repo.publish(req.params.id, userId, carrier.traceparent);
+    const ev = await deps.repo.publish(req.params.id, caller, carrier.traceparent);
     try {
       await deps.onPublished?.();
     } catch (err) {
@@ -128,4 +124,15 @@ export function buildApp(deps: AppDeps): App {
   });
 
   return { app, startDraining: () => { draining = true; } };
+}
+
+/**
+ * The caller, from the identity headers only the auth sidecar sets (it drops any a client sends).
+ * Refusing writes without them is defense in depth, not the access check.
+ */
+function callerOf(req: { headers: Record<string, string | string[] | undefined> }): Caller | null {
+  const userId = req.headers['x-user-id'];
+  if (typeof userId !== 'string' || userId === '') return null;
+  const businessId = req.headers['x-business-id'];
+  return { userId, businessId: typeof businessId === 'string' && businessId !== '' ? businessId : undefined };
 }

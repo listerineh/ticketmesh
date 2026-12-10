@@ -297,3 +297,44 @@ func (s *Store) SpendRefresh(ctx context.Context, oldHash, nextHash []byte, now 
 	}
 	return userID, tx.Commit(ctx)
 }
+
+// EnsureBusinessMember makes the account a business member, creating the
+// business on first run; later runs reset the password and keep the business.
+// Used only by the dev seed (the local "organizer", ADR 0010); never over HTTP.
+func (s *Store) EnsureBusinessMember(ctx context.Context, email, hash, businessName string) (Business, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Business{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// Serialises replicas that seed at the same time.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('identity.seed.' || lower($1)))`, email); err != nil {
+		return Business{}, err
+	}
+
+	b := Business{Name: businessName}
+	err = tx.QueryRow(ctx,
+		`UPDATE users SET password_hash = $2, roles = '{business}' WHERE lower(email) = lower($1) RETURNING id::text`,
+		email, hash).Scan(&b.MemberID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = tx.QueryRow(ctx,
+			`INSERT INTO users (email, password_hash, roles) VALUES ($1, $2, '{business}') RETURNING id::text`,
+			email, hash).Scan(&b.MemberID)
+	}
+	if err != nil {
+		return Business{}, err
+	}
+	err = tx.QueryRow(ctx,
+		`SELECT b.id::text, b.name FROM business_members m JOIN businesses b ON b.id = m.business_id WHERE m.user_id = $1::uuid`,
+		b.MemberID).Scan(&b.ID, &b.Name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if err := tx.QueryRow(ctx, `INSERT INTO businesses (name) VALUES ($1) RETURNING id::text`, businessName).Scan(&b.ID); err != nil {
+			return Business{}, err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO business_members (user_id, business_id) VALUES ($1::uuid, $2::uuid)`, b.MemberID, b.ID)
+	}
+	if err != nil {
+		return Business{}, err
+	}
+	return b, tx.Commit(ctx)
+}

@@ -97,7 +97,7 @@ describe('GET /v1/events/slug/:slug', () => {
   afterEach(async () => { await ctx.app.close(); });
 
   it('reads an event by slug, with its blocks and limits', async () => {
-    const created = await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: { 'x-user-id': 'org-1' }, payload: eventInputV2() });
+    const created = await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: { 'x-user-id': 'org-1', 'x-business-id': 'biz-1' }, payload: eventInputV2() });
     expect(created.statusCode).toBe(201);
     expect(created.json().capacity).toBe(142);
     const res = await ctx.app.inject({ method: 'GET', url: '/v1/events/slug/sample-band-live' });

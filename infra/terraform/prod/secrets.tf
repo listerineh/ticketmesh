@@ -20,7 +20,7 @@ ephemeral "random_password" "orders_client" {
   special = false
 }
 
-# The demo organizer, the only account that can publish events. Read it with
+# The demo organizer, a member of a sample business (ADR 0010) that can publish events. Read it with
 # gcloud secrets versions access latest --secret=ticketmesh-auth-seed-organizer
 ephemeral "random_password" "organizer" {
   length  = 24

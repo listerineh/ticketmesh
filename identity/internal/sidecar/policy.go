@@ -35,7 +35,7 @@ type Policy struct{ rules []Rule }
 // ParsePolicy parses "METHOD /prefix=rule;..." where rule is one of
 // public, authenticated, role:<name> or google. Example:
 //
-//	GET /v1/events=public;POST /v1/events=role:organizer
+//	GET /v1/events=public;POST /v1/events=role:business
 func ParsePolicy(s string) (Policy, error) {
 	var p Policy
 	for _, raw := range strings.Split(s, ";") {

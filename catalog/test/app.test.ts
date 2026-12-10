@@ -3,7 +3,7 @@ import { buildApp, type App } from '../src/app.js';
 import { MemoryEventsRepo, type EventsRepo } from '../src/repo.js';
 import { eventInput } from './fixtures.js';
 
-const org = { 'x-user-id': 'org-1' };
+const org = { 'x-user-id': 'org-1', 'x-business-id': 'biz-1' };
 let ctx: App;
 let ready: boolean;
 

@@ -22,7 +22,7 @@ function expectContract(name: string, body: unknown) {
   expect(validate(body), `${name}: ${JSON.stringify(validate.errors)}`).toBe(true);
 }
 
-const org = { 'x-user-id': 'org-1' };
+const org = { 'x-user-id': 'org-1', 'x-business-id': 'biz-1' };
 const { app } = buildApp({ repo: new MemoryEventsRepo(), ping: async () => {} });
 afterAll(() => app.close());
 

@@ -65,7 +65,7 @@ describe('Pub/Sub publisher', () => {
 });
 
 describe('catalog in Pub/Sub mode', () => {
-  const organizer = { 'x-user-id': 'org-1', 'x-user-roles': 'organizer' };
+  const organizer = { 'x-user-id': 'org-1', 'x-user-roles': 'business', 'x-business-id': 'biz-1' };
 
   it('publish waits for the drain, and survives it failing', async () => {
     for (const fail of [false, true]) {

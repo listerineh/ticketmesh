@@ -17,12 +17,13 @@ The organizer role cannot say whose events are whose. Access tokens last 15 minu
 - **`buyer`:** self-registration still yields only `buyer`. Roles are never client input.
 - **`business`:** a member of one business. The token carries the business in the `business_id` claim.
 - **`admin`:** creates businesses. No endpoint grants it; it is seeded (`AUTH_DEV_SEED_ADMIN` locally, a one-off job when deployed).
-- **`organizer`:** stays until phase 11's policies (task a4) move to `business` and `admin`, then it is retired.
+- **`organizer`:** retired in task a4. The policies that asked for it ask for `business`, and the account Compose seeds as the local organizer (`AUTH_DEV_SEED_ORGANIZER`, name kept) is a member of a sample business.
 
 **Businesses.**
 - **Tables:** `businesses` (id, name) and `business_members` (business, user). The member's primary key is the user, so an account belongs to at most one business.
 - **One member per business in v1.** The table allows more; inviting a second member is a later story, with email verification.
 - **`POST /v1/admin/businesses`** (role `admin`, C8) creates the business and its first member's account in one transaction. A taken email answers 409 `email_taken` and creates nothing.
+- **Ownership:** the sidecar forwards the claim as `X-Business-Id`, and drops one a client sends. catalog stores it on each event and lets only members of that business publish (403 otherwise); it never shows it in the API. An event from before businesses stays with the user who created it.
 - **Who checks the role:** auth itself. It has no sidecar in front; it verifies the bearer token with its own key set, exactly as a sidecar does with the published JWKS. The gateway routes `/v1/admin` to auth.
 
 **Refresh tokens (C9, task a3).**

@@ -26,7 +26,7 @@ C4Context
   title ticketmesh: system context
 
   Person(buyer, "Buyer", "Browses events, holds seats and standing places, pays, follows the order")
-  Person(organizer, "Organizer", "Creates venues and events, publishes them")
+  Person(organizer, "Business member", "Creates venues and events for their business, publishes them")
   Person(admin, "Admin", "Planned: business accounts, unpublish and cancel (phases 11, 13)")
   System_Ext(studio, "TicketStudio", "SvelteKit storefront and studio; its server is the BFF that holds the session")
   System(tm, "ticketmesh", "Catalog, seat and zone inventory, orders, the payment saga, notifications")
@@ -299,7 +299,7 @@ The rules and what uses them:
 |---|---|---|
 | `public` | anyone | event and seat reads; the WebSocket upgrade, whose credential is the single-use ticket; an event's live channel |
 | `authenticated` | any valid user token | reading one's own orders and holds |
-| `role:buyer`, `role:organizer` | a user token with that role | holds, orders, WebSocket tickets / creating events |
+| `role:buyer`, `role:business` | a user token with that role | holds, orders, WebSocket tickets / creating and publishing events, which catalog then checks belong to the caller's business (`X-Business-Id`, ADR 0010) |
 | `role:service` | a `client_credentials` token | inventory's gRPC service (orders) |
 | `google` | a Google-signed OIDC token for this service, from the invoker account | `/internal/pubsub/*` and `/internal/tick` on GCP (ADR 0009) |
 

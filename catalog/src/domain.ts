@@ -106,7 +106,7 @@ export interface CatalogEvent extends EventCreate {
   id: string;
   status: EventStatus;
   capacity: number;
-  /** Organizer who created the event: X-User-Id set by the auth sidecar. */
+  /** The member who created the event: X-User-Id set by the auth sidecar. */
   createdBy: string;
   createdAt: string;
   updatedAt: string;
@@ -132,6 +132,21 @@ export const ListQuery = z
   })
   .strict();
 export type ListQuery = z.infer<typeof ListQuery>;
+
+/** Who calls, from the headers the auth sidecar sets after checking the token. */
+export interface Caller {
+  userId: string;
+  /** The caller's business (X-Business-Id, ADR 0010); absent for non-members. */
+  businessId?: string | undefined;
+}
+
+/**
+ * Whether the caller may change an event: a member of the business that owns it. An event from
+ * before businesses (no businessId) stays with the user who created it.
+ */
+export function owns(ev: { createdBy: string; businessId?: string | undefined }, caller: Caller): boolean {
+  return ev.businessId ? ev.businessId === caller.businessId : ev.createdBy === caller.userId;
+}
 
 export class ConflictError extends Error {}
 export class NotFoundError extends Error {}

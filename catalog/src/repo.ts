@@ -6,6 +6,8 @@ import {
   type ListQuery,
   ConflictError,
   ForbiddenError,
+  owns,
+  type Caller,
   InvalidCursorError,
   NotFoundError,
   capacityOf,
@@ -19,16 +21,17 @@ export interface Page {
 }
 
 export interface EventsRepo {
-  create(input: EventCreate, createdBy: string): Promise<CatalogEvent>;
+  /** The event belongs to the caller's business (ADR 0010). */
+  create(input: EventCreate, caller: Caller): Promise<CatalogEvent>;
   get(id: string): Promise<CatalogEvent | null>;
   /** The public URL is /events/{slug}; slugs are unique (index slug_unique). */
   getBySlug(slug: string): Promise<CatalogEvent | null>;
   list(q: ListQuery): Promise<Page>;
   /**
-   * draft -> published, by its creator only, and queues the integration
-   * event in the outbox in the same transaction.
+   * draft -> published, by a member of the owning business only, and queues
+   * the integration event in the outbox in the same transaction.
    */
-  publish(id: string, userId: string, traceparent?: string): Promise<CatalogEvent>;
+  publish(id: string, caller: Caller, traceparent?: string): Promise<CatalogEvent>;
 }
 
 // Keyset cursor over (startsAt, id): stable under concurrent inserts and
@@ -58,7 +61,12 @@ export function decodeCursor(raw: string): Cursor {
   throw new InvalidCursorError('invalid cursor');
 }
 
-function build(input: EventCreate, createdBy: string, now: Date): CatalogEvent {
+/** An event as stored: the public shape plus the owning business, which the API does not show. */
+type StoredEvent = CatalogEvent & { businessId?: string };
+
+const NOT_OWNER = 'only a member of the business that owns the event can publish it';
+
+function build(input: EventCreate, caller: Caller, now: Date): StoredEvent {
   return {
     ...input,
     // Normalise to UTC so the same instant always sorts the same way.
@@ -66,20 +74,26 @@ function build(input: EventCreate, createdBy: string, now: Date): CatalogEvent {
     id: randomUUID(),
     status: 'draft',
     capacity: capacityOf(input.seatMap),
-    createdBy,
+    createdBy: caller.userId,
+    ...(caller.businessId ? { businessId: caller.businessId } : {}),
     createdAt: now.toISOString(),
     updatedAt: now.toISOString(),
   };
 }
 
-interface EventDoc extends Omit<CatalogEvent, 'id' | 'startsAt' | 'createdAt' | 'updatedAt'> {
+/** The public shape: the owning business stays inside catalog. */
+function shown({ businessId: _, ...ev }: StoredEvent): CatalogEvent {
+  return ev;
+}
+
+interface EventDoc extends Omit<StoredEvent, 'id' | 'startsAt' | 'createdAt' | 'updatedAt'> {
   _id: string;
   startsAt: Date;
   createdAt: Date;
   updatedAt: Date;
 }
 
-function fromDoc({ _id, startsAt, createdAt, updatedAt, ...rest }: EventDoc): CatalogEvent {
+function fromDoc({ _id, startsAt, createdAt, updatedAt, businessId: _, ...rest }: EventDoc): CatalogEvent {
   return { ...rest, id: _id, startsAt: startsAt.toISOString(), createdAt: createdAt.toISOString(), updatedAt: updatedAt.toISOString() };
 }
 
@@ -107,8 +121,8 @@ export class MongoEventsRepo implements EventsRepo {
     await this.db.command({ ping: 1 });
   }
 
-  async create(input: EventCreate, createdBy: string): Promise<CatalogEvent> {
-    const ev = build(input, createdBy, new Date());
+  async create(input: EventCreate, caller: Caller): Promise<CatalogEvent> {
+    const ev = build(input, caller, new Date());
     const { id, startsAt, createdAt, updatedAt, ...rest } = ev;
     try {
       await this.events.insertOne({ ...rest, _id: id, startsAt: new Date(startsAt), createdAt: new Date(createdAt), updatedAt: new Date(updatedAt) });
@@ -118,7 +132,7 @@ export class MongoEventsRepo implements EventsRepo {
       }
       throw err;
     }
-    return ev;
+    return shown(ev);
   }
 
   async get(id: string): Promise<CatalogEvent | null> {
@@ -145,7 +159,7 @@ export class MongoEventsRepo implements EventsRepo {
     return { items, nextCursor: docs.length > q.limit && last ? encodeCursor(last) : null };
   }
 
-  async publish(id: string, userId: string, traceparent?: string): Promise<CatalogEvent> {
+  async publish(id: string, caller: Caller, traceparent?: string): Promise<CatalogEvent> {
     const session = this.client.startSession();
     try {
       let published: CatalogEvent | undefined;
@@ -155,7 +169,7 @@ export class MongoEventsRepo implements EventsRepo {
       await session.withTransaction(async () => {
         const doc = await this.events.findOne({ _id: id }, { session });
         if (!doc) throw new NotFoundError(`event ${id} not found`);
-        if (doc.createdBy !== userId) throw new ForbiddenError('only the organizer who created the event can publish it');
+        if (!owns(doc, caller)) throw new ForbiddenError(NOT_OWNER);
         if (doc.status !== 'draft') throw new ConflictError(`event is ${doc.status}, not draft`);
 
         const now = new Date();
@@ -180,25 +194,27 @@ export class MongoEventsRepo implements EventsRepo {
 
 /** In-memory implementation with the same semantics, for unit tests. */
 export class MemoryEventsRepo implements EventsRepo {
-  private readonly byId = new Map<string, CatalogEvent>();
+  private readonly byId = new Map<string, StoredEvent>();
   /** Messages "written to the outbox", for assertions. */
   readonly outbox: Array<{ subject: string; payload: unknown; traceparent?: string | undefined }> = [];
 
-  async create(input: EventCreate, createdBy: string): Promise<CatalogEvent> {
+  async create(input: EventCreate, caller: Caller): Promise<CatalogEvent> {
     if ([...this.byId.values()].some((e) => e.slug === input.slug)) {
       throw new ConflictError(`slug "${input.slug}" already exists`);
     }
-    const ev = build(input, createdBy, new Date());
+    const ev = build(input, caller, new Date());
     this.byId.set(ev.id, ev);
-    return ev;
+    return shown(ev);
   }
 
   async get(id: string): Promise<CatalogEvent | null> {
-    return this.byId.get(id) ?? null;
+    const ev = this.byId.get(id);
+    return ev ? shown(ev) : null;
   }
 
   async getBySlug(slug: string): Promise<CatalogEvent | null> {
-    return [...this.byId.values()].find((e) => e.slug === slug) ?? null;
+    const ev = [...this.byId.values()].find((e) => e.slug === slug);
+    return ev ? shown(ev) : null;
   }
 
   async list(q: ListQuery): Promise<Page> {
@@ -207,19 +223,20 @@ export class MemoryEventsRepo implements EventsRepo {
       .filter((e) => !q.status || e.status === q.status)
       .sort((a, b) => a.startsAt.localeCompare(b.startsAt) || a.id.localeCompare(b.id))
       .filter((e) => !after || e.startsAt > after.s || (e.startsAt === after.s && e.id > after.i));
-    const items = sorted.slice(0, q.limit);
+    const items = sorted.slice(0, q.limit).map(shown);
     const last = items.at(-1);
     return { items, nextCursor: sorted.length > q.limit && last ? encodeCursor(last) : null };
   }
 
-  async publish(id: string, userId: string, traceparent?: string): Promise<CatalogEvent> {
+  async publish(id: string, caller: Caller, traceparent?: string): Promise<CatalogEvent> {
     const ev = this.byId.get(id);
     if (!ev) throw new NotFoundError(`event ${id} not found`);
-    if (ev.createdBy !== userId) throw new ForbiddenError('only the organizer who created the event can publish it');
+    if (!owns(ev, caller)) throw new ForbiddenError(NOT_OWNER);
     if (ev.status !== 'draft') throw new ConflictError(`event is ${ev.status}, not draft`);
     const now = new Date();
-    const published: CatalogEvent = { ...ev, status: 'published', updatedAt: now.toISOString() };
-    this.byId.set(id, published);
+    const stored: StoredEvent = { ...ev, status: 'published', updatedAt: now.toISOString() };
+    this.byId.set(id, stored);
+    const published = shown(stored);
     this.outbox.push({ subject: EVENT_PUBLISHED_SUBJECT, payload: buildPublishedEnvelope(published, now), traceparent });
     return published;
   }

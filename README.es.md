@@ -136,14 +136,14 @@ sequenceDiagram
     C->>G: POST /v1/events + token Bearer
     Note over G: traza nueva (el traceparent del cliente queda como link)<br/>borra X-User-*, pone X-Request-Id
     G->>S: reenvía con el traceparent del gateway
-    Note over S: política: POST /v1/events = role:organizer<br/>verifica alg, kid, firma y luego iss/aud/exp
+    Note over S: política: POST /v1/events = role:business<br/>verifica alg, kid, firma y luego iss/aud/exp
     alt sin token, falsificado, alterado o expirado
         S-->>C: 401 + WWW-Authenticate
     else token válido, rol incorrecto
         S-->>C: 403 insufficient_role
-    else organizador
-        S->>K: X-User-Id, X-User-Roles (sin Authorization)
-        K->>M: inserta el evento (createdBy = sub del token)
+    else miembro de un negocio
+        S->>K: X-User-Id, X-User-Roles, X-Business-Id (sin Authorization)
+        K->>M: inserta el evento (createdBy = sub del token, de su negocio)
         K-->>C: 201 Created + Location, X-Trace-Id
     end
 ```
@@ -533,7 +533,7 @@ Pruébalo:
 # Una lectura pública
 curl -s localhost:8080/v1/events | jq
 
-# Login como el organizador local (credenciales de prueba que crea compose)
+# Login como el organizador local, miembro de un negocio de muestra (credenciales de prueba que crea compose)
 TOKEN=$(curl -s localhost:8080/v1/auth/token \
   -d '{"email":"organizer@ticketmesh.test","password":"local-organizer-pass"}' | jq -r .access_token)
 
@@ -609,7 +609,7 @@ docs/         spec, arquitectura, plan, ADRs, hechos verificados
 | 8 | Notifier (WebSocket), rate limiting, circuit breaker, deadlines, pruebas de carga | ✅ |
 | 9 | GCP en Terraform: Cloud Run a cero, push de Pub/Sub, Postgres en la VM gratis, Firestore; `terraform test` en CI | ✅ escrito y probado con mocks |
 | 10 | Primer apply: build de imágenes en CI (Workload Identity Federation), `plan` en CI, un e2e con el emulador de Pub/Sub, telemetría en GCP | 🚧 siguiente |
-| 11 | Cuentas y roles: comprador, negocio, admin; cuentas de negocio creadas por un admin; refresh tokens; verificación de email más adelante | 🚧 en curso: ADR 0010, negocios y el endpoint de admin, refresh tokens |
+| 11 | Cuentas y roles: comprador, negocio, admin; cuentas de negocio creadas por un admin; refresh tokens; verificación de email más adelante | 🚧 en curso: ADR 0010, negocios y el endpoint de admin, refresh tokens, eventos de cada negocio |
 | 12 | Venues e inventario mixto: una biblioteca de venues reutilizables, bloques con asientos y zonas de pie, límites de compra elegidos por evento (hasta N por orden, o uno por cuenta; aplicados en la reserva), cambios de asientos en vivo | 🚧 en curso: layout v2, evento por slug, disponibilidad por asiento, holds activos del comprador, órdenes desde un hold, lugares de pie en los holds y las órdenes, límites de compra en el hold, la lista de órdenes del comprador, cambios de asientos en vivo por un canal público por evento |
 | 13 | Ciclo de vida del evento y controles de admin: volver a borrador, cancelar con reembolsos, registro de auditoría | 🗓 planificada |
 | 14 | Descubrimiento: por ciudad y por distancia, datos públicos del evento cacheados en el borde | 🗓 planificada |

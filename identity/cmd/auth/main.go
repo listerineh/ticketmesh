@@ -88,6 +88,7 @@ func serve(logger *slog.Logger) error {
 	shutdown := env.Duration("AUTH_SHUTDOWN_TIMEOUT", 15*time.Second)
 	seed := env.String("AUTH_DEV_SEED_ORGANIZER", "")
 	seedAdmin := env.String("AUTH_DEV_SEED_ADMIN", "")
+	seedBusiness := env.String("AUTH_DEV_SEED_BUSINESS_NAME", "Sample productions (sample data)")
 	seedClients := env.String("AUTH_DEV_SEED_CLIENTS", "")
 	serviceTTL := env.Duration("AUTH_SERVICE_TOKEN_TTL", 5*time.Minute)
 	refreshTTL := env.Duration("AUTH_REFRESH_TTL", 30*24*time.Hour)
@@ -129,7 +130,7 @@ func serve(logger *slog.Logger) error {
 	users := store.New(pool)
 
 	if seed != "" {
-		if err := seedAccount(ctx, users, "AUTH_DEV_SEED_ORGANIZER", seed, "organizer", logger); err != nil {
+		if err := seedBusinessMember(ctx, users, seed, seedBusiness, logger); err != nil {
 			return err
 		}
 	}
@@ -162,10 +163,28 @@ func serve(logger *slog.Logger) error {
 	return lc.Serve(ctx, ln, handler, httpx.ServeOptions{DrainDelay: drain, ShutdownTimeout: shutdown, Logger: logger})
 }
 
-// seedOrganizer creates or resets one organizer account from
-// "email:password". It exists for local development and e2e tests only:
-// compose sets it with test credentials, real deployments never do.
-// seedAccount ensures a local account with one role (the organizer, the admin).
+// seedBusinessMember ensures the local "organizer": since ADR 0010 a member of
+// a sample business, so it creates and publishes events as any business does.
+// The variable keeps its name, so existing stacks and secrets still work.
+func seedBusinessMember(ctx context.Context, users *store.Store, seed, business string, logger *slog.Logger) error {
+	email, pw, ok := strings.Cut(seed, ":")
+	if !ok || email == "" || len(pw) < password.MinLength {
+		return errors.New("AUTH_DEV_SEED_ORGANIZER: want email:password with a 12+ character password")
+	}
+	hash, err := password.Hash(pw, password.Default)
+	if err != nil {
+		return err
+	}
+	b, err := users.EnsureBusinessMember(ctx, email, hash, business)
+	if err != nil {
+		return fmt.Errorf("seed business member: %w", err)
+	}
+	logger.Warn("dev seed: business member ensured; never set AUTH_DEV_SEED_ORGANIZER outside local/e2e",
+		"email", email, "business_id", b.ID)
+	return nil
+}
+
+// seedAccount ensures a local account with one role (the admin).
 func seedAccount(ctx context.Context, users *store.Store, envName, seed, role string, logger *slog.Logger) error {
 	email, pw, ok := strings.Cut(seed, ":")
 	if !ok || email == "" || len(pw) < password.MinLength {

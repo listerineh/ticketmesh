@@ -6,6 +6,9 @@ import { MongoOutboxStore, Relay, newOutboxDoc, type OutboxMessage } from '../sr
 import { MongoEventsRepo } from '../src/repo.js';
 import { eventInput } from './fixtures.js';
 
+const member = { userId: 'org-1', businessId: 'biz-1' };
+const otherBusiness = { userId: 'org-2', businessId: 'biz-2' };
+
 // Needs a MongoDB replica set (transactions). `make test-catalog-it` and CI
 // start a single-node one.
 const url = process.env.MONGO_TEST_URL;
@@ -33,8 +36,8 @@ describe.skipIf(!url)('outbox (integration)', () => {
   });
 
   it('publish flips the status and writes exactly one outbox message, atomically', async () => {
-    const ev = await repo.create(eventInput({ slug: `atomic-${randomUUID().slice(0, 6)}` }), 'org-1');
-    await repo.publish(ev.id, 'org-1', '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01');
+    const ev = await repo.create(eventInput({ slug: `atomic-${randomUUID().slice(0, 6)}` }), member);
+    await repo.publish(ev.id, member, '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01');
 
     expect((await repo.get(ev.id))?.status).toBe('published');
     const rows = await store.collection.find({ 'payload.subject': ev.id }).toArray();
@@ -44,15 +47,15 @@ describe.skipIf(!url)('outbox (integration)', () => {
   });
 
   it('a failed publish (not the owner) leaves no outbox message behind', async () => {
-    const ev = await repo.create(eventInput({ slug: `owner-${randomUUID().slice(0, 6)}` }), 'org-1');
-    await expect(repo.publish(ev.id, 'org-2')).rejects.toThrow('only the organizer');
+    const ev = await repo.create(eventInput({ slug: `owner-${randomUUID().slice(0, 6)}` }), member);
+    await expect(repo.publish(ev.id, otherBusiness)).rejects.toThrow('only a member of the business');
     expect(await store.collection.countDocuments({ 'payload.subject': ev.id })).toBe(0);
     expect((await repo.get(ev.id))?.status).toBe('draft');
   });
 
   it('5 concurrent publishes of one event: 1 succeeds, 4 conflict, 1 outbox message', async () => {
-    const ev = await repo.create(eventInput({ slug: `race-${randomUUID().slice(0, 6)}` }), 'org-1');
-    const results = await Promise.allSettled(Array.from({ length: 5 }, () => repo.publish(ev.id, 'org-1')));
+    const ev = await repo.create(eventInput({ slug: `race-${randomUUID().slice(0, 6)}` }), member);
+    const results = await Promise.allSettled(Array.from({ length: 5 }, () => repo.publish(ev.id, member)));
     expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
     const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
     expect(rejected.every((r) => r.reason instanceof ConflictError)).toBe(true);

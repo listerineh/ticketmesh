@@ -88,7 +88,7 @@ services:
       SIDECAR_ISSUER: "http://auth:8081"
       SIDECAR_AUDIENCE: ticketmesh
       # POST /v1/events also covers /v1/events/{id}/publish.
-      SIDECAR_POLICY: "GET /v1/events=public;POST /v1/events=role:organizer"
+      SIDECAR_POLICY: "GET /v1/events=public;POST /v1/events=role:business"
       SIDECAR_DRAIN_DELAY: 1s
     depends_on:
       catalog: { condition: service_healthy }
@@ -298,6 +298,7 @@ services:
       AUTH_REFRESH_GRACE: 5s
       AUTH_DRAIN_DELAY: 1s
       # Dev/e2e only: test credentials, also used by e2e/. Never set in a real deployment.
+      # The "organizer" is a member of a sample business (ADR 0010).
       AUTH_DEV_SEED_ORGANIZER: "organizer@ticketmesh.test:local-organizer-pass"
       # Dev/e2e only: the admin that creates businesses (ADR 0010).
       AUTH_DEV_SEED_ADMIN: "admin@ticketmesh.test:local-admin-password"

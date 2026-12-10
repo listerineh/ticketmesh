@@ -3,7 +3,7 @@ import { buildApp, type App } from '../src/app.js';
 import { MemoryEventsRepo } from '../src/repo.js';
 import { eventInput } from './fixtures.js';
 
-const org = { 'x-user-id': 'org-1' };
+const org = { 'x-user-id': 'org-1', 'x-business-id': 'biz-1' };
 let repo: MemoryEventsRepo;
 let ctx: App;
 let woken: number;
@@ -35,11 +35,29 @@ describe('POST /v1/events/:id/publish', () => {
     expect(repo.outbox).toHaveLength(1);
   });
 
-  it('only the creating organizer can publish', async () => {
+  it('another business cannot publish it; another member of the same business can', async () => {
     const id = await createDraft();
-    const res = await ctx.app.inject({ method: 'POST', url: `/v1/events/${id}/publish`, headers: { 'x-user-id': 'org-2' } });
+    const other = { 'x-user-id': 'org-2', 'x-business-id': 'biz-2' };
+    const res = await ctx.app.inject({ method: 'POST', url: `/v1/events/${id}/publish`, headers: other });
     expect(res.statusCode).toBe(403);
+    expect(res.json().error.message).toMatch(/business that owns the event/);
+    // Without a business, the creator alone is not enough either: the event is the business's.
+    const noBusiness = await ctx.app.inject({ method: 'POST', url: `/v1/events/${id}/publish`, headers: { 'x-user-id': 'org-1' } });
+    expect(noBusiness.statusCode).toBe(403);
     expect(repo.outbox).toHaveLength(0);
+
+    const colleague = { 'x-user-id': 'org-3', 'x-business-id': 'biz-1' };
+    expect((await ctx.app.inject({ method: 'POST', url: `/v1/events/${id}/publish`, headers: colleague })).statusCode).toBe(200);
+  });
+
+  it('creating needs a business, and the business never shows in the answer', async () => {
+    const noBusiness = await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: { 'x-user-id': 'org-1' }, payload: eventInput() });
+    expect(noBusiness.statusCode).toBe(403);
+    const created = await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: eventInput() });
+    expect(created.statusCode).toBe(201);
+    expect(created.json()).not.toHaveProperty('businessId');
+    const read = await ctx.app.inject({ method: 'GET', url: `/v1/events/${created.json().id}` });
+    expect(read.json()).not.toHaveProperty('businessId');
   });
 
   it('404 for an unknown event, 401 without identity', async () => {

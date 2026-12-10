@@ -136,14 +136,14 @@ sequenceDiagram
     C->>G: POST /v1/events + Bearer token
     Note over G: new trace (client traceparent kept as a link)<br/>strips X-User-*, sets X-Request-Id
     G->>S: forward with the gateway's traceparent
-    Note over S: policy: POST /v1/events = role:organizer<br/>verify alg, kid, signature, then iss/aud/exp
+    Note over S: policy: POST /v1/events = role:business<br/>verify alg, kid, signature, then iss/aud/exp
     alt no token, forged, tampered or expired
         S-->>C: 401 + WWW-Authenticate
     else valid token, wrong role
         S-->>C: 403 insufficient_role
-    else organizer
-        S->>K: X-User-Id, X-User-Roles (Authorization removed)
-        K->>M: insert event (createdBy = token sub)
+    else business member
+        S->>K: X-User-Id, X-User-Roles, X-Business-Id (Authorization removed)
+        K->>M: insert event (createdBy = token sub, owned by its business)
         K-->>C: 201 Created + Location, X-Trace-Id
     end
 ```
@@ -533,7 +533,7 @@ Try it:
 # A public read
 curl -s localhost:8080/v1/events | jq
 
-# Log in as the local organizer (test credentials seeded by compose)
+# Log in as the local organizer, a member of a sample business (test credentials seeded by compose)
 TOKEN=$(curl -s localhost:8080/v1/auth/token \
   -d '{"email":"organizer@ticketmesh.test","password":"local-organizer-pass"}' | jq -r .access_token)
 
@@ -609,7 +609,7 @@ docs/         spec, architecture, plan, ADRs, verified facts
 | 8 | Notifier (WebSocket), rate limiting, circuit breaker, deadlines, load tests | ✅ |
 | 9 | GCP in Terraform: Cloud Run to zero, Pub/Sub push, Postgres on the free VM, Firestore; `terraform test` in CI | ✅ written and tested on mocks |
 | 10 | First apply: image build in CI (Workload Identity Federation), `plan` in CI, a Pub/Sub emulator e2e, telemetry on GCP | 🚧 next |
-| 11 | Accounts and roles: buyer, business, admin; business accounts created by an admin; refresh tokens; email verification later | 🚧 in progress: ADR 0010, businesses and the admin endpoint, refresh tokens |
+| 11 | Accounts and roles: buyer, business, admin; business accounts created by an admin; refresh tokens; email verification later | 🚧 in progress: ADR 0010, businesses and the admin endpoint, refresh tokens, events owned by businesses |
 | 12 | Venues and mixed inventory: a reusable venue library, seated blocks and standing zones, purchase limits chosen per event (up to N per order, or one per account; enforced at the hold), live seat changes | 🚧 in progress: layout v2, event by slug, seat availability, the buyer's active holds, orders from a hold, standing places in holds and orders, purchase limits at the hold, the buyer's order list, live seat changes on a public channel per event |
 | 13 | Event lifecycle and admin controls: unpublish to draft, cancel with refunds, audit log | 🗓 planned |
 | 14 | Discovery: by city and by distance, public event data cached at the edge | 🗓 planned |
