@@ -36,7 +36,7 @@ The source of truth for messages between services. Producers and consumers each 
 
 - **Each service checks its own answers** in its HTTP tests, with fakes filled the way its store fills them.
 - **The Go e2e checks the real answers:** every JSON answer through the gateway and every message on both sockets is validated, and a whole run fails if any of these files was never met.
-- **Schemas allow fields TicketStudio does not read.** A v1 file may gain an optional field; anything else is a v2 file served beside v1. CI holds this: [`tools/http-compat.mjs`](tools/http-compat.mjs) compares every v1 file with the target branch on a pull request, and with the commit before the push on `main`; prose (`title`, `description`, `examples`) may change freely.
+- **Schemas allow fields TicketStudio does not read.** A v1 file may gain an optional field; anything else is a v2 file served beside v1. CI holds this: [`tools/http-compat.mjs`](tools/http-compat.mjs) compares every v1 file with the target branch on a pull request, and with the commit before the push on `main`; prose (`title`, `description`, `examples`) may change freely. A later version is `<name>.v2.schema.json` beside v1 (`catalog.business-event-page` since F3 slice d); checks name it `<name>.v2`, and a version a newer one supersedes is no longer sent, so the e2e need not meet it. A push that repairs a v1 file broken by the push before it fails this check once, because it compares against the broken commit; the next push compares against the repaired one.
 - **A change starts in TicketStudio:** change the zod schema, export, and commit the files in both repos. TicketStudio's tests fail when its copy differs from its schemas, and its mock is checked against the same files.
 
 ## Events and gRPC
