@@ -1,6 +1,6 @@
 # ADR 0010 — Business accounts, roles and refresh tokens
 
-- Status: accepted
+- Status: accepted; the reuse rule amended by [ADR 0011](0011-a-lost-refresh-answer.md) (2026-12-11)
 - Date: 2026-12-09
 
 ## Context
@@ -30,7 +30,7 @@ The organizer role cannot say whose events are whose. Access tokens last 15 minu
 - **Issue:** `POST /v1/auth/token` returns a refresh token beside the access token, and starts a family. The first token is 32 random bytes. Only SHA-256 hashes are stored; a high-entropy token needs no slow hash. A token lasts 30 days unused (`AUTH_REFRESH_TTL`).
 - **Rotate:** `POST /v1/auth/refresh` spends it and answers a new pair in the same family. The access token is minted from the account as it is now, so a changed role or business shows on the next refresh.
 - **The successor is derived, not random:** HMAC-SHA256 of the spent token, keyed by a hash of the signing key under its own label. Only auth can compute it, and nothing but its hash is stored.
-- **Reuse:** a spent token presented again within a **5 s grace window** (`AUTH_REFRESH_GRACE`) gets the same successor again, because the derivation is the same. Two requests from one browser can race to spend one token; the second must not log the user out, and the family gains one member, not two. A row lock makes concurrent spends take turns. Later than that, the token is taken as stolen: the whole family is revoked and every token in it refused.
+- **Reuse:** a spent token presented again within a **5 s grace window** (`AUTH_REFRESH_GRACE`) gets the same successor again, because the derivation is the same. Two requests from one browser can race to spend one token; the second must not log the user out, and the family gains one member, not two. A row lock makes concurrent spends take turns. Later than that, the token is taken as stolen: the whole family is revoked and every token in it refused. (Since [ADR 0011](0011-a-lost-refresh-answer.md), only once its successor has been used; until then it is a lost answer and gets the same successor.)
 - **Revoked or expired:** 401 `invalid_refresh`. The client starts a new session.
 
 ## Consequences

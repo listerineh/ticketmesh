@@ -334,7 +334,7 @@ sequenceDiagram
     A-->>B: 401 invalid_refresh, y se revoca toda la familia
 ```
 
-De los refresh tokens solo se guardan hashes SHA-256, y el sucesor se deriva del token gastado, así que una repetición dentro de la ventana de gracia recibe la misma respuesta. El [ADR 0010](docs/adr/0010-business-accounts-and-refresh-tokens.md) tiene los trade-offs.
+De los refresh tokens solo se guardan hashes SHA-256, y el sucesor se deriva del token gastado, así que una repetición dentro de la ventana de gracia recibe la misma respuesta. Más tarde, un token gastado vuelve a recibir esa respuesta mientras su sucesor no se haya usado nunca (el cliente perdió la respuesta en el camino); una vez usado el sucesor, revoca la familia. El [ADR 0010](docs/adr/0010-business-accounts-and-refresh-tokens.md) y el [ADR 0011](docs/adr/0011-a-lost-refresh-answer.md) tienen los trade-offs.
 
 ### Avisarle al comprador: notificaciones por WebSocket
 
@@ -657,6 +657,7 @@ Plan completo: [docs/plan.md](docs/plan.md).
   - [0008](docs/adr/0008-notifier-and-gateway-resilience.md) notificaciones por WebSocket con tickets de un solo uso, y el rate limit, los breakers y los deadlines del gateway;
   - [0009](docs/adr/0009-gcp-cloud-run-and-pubsub.md) GCP: Cloud Run que escala a cero, push de Pub/Sub en vez de NATS, la tabla de costos y las limitaciones conocidas;
   - [0010](docs/adr/0010-business-accounts-and-refresh-tokens.md) cuentas de negocio y roles, un miembro por negocio en v1, refresh tokens que rotan con detección de reúso.
+  - [0011](docs/adr/0011-a-lost-refresh-answer.md) un refresh token gastado cuyo sucesor no se ha usado es una respuesta perdida, no un robo.
 - [Hechos verificados](docs/verified-facts.md): solo resultados medidos
 
 ## Licencia

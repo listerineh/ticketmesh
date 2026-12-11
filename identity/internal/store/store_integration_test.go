@@ -226,15 +226,20 @@ func TestRefreshRotationReuseGraceAndExpiry(t *testing.T) {
 	if got, err := s.SpendRefresh(ctx, refreshHash("r1"), refreshHash("r2"), t0.Add(grace), grace, ttl); err != nil || got != uid {
 		t.Fatalf("repeat within grace: %q %v", got, err)
 	}
+	// After the window, while r2 has never been used, r1 is a lost answer
+	// (ADR 0011): the same user again, and r2 is still the successor.
+	if got, err := s.SpendRefresh(ctx, refreshHash("r1"), refreshHash("r2"), t0.Add(grace+time.Second), grace, ttl); err != nil || got != uid {
+		t.Fatalf("lost answer: %q %v", got, err)
+	}
 	// r2 keeps working.
 	if _, err := s.SpendRefresh(ctx, refreshHash("r2"), refreshHash("r3"), t0.Add(10*time.Second), grace, ttl); err != nil {
 		t.Fatalf("successor: %v", err)
 	}
-	// r1 after the window: reuse, and the whole family goes.
-	if _, err := s.SpendRefresh(ctx, refreshHash("r1"), refreshHash("r2"), t0.Add(grace+time.Second), grace, ttl); !errors.Is(err, ErrRefreshReused) {
+	// r1 once r2 is used: reuse, and the whole family goes.
+	if _, err := s.SpendRefresh(ctx, refreshHash("r1"), refreshHash("r2"), t0.Add(11*time.Second), grace, ttl); !errors.Is(err, ErrRefreshReused) {
 		t.Fatalf("late reuse: %v", err)
 	}
-	if _, err := s.SpendRefresh(ctx, refreshHash("r3"), refreshHash("r4"), t0.Add(11*time.Second), grace, ttl); !errors.Is(err, ErrRefreshInvalid) {
+	if _, err := s.SpendRefresh(ctx, refreshHash("r3"), refreshHash("r4"), t0.Add(12*time.Second), grace, ttl); !errors.Is(err, ErrRefreshInvalid) {
 		t.Fatalf("a token of a revoked family: %v", err)
 	}
 

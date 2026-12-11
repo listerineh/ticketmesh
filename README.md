@@ -334,7 +334,7 @@ sequenceDiagram
     A-->>B: 401 invalid_refresh, and the whole family is revoked
 ```
 
-Only SHA-256 hashes of refresh tokens are stored, and the successor is derived from the spent token, so a repeat inside the grace window gets the same answer. [ADR 0010](docs/adr/0010-business-accounts-and-refresh-tokens.md) has the trade-offs.
+Only SHA-256 hashes of refresh tokens are stored, and the successor is derived from the spent token, so a repeat inside the grace window gets the same answer. Later, a spent token gets that answer again while its successor has never been used (the client lost the answer on the way); once the successor is used, it revokes the family. [ADR 0010](docs/adr/0010-business-accounts-and-refresh-tokens.md) and [ADR 0011](docs/adr/0011-a-lost-refresh-answer.md) have the trade-offs.
 
 ### Telling the buyer: notifications over a WebSocket
 
@@ -657,6 +657,7 @@ Full plan: [docs/plan.md](docs/plan.md).
   - [0008](docs/adr/0008-notifier-and-gateway-resilience.md) notifications over WebSocket with single-use tickets, and the gateway's rate limit, breakers and deadlines;
   - [0009](docs/adr/0009-gcp-cloud-run-and-pubsub.md) GCP: Cloud Run that scales to zero, Pub/Sub push instead of NATS, the cost table and the known gaps;
   - [0010](docs/adr/0010-business-accounts-and-refresh-tokens.md) business accounts and roles, one member per business in v1, rotating refresh tokens with reuse detection.
+  - [0011](docs/adr/0011-a-lost-refresh-answer.md) a spent refresh token whose successor is unused is a lost answer, not a theft.
 - [Verified facts](docs/verified-facts.md): measured results only
 
 ## License

@@ -51,6 +51,9 @@ func (m *memUsers) SpendRefresh(_ context.Context, oldHash, nextHash []byte, now
 		return "", store.ErrRefreshInvalid
 	}
 	if t.spentAt != nil && now.Sub(*t.spentAt) > grace {
+		if next, ok := m.refresh[string(nextHash)]; ok && next.family == t.family && next.spentAt == nil {
+			return t.userID, nil // a lost answer (ADR 0011)
+		}
 		m.families[t.family] = true
 		return "", store.ErrRefreshReused
 	}
@@ -568,10 +571,20 @@ func TestRefreshGraceReuseAndRevocation(t *testing.T) {
 		t.Fatal("a repeat within grace must answer the same successor")
 	}
 
-	// Later, the spent token is taken as stolen: refused, and the family with it.
+	// Later, while the successor has never been used, the answer was lost on
+	// the way (ADR 0011): the same successor again, however late.
+	advance(t, time.Minute)
+	lost := tokens(t, refreshWith(t, h, first.RefreshToken))
+	if lost.RefreshToken != second.RefreshToken {
+		t.Fatal("a spent token whose successor is unused must answer that successor")
+	}
+
+	// Once the successor is used, the spent token is taken as stolen: refused,
+	// and the family with it.
+	third := tokens(t, refreshWith(t, h, second.RefreshToken))
 	advance(t, time.Second)
 	expectInvalidRefresh(t, refreshWith(t, h, first.RefreshToken), "late reuse")
-	expectInvalidRefresh(t, refreshWith(t, h, second.RefreshToken), "successor of a revoked family")
+	expectInvalidRefresh(t, refreshWith(t, h, third.RefreshToken), "successor of a revoked family")
 
 	// A new login is a new family.
 	fresh := tokens(t, call(t, h, http.MethodPost, "/v1/auth/token", map[string]string{"email": "ana@example.com", "password": "a-long-password-1"}))

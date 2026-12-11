@@ -214,8 +214,9 @@ func TestServiceTokenThroughGateway(t *testing.T) {
 }
 
 // TestRefreshTokensThroughGateway is C9 end to end: a login's refresh token
-// rotates, a repeat within the grace window gets the same answer, and a spent
-// token that comes back later revokes its family.
+// rotates, a repeat within the grace window gets the same answer, a spent token
+// that comes back later gets it again while its successor is unused (ADR 0011),
+// and revokes its family once the successor has been used.
 func TestRefreshTokensThroughGateway(t *testing.T) {
 	base := gatewayURL(t)
 	creds := map[string]string{"email": "refresh-" + suffix() + "@ticketmesh.test", "password": "a-long-buyer-password"}
@@ -252,16 +253,21 @@ func TestRefreshTokensThroughGateway(t *testing.T) {
 		t.Fatalf("refreshed token refused: %d %s", r.StatusCode, b)
 	}
 
-	t.Run("a spent token after the grace window revokes the family", func(t *testing.T) {
+	t.Run("after the grace window: a lost answer, then a copy", func(t *testing.T) {
 		if testing.Short() {
 			t.Skip("waits out the 5 s grace window")
 		}
 		time.Sleep(6 * time.Second)
-		// In this order: the spent token's return is what revokes the family. Its
-		// successor first would be a fair refresh (200); a map's order is random.
+		// The successor has never been used: the answer was lost on the way.
+		if lost := read(refresh(first.RefreshToken)); lost.RefreshToken != second.RefreshToken {
+			t.Fatal("a spent token whose successor is unused must get that successor again")
+		}
+		// The successor is used; after that the spent token can only be a copy.
+		third := read(refresh(second.RefreshToken))
+		// In this order: the spent token's return is what revokes the family.
 		for _, c := range []struct{ name, token string }{
 			{"the spent token", first.RefreshToken},
-			{"its successor", second.RefreshToken},
+			{"the newest token", third.RefreshToken},
 		} {
 			r, b := refresh(c.token)
 			if r.StatusCode != http.StatusUnauthorized || !strings.Contains(string(b), "invalid_refresh") {

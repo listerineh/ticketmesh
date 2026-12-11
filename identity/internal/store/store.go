@@ -227,8 +227,9 @@ func (s *Store) CreateBusiness(ctx context.Context, name, email, hash string) (B
 var (
 	// ErrRefreshInvalid means the refresh token is unknown, expired or revoked.
 	ErrRefreshInvalid = errors.New("store: refresh token is not valid")
-	// ErrRefreshReused means a spent token came back after the grace window:
-	// its family is now revoked (ADR 0010).
+	// ErrRefreshReused means a spent token came back after the grace window
+	// once its successor had been used: its family is now revoked (ADR 0010,
+	// ADR 0011).
 	ErrRefreshReused = errors.New("store: refresh token reused; family revoked")
 )
 
@@ -246,6 +247,12 @@ func (s *Store) IssueRefresh(ctx context.Context, userID string, hash []byte, ex
 // derived from the spent token, so a repeat within grace adds nothing and the
 // caller hands back the same token. The row lock makes concurrent spends of one
 // token take turns: the first spends it, the rest are repeats.
+//
+// After the grace window a spent token is a repeat too while its successor has
+// never been used (ADR 0011): the answer that carried the successor was lost on
+// the way (a browser drops a response it no longer wants), so the client still
+// holds the spent one. Once the successor has been used, the spent token can
+// only be a copy, and the family is revoked.
 func (s *Store) SpendRefresh(ctx context.Context, oldHash, nextHash []byte, now time.Time, grace, ttl time.Duration) (string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -274,6 +281,18 @@ func (s *Store) SpendRefresh(ctx context.Context, oldHash, nextHash []byte, now 
 		return "", ErrRefreshInvalid
 	}
 	if spentAt != nil && now.Sub(*spentAt) > grace {
+		// The successor's row is locked too, so a spend of it waits for us.
+		var nextSpent *time.Time
+		err := tx.QueryRow(ctx,
+			`SELECT spent_at FROM refresh_tokens WHERE hash = $1 AND family_id = $2::uuid FOR UPDATE`,
+			nextHash, family).Scan(&nextSpent)
+		if err == nil && nextSpent == nil {
+			return userID, tx.Commit(ctx) // a lost answer: the same successor again
+		}
+		// Used, or not found (the derivation key changed since): a copy.
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return "", err
+		}
 		if _, err := tx.Exec(ctx, `UPDATE refresh_families SET revoked_at = $2 WHERE id = $1::uuid`, family, now); err != nil {
 			return "", err
 		}
