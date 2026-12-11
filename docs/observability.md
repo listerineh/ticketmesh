@@ -18,7 +18,7 @@ An idle stack shows flat lines. Either run the e2e suite, which exercises every 
 make e2e
 ```
 
-or a load test (k6 in Docker, a few minutes): `make load` (holds), `make load-availability`, `make load-orders`, `make load-live`. TicketStudio against this stack (`E2E_GATEWAY=real`) is traffic too.
+or a load test (k6 in Docker, a few minutes): `make load` (holds), `make load-availability`, `make load-orders`, `make load-live`, `make load-studio`. TicketStudio against this stack (`E2E_GATEWAY=real`) is traffic too.
 
 ## Dashboards
 
