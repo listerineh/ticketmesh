@@ -24,9 +24,11 @@ The source of truth for messages between services. Producers and consumers each 
 
 | Contract | Schema | Sent by | Checked here |
 |---|---|---|---|
-| platform, C9 | [`auth.registered`](http/auth.registered.v1.schema.json), [`auth.token`](http/auth.token.v1.schema.json) | auth (the refresh token from phase 11, task a3) | e2e |
+| platform, C9 | [`auth.registered`](http/auth.registered.v1.schema.json), [`auth.token`](http/auth.token.v1.schema.json) | auth (the refresh token from phase 11, task a3; a lost answer, ADR 0011) | e2e |
 | C8 | [`admin.business`](http/admin.business.v1.schema.json) | auth (phase 11, task a2) | e2e |
 | C1, C7 | [`catalog.event`](http/catalog.event.v1.schema.json), [`catalog.event-page`](http/catalog.event-page.v1.schema.json) | catalog | `catalog/test/http-contract.test.ts`, e2e |
+| C10 | [`catalog.venue`](http/catalog.venue.v1.schema.json), [`catalog.venue-page`](http/catalog.venue-page.v1.schema.json) | catalog (a business's venue library, phase 12) | `catalog/test/http-contract.test.ts`, e2e |
+| C11 | [`catalog.event-draft`](http/catalog.event-draft.v1.schema.json), [`catalog.business-event-page`](http/catalog.business-event-page.v2.schema.json) (v2; [v1](http/catalog.business-event-page.v1.schema.json) is superseded and no longer sent), [`error.event-incomplete`](http/error.event-incomplete.v1.schema.json) | catalog (drafts, a business's events, publish) | the same |
 | C2 | [`inventory.availability`](http/inventory.availability.v1.schema.json), [`inventory.seats`](http/inventory.seats.v1.schema.json) | inventory | `inventory/internal/api/contract_test.go`, e2e |
 | C4, C6 | [`inventory.hold`](http/inventory.hold.v1.schema.json), [`inventory.active-holds`](http/inventory.active-holds.v1.schema.json) | inventory | the same |
 | C5, C6 | [`orders.order`](http/orders.order.v1.schema.json), [`orders.order-page`](http/orders.order-page.v1.schema.json) | orders | `orders/tests/test_http_contract.py`, e2e |

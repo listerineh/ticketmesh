@@ -5,7 +5,7 @@ flowchart TB
     subgraph tm["ticketmesh [Software system]"]
         gw["<b>gateway</b><br/><sub>[Container: Go]<br/>routing, rate limit, breakers,<br/>deadlines, X-Client-Ip</sub>"]
         subgraph pc["catalog pod"]
-            catsc["<b>catalog-sidecar</b><br/><sub>[Container: Go]</sub>"] --> cat["<b>catalog</b><br/><sub>[Container: Node, Fastify]<br/>venues, events, layouts</sub>"]
+            catsc["<b>catalog-sidecar</b><br/><sub>[Container: Go]</sub>"] --> cat["<b>catalog</b><br/><sub>[Container: Node, Fastify]<br/>venues, events, layouts,<br/>drafts, a business's events</sub>"]
         end
         subgraph pi["inventory pod"]
             invsc["<b>inventory-sidecar</b><br/><sub>[Container: Go]<br/>HTTP :4000, gRPC :4001</sub>"] --> inv["<b>inventory</b><br/><sub>[Container: Go]<br/>seats, zones, holds</sub>"]
@@ -16,7 +16,7 @@ flowchart TB
         subgraph pn["notifier pod"]
             notsc["<b>notifier-sidecar</b><br/><sub>[Container: Go]</sub>"] --> notif["<b>notifier</b><br/><sub>[Container: Node, Fastify]<br/>notifications, sockets</sub>"]
         end
-        auth["<b>auth</b><br/><sub>[Container: Go]<br/>users, RS256 tokens, JWKS</sub>"]
+        auth["<b>auth</b><br/><sub>[Container: Go]<br/>users, businesses, RS256 tokens,<br/>refresh tokens, JWKS</sub>"]
         keygen["<b>auth-keygen</b><br/><sub>[Container: Go, one-shot]<br/>first signing key</sub>"]
         pay["<b>payments</b><br/><sub>[Container: Python]<br/>charges, refunds;<br/>events only, no HTTP API</sub>"]
         authdb[("<b>auth-db</b><br/><sub>[Postgres]</sub>")]

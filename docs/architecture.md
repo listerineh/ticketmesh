@@ -15,7 +15,7 @@ Each view is also exported to [`docs/c4/`](c4/) as SVG and PNG, beside its Merma
 | Level 3: notifier | [mmd](c4/05-notifier-components.mmd) | [svg](c4/05-notifier-components.svg) | [png](c4/05-notifier-components.png) |
 | Dynamic: hold → paid | [mmd](c4/06-hold-to-paid.mmd) | [svg](c4/06-hold-to-paid.svg) | [png](c4/06-hold-to-paid.png) |
 
-The exports were rendered with Mermaid 11 on 2026-12-09. The diagrams in this file are the source of truth, so an edit to one must also update its `.mmd` and be exported again (for example with `npx @mermaid-js/mermaid-cli -i docs/c4/<view>.mmd -o docs/c4/<view>.svg`).
+The `.mmd` sources match this file as of 2026-12-11 (TicketStudio's Checkpoint F3: business members, catalog's drafts); the SVG and PNG exports were rendered with Mermaid 11 on 2026-12-09 and are rendered again at the checkpoint. The diagrams in this file are the source of truth, so an edit to one must also update its `.mmd` and be exported again (for example with `npx @mermaid-js/mermaid-cli -i docs/c4/<view>.mmd -o docs/c4/<view>.svg`).
 
 In every view, a solid arrow is a call the caller waits for, and a dotted arrow is asynchronous or in the background: an event, a token fetch, a JWKS refresh. Each arrow names its protocol.
 
@@ -35,7 +35,7 @@ C4Context
 
   Rel(buyer, studio, "Uses", "HTTPS")
   Rel(organizer, studio, "Uses", "HTTPS")
-  Rel(admin, studio, "Will use", "HTTPS")
+  Rel(admin, studio, "Will use: an admin area (TicketStudio F6)", "HTTPS")
   Rel(studio, tm, "Calls the API with the user's token", "HTTPS, JSON")
   Rel(buyer, tm, "Order status, an event's live seat map", "WebSocket")
   Rel(tm, psp, "Charges and refunds", "in process")
@@ -60,7 +60,7 @@ flowchart TB
     subgraph tm["ticketmesh [Software system]"]
         gw["<b>gateway</b><br/><sub>[Container: Go]<br/>routing, rate limit, breakers,<br/>deadlines, X-Client-Ip</sub>"]
         subgraph pc["catalog pod"]
-            catsc["<b>catalog-sidecar</b><br/><sub>[Container: Go]</sub>"] --> cat["<b>catalog</b><br/><sub>[Container: Node, Fastify]<br/>venues, events, layouts</sub>"]
+            catsc["<b>catalog-sidecar</b><br/><sub>[Container: Go]</sub>"] --> cat["<b>catalog</b><br/><sub>[Container: Node, Fastify]<br/>venues, events, layouts,<br/>drafts, a business's events</sub>"]
         end
         subgraph pi["inventory pod"]
             invsc["<b>inventory-sidecar</b><br/><sub>[Container: Go]<br/>HTTP :4000, gRPC :4001</sub>"] --> inv["<b>inventory</b><br/><sub>[Container: Go]<br/>seats, zones, holds</sub>"]
@@ -263,7 +263,7 @@ sequenceDiagram
 | Service | Language | Store | Responsibility |
 |---|---|---|---|
 | `gateway` | Go (`net/http`, `httputil.ReverseProxy`) | none (rate-limit buckets and breakers in memory, ADR 0008) | Single entry point. It does no authorization. Route table from config, request ID, body limits, per-IP rate limit (strict writes, lenient reads), per-upstream circuit breaker, request deadline (`X-Request-Deadline`), WebSocket pass-through, aggregated readiness |
-| `auth` | Go | Postgres | Users and roles, businesses and their members (ADR 0010), login, RS256 access tokens, `POST /v1/admin/businesses` (checks the admin's token itself), rotating refresh tokens with reuse detection (`POST /v1/auth/refresh`), `client_credentials` service tokens (ADR 0006), `/.well-known/openid-configuration`, `/.well-known/jwks.json`, key rotation by adding a `.pem` |
+| `auth` | Go | Postgres | Users and roles, businesses and their members (ADR 0010), login, RS256 access tokens, `POST /v1/admin/businesses` (checks the admin's token itself), rotating refresh tokens with reuse detection (`POST /v1/auth/refresh`; a spent token whose successor is still unused gets that successor again, ADR 0011), `client_credentials` service tokens (ADR 0006), `/.well-known/openid-configuration`, `/.well-known/jwks.json`, key rotation by adding a `.pem` |
 | `sidecar` | Go (same module as auth, `identity/`) | none (JWKS cache) | Runs next to each service. Default-deny route policy, token checks, trusted identity headers, deadline check, HTTP and gRPC (see [The sidecar](#the-sidecar)) |
 | `catalog` | Node 22 + TypeScript (Fastify) | MongoDB API | Venues, events, seat maps (document-shaped, variable layout). Publish writes `catalog.event.published` to an outbox. Public reads show published events only; `GET /v1/business/events` lists the caller's business's events in every status, newest first (C11). A draft may be partial (details first); `PATCH /v1/events/{id}` fills it in at the `version` it was read at, and publish refuses (422 `event_incomplete`) until the venue, layout, prices and limit are there. A published event still takes a patch of its name, date and description; anything else is 409 `event_not_draft` |
 | `inventory` | Go | Postgres (seats and holds; no Redis, ADR 0005) | Materialises seats from `catalog.event.published`. Seat state machine `available → held → sold`: atomic, idempotent holds with a TTL, swept. Buyer HTTP API, plus gRPC `Hold/Confirm/Release/Get` for services |
