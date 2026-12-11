@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/listerineh/ticketmesh/contracts/http/catalog.event-page.v1.schema.json",
   "title": "catalog.event-page v1",
-  "description": "Published events, a page at a time, and the cursor of the next page or null. Contract: platform. Sent by ticketmesh: GET /v1/events → 200. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "description": "Published events, a page at a time, and the cursor of the next page or null (C12). Only events that start at `from` or later are listed, now minus 3 hours by default, soonest first; `city` lists one city by its key (accents removed, lower case, spaces collapsed), whatever the spelling. `limit` is 1 to 100, 20 by default. A bad query or a cursor that is not catalog's is 400. Contract: C12. Sent by ticketmesh: GET /v1/events → 200. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
   "type": "object",
   "properties": {
     "items": {

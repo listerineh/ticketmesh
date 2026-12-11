@@ -67,6 +67,33 @@ describe('GET /v1/events', () => {
     expect(seen).toEqual(['show-1', 'show-2', 'show-3', 'show-4', 'show-5']);
   });
 
+  it('lists one city and the cities on sale (C12, C13), the cities route not taken for an id', async () => {
+    const shows = [
+      ['quito-1', 'Quito', '2027-01-01T20:00:00Z'],
+      ['quito-2', 'QUITO', '2027-01-02T20:00:00Z'],
+      ['cuenca-1', 'Cuenca', '2027-01-03T20:00:00Z'],
+    ] as const;
+    for (const [slug, city, startsAt] of shows) {
+      const created = await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: eventInput({ slug, startsAt, venue: { name: 'Hall', city } }) });
+      await ctx.app.inject({ method: 'POST', url: `/v1/events/${created.json().id}/publish`, headers: org });
+    }
+    const quito = (await ctx.app.inject({ method: 'GET', url: '/v1/events?status=published&city=quito' })).json();
+    expect(quito.items.map((e: { slug: string }) => e.slug)).toEqual(['quito-1', 'quito-2']);
+    const cities = await ctx.app.inject({ method: 'GET', url: '/v1/events/cities' });
+    expect(cities.statusCode).toBe(200);
+    expect(cities.json()).toEqual({
+      items: [
+        { key: 'quito', name: 'Quito', events: 2 },
+        { key: 'cuenca', name: 'Cuenca', events: 1 },
+      ],
+    });
+  });
+
+  it('rejects a bad from and an empty city', async () => {
+    for (const q of ['from=tomorrow', 'city=', 'city=%20%20', 'near=1'])
+      expect((await ctx.app.inject({ method: 'GET', url: `/v1/events?${q}` })).statusCode, q).toBe(400);
+  });
+
   it('rejects a bad cursor and an out-of-range limit', async () => {
     expect((await ctx.app.inject({ method: 'GET', url: '/v1/events?cursor=zzz' })).statusCode).toBe(400);
     expect((await ctx.app.inject({ method: 'GET', url: '/v1/events?limit=1000' })).statusCode).toBe(400);

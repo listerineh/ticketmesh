@@ -1,0 +1,14 @@
+{
+  "items": [
+    {
+      "key": "quito",
+      "name": "Quito",
+      "events": 2
+    },
+    {
+      "key": "cuenca",
+      "name": "Cuenca",
+      "events": 1
+    }
+  ]
+}

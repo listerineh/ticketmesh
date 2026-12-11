@@ -45,6 +45,15 @@ describe('catalog answers keep the HTTP contract', () => {
     expect((page.json() as { nextCursor: unknown }).nextCursor).not.toBeNull();
   });
 
+  it('one city and the cities on sale: catalog.event-page and catalog.city-list (C12, C13)', async () => {
+    expectContract('catalog.event-page', (await app.inject({ url: '/v1/events?status=published&city=QUITO' })).json());
+    const cities = await app.inject({ url: '/v1/events/cities' });
+    expect(cities.statusCode).toBe(200);
+    expect((cities.json() as { items: unknown[] }).items.length).toBeGreaterThan(0);
+    expectContract('catalog.city-list', cities.json());
+    expectContract('error', (await app.inject({ url: '/v1/events?from=tomorrow' })).json());
+  });
+
   it('my business’s events: catalog.business-event-page v2 (C11)', async () => {
     await app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: eventInput({ slug: 'a-draft-for-c11' }) });
     const page = await app.inject({ url: '/v1/business/events?limit=1', headers: org });

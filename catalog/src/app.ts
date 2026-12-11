@@ -135,6 +135,9 @@ export function buildApp(deps: AppDeps): App {
   });
 
   app.get('/v1/events', async (req) => deps.repo.list(ListQuery.parse(req.query)));
+  // C13: the cities with upcoming published events. Public, like the list; a static route, so
+  // Fastify matches it before `/v1/events/:id`.
+  app.get('/v1/events/cities', async () => deps.repo.cities());
 
   // C11: the caller's business's events, drafts included, newest first. The sidecar lets only
   // role business through; the business itself comes from X-Business-Id.

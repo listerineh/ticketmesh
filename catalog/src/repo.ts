@@ -18,6 +18,9 @@ import {
   InvalidCursorError,
   NotFoundError,
   capacityOf,
+  type City,
+  cityKey,
+  windowStart,
 } from './domain.js';
 import { EVENT_PUBLISHED_SUBJECT, buildPublishedEnvelope } from './events.js';
 import { type OutboxDoc, newOutboxDoc } from './outbox.js';
@@ -33,8 +36,14 @@ export interface EventsRepo {
   get(id: string): Promise<CatalogEvent | null>;
   /** The public URL is /events/{slug}; slugs are unique (index slug_unique). */
   getBySlug(slug: string): Promise<CatalogEvent | null>;
-  /** The public list: drafts never show, and `status=draft` is an empty page. */
-  list(q: ListQuery): Promise<Page>;
+  /**
+   * The public list (C12): drafts never show and `status=draft` is an empty page; events that
+   * start at `q.from` or later (now minus 3 hours by default), of `q.city` by its key, soonest
+   * first.
+   */
+  list(q: ListQuery, now?: Date): Promise<Page>;
+  /** The cities with upcoming published events, most events first, then by key (C13). */
+  cities(now?: Date): Promise<{ items: City[] }>;
   /** A business's events in every status, newest first (C11), by its own keyset cursor. */
   listByBusiness(businessId: string, q: BusinessListQuery): Promise<Page>;
   /** One event of the caller's business, any status (C11); null when it is not theirs (404). */
@@ -109,8 +118,17 @@ export function decodeCreatedCursor(raw: string): CreatedCursor {
 
 const EMPTY: Page = { items: [], nextCursor: null };
 
-/** An event as stored: the public shape plus the owning business, which the API does not show. */
-type StoredEvent = CatalogEvent & { businessId?: string };
+/**
+ * An event as stored: the public shape plus what the API does not show, the owning business and
+ * the key of its venue's city (C12).
+ */
+type StoredEvent = CatalogEvent & { businessId?: string; cityKey?: string };
+
+/** The stored city key of an event with this venue, or none. */
+const keyOf = (venue: { city: string } | undefined) => (venue ? { cityKey: cityKey(venue.city) } : {});
+
+/** Where a list starts: the query's `from`, or now minus 3 hours. */
+const listFrom = (q: ListQuery, now: Date) => (q.from ? new Date(q.from) : windowStart(now));
 
 const NOT_OWNER = 'only a member of the business that owns the event can publish it';
 
@@ -125,13 +143,14 @@ function build(input: EventCreate, caller: Caller, now: Date): StoredEvent {
     capacity: capacityOf(input.seatMap),
     createdBy: caller.userId,
     ...(caller.businessId ? { businessId: caller.businessId } : {}),
+    ...keyOf(input.venue),
     createdAt: now.toISOString(),
     updatedAt: now.toISOString(),
   };
 }
 
-/** The public shape: the owning business stays inside catalog. */
-function shown({ businessId: _, ...ev }: StoredEvent): CatalogEvent {
+/** The public shape: the owning business and the city key stay inside catalog. */
+function shown({ businessId: _, cityKey: _k, ...ev }: StoredEvent): CatalogEvent {
   return ev;
 }
 
@@ -143,7 +162,7 @@ interface EventDoc extends Omit<StoredEvent, 'id' | 'startsAt' | 'createdAt' | '
   updatedAt: Date;
 }
 
-function fromDoc({ _id, startsAt, createdAt, updatedAt, businessId: _, version, ...rest }: EventDoc): CatalogEvent {
+function fromDoc({ _id, startsAt, createdAt, updatedAt, businessId: _, cityKey: _k, version, ...rest }: EventDoc): CatalogEvent {
   return {
     ...rest,
     id: _id,
@@ -199,7 +218,24 @@ export class MongoEventsRepo implements EventsRepo {
       { key: { status: 1, startsAt: 1, _id: 1 }, name: 'status_startsAt' },
       { key: { startsAt: 1, _id: 1 }, name: 'startsAt' },
       { key: { businessId: 1, createdAt: -1, _id: -1 }, name: 'business_createdAt' },
+      { key: { status: 1, cityKey: 1, startsAt: 1, _id: 1 }, name: 'status_city_startsAt' },
     ]);
+  }
+
+  /**
+   * Stores the city key on events saved before C12 (F4 slice a): only those with a venue and no
+   * key, so a second run updates nothing. Returns how many it updated.
+   */
+  async backfillCityKeys(): Promise<number> {
+    const ops = [];
+    for await (const doc of this.events.find(
+      { 'venue.city': { $exists: true }, cityKey: { $exists: false } },
+      { projection: { 'venue.city': 1 } },
+    )) {
+      if (doc.venue) ops.push({ updateOne: { filter: { _id: doc._id, cityKey: { $exists: false } }, update: { $set: { cityKey: cityKey(doc.venue.city) } } } });
+    }
+    if (!ops.length) return 0;
+    return (await this.events.bulkWrite(ops, { ordered: false })).modifiedCount;
   }
 
   async ping(): Promise<void> {
@@ -230,18 +266,33 @@ export class MongoEventsRepo implements EventsRepo {
     return doc ? fromDoc(doc) : null;
   }
 
-  async list(q: ListQuery): Promise<Page> {
+  async list(q: ListQuery, now = new Date()): Promise<Page> {
     if (q.status === 'draft') return EMPTY;
-    const filter: Filter<EventDoc> = { status: q.status ?? { $ne: 'draft' } };
+    const conditions: Filter<EventDoc>[] = [{ status: q.status ?? { $ne: 'draft' } }, { startsAt: { $gte: listFrom(q, now) } }];
+    if (q.city) conditions.push({ cityKey: cityKey(q.city) });
     if (q.cursor) {
       const c = decodeCursor(q.cursor);
       const s = new Date(c.s);
-      filter.$or = [{ startsAt: { $gt: s } }, { startsAt: s, _id: { $gt: c.i } }];
+      conditions.push({ $or: [{ startsAt: { $gt: s } }, { startsAt: s, _id: { $gt: c.i } }] });
     }
+    const filter: Filter<EventDoc> = { $and: conditions };
     const docs = await this.events.find(filter).sort({ startsAt: 1, _id: 1 }).limit(q.limit + 1).toArray();
     const items = docs.slice(0, q.limit).map(fromDoc);
     const last = items.at(-1);
     return { items, nextCursor: docs.length > q.limit && last ? encodeCursor(last) : null };
+  }
+
+  async cities(now = new Date()): Promise<{ items: City[] }> {
+    const items = await this.events
+      .aggregate<City>([
+        { $match: { status: 'published', startsAt: { $gte: windowStart(now) }, cityKey: { $exists: true } } },
+        { $sort: { startsAt: 1, _id: 1 } },
+        { $group: { _id: '$cityKey', name: { $first: '$venue.city' }, events: { $sum: 1 } } },
+        { $sort: { events: -1, _id: 1 } },
+        { $project: { _id: 0, key: '$_id', name: 1, events: 1 } },
+      ])
+      .toArray();
+    return { items };
   }
 
   async listByBusiness(businessId: string, q: BusinessListQuery): Promise<Page> {
@@ -272,7 +323,7 @@ export class MongoEventsRepo implements EventsRepo {
     const unset = patch.description === null ? { $unset: { description: '' as const } } : {};
     const updated = await this.events.findOneAndUpdate(
       { _id: id, status: doc.status, ...atVersion(patch.version) },
-      { $set: { ...rest, startsAt: new Date(startsAt), updatedAt: new Date(updatedAt) }, ...unset },
+      { $set: { ...rest, ...keyOf(patch.venue), startsAt: new Date(startsAt), updatedAt: new Date(updatedAt) }, ...unset },
       { returnDocument: 'after' },
     );
     if (updated) return fromDoc(updated);
@@ -345,16 +396,33 @@ export class MemoryEventsRepo implements EventsRepo {
     return ev ? shown(ev) : null;
   }
 
-  async list(q: ListQuery): Promise<Page> {
+  async list(q: ListQuery, now = new Date()): Promise<Page> {
     if (q.status === 'draft') return EMPTY;
     const after = q.cursor ? decodeCursor(q.cursor) : null;
+    const from = listFrom(q, now).toISOString();
+    const key = q.city ? cityKey(q.city) : undefined;
     const sorted = [...this.byId.values()]
       .filter((e) => e.status !== 'draft' && (!q.status || e.status === q.status))
+      .filter((e) => e.startsAt >= from && (!key || e.cityKey === key))
       .sort((a, b) => a.startsAt.localeCompare(b.startsAt) || a.id.localeCompare(b.id))
       .filter((e) => !after || e.startsAt > after.s || (e.startsAt === after.s && e.id > after.i));
     const items = sorted.slice(0, q.limit).map(shown);
     const last = items.at(-1);
     return { items, nextCursor: sorted.length > q.limit && last ? encodeCursor(last) : null };
+  }
+
+  async cities(now = new Date()): Promise<{ items: City[] }> {
+    const from = windowStart(now).toISOString();
+    const cities = new Map<string, City>();
+    const upcoming = [...this.byId.values()]
+      .filter((e) => e.status === 'published' && e.startsAt >= from && e.cityKey && e.venue)
+      .sort((a, b) => a.startsAt.localeCompare(b.startsAt) || a.id.localeCompare(b.id));
+    for (const e of upcoming) {
+      const city = cities.get(e.cityKey!);
+      if (city) city.events += 1;
+      else cities.set(e.cityKey!, { key: e.cityKey!, name: e.venue!.city, events: 1 });
+    }
+    return { items: [...cities.values()].sort((a, b) => b.events - a.events || a.key.localeCompare(b.key)) };
   }
 
   async listByBusiness(businessId: string, q: BusinessListQuery): Promise<Page> {
@@ -378,7 +446,7 @@ export class MemoryEventsRepo implements EventsRepo {
     if (!ev || !owns(ev, caller)) throw NOT_FOUND(id);
     if (!patchAllowed(ev.status, patch)) throw NOT_DRAFT(ev.status);
     if (ev.version !== patch.version) throw STALE(ev.version, patch.version);
-    const stored = patched(ev, patch, new Date());
+    const stored = { ...patched(ev, patch, new Date()), ...keyOf(patch.venue) };
     this.byId.set(id, stored);
     return shown(stored);
   }

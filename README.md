@@ -633,7 +633,7 @@ docs/         spec, architecture, plan, ADRs, verified facts
 | 11 | Accounts and roles: buyer, business, admin; business accounts created by an admin; refresh tokens; email verification later | ✅ ADR 0010, businesses and the admin endpoint, refresh tokens, events owned by businesses; email verification after v1 |
 | 12 | Venues and mixed inventory: a reusable venue library, seated blocks and standing zones, purchase limits chosen per event (up to N per order, or one per account; enforced at the hold), live seat changes | ✅ done (TicketStudio's Checkpoint F3, 2026-12-11): layout v2, event by slug, seat availability, the buyer's active holds, orders from a hold, standing places in holds and orders, purchase limits at the hold, the buyer's order list, live seat changes on a public channel per event, each business's venue library with versioned saves, event drafts filled in step by step (`PATCH` at a version, publish refuses an incomplete one with 422), a published event's name, date and description editable at its version |
 | 13 | Event lifecycle and admin controls: unpublish to draft, cancel with refunds, audit log | 🗓 planned |
-| 14 | Discovery: by city and by distance, public event data cached at the edge | 🗓 planned |
+| 14 | Discovery: by city and by distance, public event data cached at the edge | 🚧 in progress: lists by city (TicketStudio F4 slice a) |
 | 15 | Referrals and discounts, fixed or percentage, free tickets included (new `promotions` service) | 🗓 planned |
 | 16 | Reporting: sales, occupancy, referrals, platform revenue (new `reporting` service) | 🗓 planned |
 | 17 | A real payment gateway (hosted checkout, signed webhooks, 3-D Secure) behind a provider port | 🗓 planned |

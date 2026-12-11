@@ -16,6 +16,8 @@ await mongo.connect();
 const db = mongo.db(cfg.MONGO_DB);
 const repo = new MongoEventsRepo(db, mongo);
 await repo.ensureIndexes();
+// Events saved before C12 get their city key; after the first start this updates nothing.
+await repo.backfillCityKeys();
 const venues = new MongoVenuesRepo(db);
 await venues.ensureIndexes();
 const outbox = new MongoOutboxStore(db);

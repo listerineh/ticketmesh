@@ -199,14 +199,43 @@ export function capacityOf(seatMap: DraftSeatMap | undefined): number {
   );
 }
 
+/**
+ * The key a city is listed by (C12, C13): accents removed, lower case, spaces collapsed and
+ * trimmed, so "Bogotá" and " BOGOTA " are one city. Stored on every event with a venue
+ * (`cityKey`, never shown). TicketStudio has the same function (src/lib/discovery/city-key.ts)
+ * and the same test cases: keep them in step.
+ */
+export const cityKey = (city: string): string =>
+  city.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/\s+/g, ' ').trim();
+
+/** How long after it starts an event stays in the public lists (C12, C13). */
+export const LISTED_AFTER_START_HOURS = 3;
+
+/** Where the public lists start when the query gives no `from`: now minus 3 hours. */
+export const windowStart = (now: Date): Date => new Date(now.getTime() - LISTED_AFTER_START_HOURS * 3_600_000);
+
+/**
+ * `GET /v1/events` (C12): published events (drafts never show) that start at `from` or later,
+ * now minus 3 hours by default, of one city when `city` is given (compared by its key).
+ */
 export const ListQuery = z
   .object({
     status: EventStatus.optional(),
+    city: z.string().trim().min(1).max(100).optional(),
+    from: startsAt.optional(),
     limit: z.coerce.number().int().min(1).max(100).default(20),
     cursor: z.string().max(200).optional(),
   })
   .strict();
 export type ListQuery = z.infer<typeof ListQuery>;
+
+/** `GET /v1/events/cities` (C13): a city with upcoming published events. */
+export interface City {
+  key: string;
+  /** As its soonest upcoming event writes it. */
+  name: string;
+  events: number;
+}
 
 /** `GET /v1/business/events` (C11): a page of the caller's business's events, every status. */
 export const BusinessListQuery = z

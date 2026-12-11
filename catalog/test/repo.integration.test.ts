@@ -3,6 +3,7 @@ import { MongoClient, type Db } from 'mongodb';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ConflictError } from '../src/domain.js';
 import { MongoEventsRepo } from '../src/repo.js';
+import { discoveryCases } from './discovery.cases.js';
 import { eventInput } from './fixtures.js';
 
 const member = { userId: 'org-1', businessId: 'biz-1' };
@@ -104,5 +105,35 @@ describe.skipIf(!url)('MongoEventsRepo (integration)', () => {
     expect(seen).not.toContain('draft');
     expect(await repo.list({ status: 'draft', limit: 10 })).toEqual({ items: [], nextCursor: null });
     expect((await repo.get(draft.id))?.status).toBe('draft');
+  });
+
+  it('backfills the city key of events saved before C12, once', async () => {
+    const created = await repo.create(eventInput({ slug: 'before-c12', venue: { name: 'Hall', city: 'Bogotá' } }), member);
+    const events = db.collection('events');
+    await events.updateOne({ _id: created.id as never }, { $unset: { cityKey: '' } });
+    expect(await repo.backfillCityKeys()).toBeGreaterThanOrEqual(1);
+    expect((await events.findOne({ _id: created.id as never }))?.cityKey).toBe('bogota');
+    expect(await repo.backfillCityKeys()).toBe(0);
+  });
+
+  it('a city list uses the status, city and date index', async () => {
+    const plan = await db
+      .collection('events')
+      .find({ $and: [{ status: 'published' }, { startsAt: { $gte: new Date() } }, { cityKey: 'quito' }] })
+      .sort({ startsAt: 1, _id: 1 })
+      .explain();
+    expect(JSON.stringify(plan.queryPlanner.winningPlan)).toContain('status_city_startsAt');
+  });
+
+  const fresh: Db[] = [];
+  afterAll(async () => {
+    for (const d of fresh) await d.dropDatabase();
+  });
+  discoveryCases('MongoEventsRepo', async () => {
+    const d = client.db(`catalog_it_${randomUUID().slice(0, 8)}`);
+    fresh.push(d);
+    const r = new MongoEventsRepo(d, client);
+    await r.ensureIndexes();
+    return r;
   });
 });
