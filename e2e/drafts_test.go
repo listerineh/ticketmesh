@@ -20,7 +20,7 @@ type draft struct {
 // TestBusinessDraftsAnEvent is C11's drafts end to end (TicketStudio F3 slice d): a business
 // member starts a draft from its details, fills it in with PATCH at the version it read, is
 // told what publishing still needs, and publishes. Another business never sees it, a stale
-// version is refused, and a published event no longer changes.
+// version is refused, and a published event's layout no longer changes.
 func TestBusinessDraftsAnEvent(t *testing.T) {
 	base := gatewayURL(t)
 	admin := login(t, base, adminCreds())
@@ -109,8 +109,8 @@ func TestBusinessDraftsAnEvent(t *testing.T) {
 	if p := expect(http.StatusOK, r, b); p.Status != "published" || p.Version != done.Version+1 || p.Capacity != 40 {
 		t.Fatalf("published: %+v", p)
 	}
-	r, b = patch(id, owner, map[string]any{"version": done.Version + 1, "name": "Renamed"})
+	r, b = patch(id, owner, map[string]any{"version": done.Version + 1, "seatMap": whole["seatMap"]})
 	if code, _ := errorOf(b); r.StatusCode != http.StatusConflict || code != "event_not_draft" {
-		t.Errorf("patch after publish: %d %s", r.StatusCode, b)
+		t.Errorf("layout patch after publish: %d %s", r.StatusCode, b)
 	}
 }

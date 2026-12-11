@@ -129,6 +129,21 @@ export const EventPatch = z
   .superRefine(layoutRules);
 export type EventPatch = z.infer<typeof EventPatch>;
 
+/**
+ * What a published event still lets its business change (F3 slice e, SPEC-studio decision 6):
+ * its details. The layout, prices and limits made its inventory, so they stay fixed; a cancelled
+ * event changes nothing.
+ */
+export const EDITABLE_AFTER_PUBLISH = ['name', 'startsAt', 'description'] as const;
+
+/** Whether a patch may apply to an event in this status. */
+export function patchAllowed(status: EventStatus, patch: EventPatch): boolean {
+  if (status === 'draft') return true;
+  if (status !== 'published') return false;
+  const named = Object.entries(patch).filter(([k, v]) => k !== 'version' && v !== undefined).map(([k]) => k);
+  return named.every((k) => (EDITABLE_AFTER_PUBLISH as readonly string[]).includes(k));
+}
+
 type CheckedRow = { label: string; seats: number; gaps?: number[] | undefined; removed?: number[] | undefined };
 
 /**
@@ -232,7 +247,7 @@ export function missingParts(ev: Pick<CatalogEvent, 'venue' | 'seatMap' | 'limit
 export class ConflictError extends Error {}
 /** 409 `version_conflict`: the draft changed since the caller read it. */
 export class VersionConflictError extends Error {}
-/** 409 `event_not_draft`: a published or cancelled event's draft fields are fixed. */
+/** 409 `event_not_draft`: a published event's layout, prices and limits are fixed; a cancelled one's everything. */
 export class NotDraftError extends Error {}
 /** 422 `event_incomplete`: publishing a draft that still misses parts. */
 export class IncompleteError extends Error {

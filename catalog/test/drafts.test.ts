@@ -99,11 +99,47 @@ describe('drafts (C11, F3 slice d)', () => {
     expect((await ctx.app.inject({ url: `/v1/events/${id}` })).json()).toMatchObject({ status: 'published', capacity: 142 });
   });
 
-  it('once published, a patch is 409 event_not_draft whatever the version', async () => {
-    const created = await draft({ venue: whole.venue, seatMap: whole.seatMap, limits: whole.limits });
-    expect((await publish(created.id)).statusCode).toBe(200);
-    const res = await patch(created.id, { version: 2, name: 'Renamed' });
-    expect([res.statusCode, res.json().error.code]).toEqual([409, 'event_not_draft']);
+  describe('once published (F3 slice e)', () => {
+    async function published() {
+      const created = await draft({ description: 'Two bands.', venue: whole.venue, seatMap: whole.seatMap, limits: whole.limits });
+      const res = await publish(created.id);
+      expect(res.statusCode).toBe(200);
+      return res.json() as { id: string; slug: string; version: number };
+    }
+
+    it('its name, date and description still change, at its version, and the public page shows them', async () => {
+      const ev = await published();
+      const res = await patch(ev.id, { version: ev.version, name: 'Noche de cumbia II', startsAt: '2027-02-20T21:00:00-05:00', description: null });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({ status: 'published', version: ev.version + 1, name: 'Noche de cumbia II', startsAt: '2027-02-21T02:00:00.000Z', capacity: 142 });
+      expect(res.json()).not.toHaveProperty('description');
+      const pub = await ctx.app.inject({ url: `/v1/events/slug/${ev.slug}` });
+      expect(pub.json()).toMatchObject({ name: 'Noche de cumbia II', startsAt: '2027-02-21T02:00:00.000Z' });
+    });
+
+    it.each([
+      ['the layout', { seatMap: whole.seatMap }],
+      ['the venue', { venue: whole.venue }],
+      ['the limits', { limits: { maxPerOrder: 2 } }],
+      ['details with the layout', { name: 'Renamed', seatMap: whole.seatMap }],
+    ])('%s is 409 event_not_draft, and nothing changes', async (_, fields) => {
+      const ev = await published();
+      const res = await patch(ev.id, { version: ev.version, ...fields });
+      expect([res.statusCode, res.json().error.code]).toEqual([409, 'event_not_draft']);
+      expect((await read(ev.id)).json()).toMatchObject({ name: 'Noche de cumbia', version: ev.version });
+    });
+
+    it('a stale version is 409 version_conflict', async () => {
+      const ev = await published();
+      const res = await patch(ev.id, { version: ev.version - 1, name: 'Late' });
+      expect([res.statusCode, res.json().error.code]).toEqual([409, 'version_conflict']);
+    });
+
+    it('another business gets 404', async () => {
+      const ev = await published();
+      const res = await patch(ev.id, { version: ev.version, name: 'Mine now' }, rival);
+      expect(res.statusCode).toBe(404);
+    });
   });
 
   it('a caller without a business is refused before the body is read', async () => {

@@ -10,6 +10,7 @@ import {
   ForbiddenError,
   IncompleteError,
   NotDraftError,
+  patchAllowed,
   VersionConflictError,
   missingParts,
   owns,
@@ -39,9 +40,10 @@ export interface EventsRepo {
   /** One event of the caller's business, any status (C11); null when it is not theirs (404). */
   getMine(id: string, caller: Caller): Promise<CatalogEvent | null>;
   /**
-   * A merge patch of a draft of the caller's business at the version it was read at, as one
+   * A merge patch of an event of the caller's business at the version it was read at, as one
    * atomic write: of two patches of one version, one wins and the other is VersionConflictError.
-   * NotFoundError when not theirs, NotDraftError once published.
+   * A draft takes any field; a published event only its details (EDITABLE_AFTER_PUBLISH).
+   * NotFoundError when not theirs, NotDraftError for anything else once published or cancelled.
    */
   patch(id: string, patch: EventPatch, caller: Caller): Promise<CatalogEvent>;
   /**
@@ -155,7 +157,12 @@ function fromDoc({ _id, startsAt, createdAt, updatedAt, businessId: _, version, 
 
 const NOT_FOUND = (id: string) => new NotFoundError(`event ${id} not found`);
 const STALE = (current: number, sent: number) => new VersionConflictError(`event is at version ${current}, not ${sent}`);
-const NOT_DRAFT = (status: string) => new NotDraftError(`event is ${status}; only a draft changes`);
+const NOT_DRAFT = (status: string) =>
+  new NotDraftError(
+    status === 'published'
+      ? 'event is published; only its name, startsAt and description change'
+      : `event is ${status}; nothing changes`,
+  );
 
 /** The draft after a merge patch: set what the patch names, remove what it nulls. */
 function patched<T extends Omit<CatalogEvent, 'id'>>(ev: T, patch: EventPatch, now: Date): T {
@@ -258,13 +265,13 @@ export class MongoEventsRepo implements EventsRepo {
   async patch(id: string, patch: EventPatch, caller: Caller): Promise<CatalogEvent> {
     const doc = await this.events.findOne({ _id: id });
     if (!doc || !owns(doc, caller)) throw NOT_FOUND(id);
-    if (doc.status !== 'draft') throw NOT_DRAFT(doc.status);
+    if (!patchAllowed(doc.status, patch)) throw NOT_DRAFT(doc.status);
     const read = fromDoc(doc);
     if (read.version !== patch.version) throw STALE(read.version, patch.version);
     const { id: _, createdAt: _c, startsAt, updatedAt, ...rest } = patched(read, patch, new Date());
     const unset = patch.description === null ? { $unset: { description: '' as const } } : {};
     const updated = await this.events.findOneAndUpdate(
-      { _id: id, status: 'draft', ...atVersion(patch.version) },
+      { _id: id, status: doc.status, ...atVersion(patch.version) },
       { $set: { ...rest, startsAt: new Date(startsAt), updatedAt: new Date(updatedAt) }, ...unset },
       { returnDocument: 'after' },
     );
@@ -272,7 +279,7 @@ export class MongoEventsRepo implements EventsRepo {
     // Another write won between the read and this one: say which.
     const now = await this.events.findOne({ _id: id });
     if (!now) throw NOT_FOUND(id);
-    if (now.status !== 'draft') throw NOT_DRAFT(now.status);
+    if (!patchAllowed(now.status, patch)) throw NOT_DRAFT(now.status);
     throw STALE(now.version ?? 1, patch.version);
   }
 
@@ -369,7 +376,7 @@ export class MemoryEventsRepo implements EventsRepo {
   async patch(id: string, patch: EventPatch, caller: Caller): Promise<CatalogEvent> {
     const ev = this.byId.get(id);
     if (!ev || !owns(ev, caller)) throw NOT_FOUND(id);
-    if (ev.status !== 'draft') throw NOT_DRAFT(ev.status);
+    if (!patchAllowed(ev.status, patch)) throw NOT_DRAFT(ev.status);
     if (ev.version !== patch.version) throw STALE(ev.version, patch.version);
     const stored = patched(ev, patch, new Date());
     this.byId.set(id, stored);
