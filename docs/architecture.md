@@ -15,7 +15,7 @@ Each view is also exported to [`docs/c4/`](c4/) as SVG and PNG, beside its Merma
 | Level 3: notifier | [mmd](c4/05-notifier-components.mmd) | [svg](c4/05-notifier-components.svg) | [png](c4/05-notifier-components.png) |
 | Dynamic: hold → paid | [mmd](c4/06-hold-to-paid.mmd) | [svg](c4/06-hold-to-paid.svg) | [png](c4/06-hold-to-paid.png) |
 
-The `.mmd` sources match this file as of 2026-12-11 (TicketStudio's Checkpoint F3: business members, catalog's drafts); the SVG and PNG exports were rendered with Mermaid 11 on 2026-12-09 and are rendered again at the checkpoint. The diagrams in this file are the source of truth, so an edit to one must also update its `.mmd` and be exported again (for example with `npx @mermaid-js/mermaid-cli -i docs/c4/<view>.mmd -o docs/c4/<view>.svg`).
+The `.mmd` sources match this file as of 2026-12-11 (TicketStudio's Checkpoint F3: business members, catalog's drafts); the SVG and PNG exports of the views that changed were rendered again with Mermaid 11 the same day, the others on 2026-12-09. The diagrams in this file are the source of truth, so an edit to one must also update its `.mmd` and be exported again (for example with `npx @mermaid-js/mermaid-cli -i docs/c4/<view>.mmd -o docs/c4/<view>.svg`, and `-s 3` for the PNG).
 
 In every view, a solid arrow is a call the caller waits for, and a dotted arrow is asynchronous or in the background: an event, a token fetch, a JWKS refresh. Each arrow names its protocol.
 
