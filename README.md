@@ -538,7 +538,7 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
 
 ## Quick start
 
-Requires Docker, Go 1.27 and Node 22.
+Requires Docker, Go 1.27.5 or later and Node 22.
 
 ```bash
 git clone https://github.com/listerineh/ticketmesh && cd ticketmesh

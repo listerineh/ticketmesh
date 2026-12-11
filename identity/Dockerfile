@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # One image, two binaries: /auth and /sidecar. Compose picks one per service.
-FROM golang:1.27.4-bookworm AS build
+FROM golang:1.27.5-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

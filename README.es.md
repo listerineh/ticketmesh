@@ -538,7 +538,7 @@ Las validaciones de Terraform rechazan una región de pago, un disco que pase lo
 
 ## Inicio rápido
 
-Requiere Docker, Go 1.27 y Node 22.
+Requiere Docker, Go 1.27.5 o posterior y Node 22.
 
 ```bash
 git clone https://github.com/listerineh/ticketmesh && cd ticketmesh
