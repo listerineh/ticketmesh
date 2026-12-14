@@ -21,9 +21,15 @@ updates:
       default-days: 14
     # A new major base (Python 3.13, Go 2, Debian 14) is a decision of its own, as Python 3.12.16
     # and the Debian 13 distroless images were.
+    # Python and Go tag their language versions as minors (3.12 to 3.15, 1.27 to 1.28): those
+    # are new languages for the code, the venv paths and go.mod, so only their patches come here.
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+      - dependency-name: python
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: golang
+        update-types: ["version-update:semver-minor"]
     groups:
       base-images:
         patterns: ["*"]
