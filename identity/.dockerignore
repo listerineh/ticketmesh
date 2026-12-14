@@ -1,2 +1,5 @@
+# Only what `go build` needs: no tests, docs or the Dockerfile.
+**/*_test.go
 *.md
 Dockerfile
+.dockerignore
