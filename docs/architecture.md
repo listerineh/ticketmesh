@@ -387,6 +387,11 @@ The code is the same; configuration picks the platform. On GCP, nothing runs bet
   - Node: `pino`;
   - Python: `structlog`.
 - **Telemetry:** OpenTelemetry SDK in every service → OTel Collector → Jaeger (traces) and Prometheus (metrics) → Grafana.
+- **Images** ([ADR 0012](adr/0012-container-images-smaller-faster-hardened.md)): seven images for twelve application containers (the auth image also runs auth-keygen and the five sidecars).
+  - Go: `golang` build → `distroless/static-debian13:nonroot`. Node: `node:22.24.0` build and production dependencies → `distroless/nodejs22-debian13:nonroot`, the same Node version. Python: `uv` installs the locked venv in a deps stage, the compiled extensions are stripped, and the runtime (`python:3.12.16-slim`, `apt-get upgrade`d, pip and ensurepip removed) is flattened from `scratch`, the venv and the project as separate layers.
+  - Every base is pinned by digest. Every application container runs read-only with a `/tmp` tmpfs, `cap_drop: ALL` and `no-new-privileges` (`x-hardened` in Compose).
+  - `make up` ends with `scripts/check-images.sh`, which fails when a container still runs an older build of its image.
+  - CI builds with Buildx and a `type=gha` cache per service (`docker-compose.ci.yml`), then Trivy scans the images and Dockerfiles and keeps an SBOM per image. Dependabot proposes patches weekly with a 14-day cooldown; Python and Go minors and MongoDB are excluded (a new language, or a release that does not start on the runners).
 
 ## Testing strategy
 

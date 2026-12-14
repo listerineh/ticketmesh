@@ -528,9 +528,15 @@ Las validaciones de Terraform rechazan una región de pago, un disco que pase lo
   - La configuración es env 12-factor, validada al arrancar, y reporta todos los errores juntos.
   - `/healthz` y `/readyz` son endpoints separados.
   - Con SIGTERM, la readiness falla primero, luego el servicio espera un tiempo de drain y después terminan las requests en curso.
-- **Contenedores:** builds multi-stage, runtime distroless, usuario no root, imágenes base fijadas.
+- **Contenedores** ([ADR 0012](docs/adr/0012-container-images-smaller-faster-hardened.md), números en [verified-facts](docs/verified-facts.md)):
+  - builds multi-stage, imágenes base fijadas por digest; Go y Node sobre distroless Debian 13, Python sobre una imagen slim parchada al construir (sin pip), con las extensiones compiladas recortadas y las capas aplanadas;
+  - cada servicio corre sin root, con el sistema de archivos raíz de solo lectura, sin capabilities de Linux y con `no-new-privileges`;
+  - las siete imágenes pesan un 7,9% menos descomprimidas que antes del ADR 0012 (Python entre −17% y −19%); un cambio de una línea se reconstruye en menos de 5 s;
+  - CI guarda una caché de capas por servicio: construir y arrancar toma 80 s con caché, contra 169 s antes.
 - **Cadena de suministro:**
   - `govulncheck`, `npm audit` y `pip-audit` (sobre un export del lock con hashes) corren en CI;
+  - Trivy escanea las siete imágenes y sus Dockerfiles en CI y falla ante cualquier HIGH o CRITICAL con arreglo; se guarda un SBOM CycloneDX por imagen como artefacto;
+  - Dependabot propone cada semana parches de las imágenes base, de Compose y de las acciones de CI, tras 14 días de espera;
   - los lockfiles se verifican;
   - las llaves de firma viven en volúmenes o Secret Manager, nunca en el repo.
 - **El costo es un requisito:** en local solo se usa software open source, y el despliegue en GCP cabe en los free tiers, unos $0,12 al mes ([ADR 0001](docs/adr/0001-document-store-mongodb-api-on-firestore.md), [ADR 0003](docs/adr/0003-observability-backends-at-zero-cost.md), [ADR 0009](docs/adr/0009-gcp-cloud-run-and-pubsub.md)).
@@ -598,6 +604,8 @@ Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus*
 | `make test-catalog-it` | Integración del catálogo con un MongoDB desechable |
 | `make rotate-keys` | Agrega una llave de firma nueva; los tokens firmados con la anterior siguen siendo válidos |
 | `make logs` | Sigue los logs de la aplicación |
+| `make image-report` | Tiempos de build (en frío, en caliente, con un cambio de una línea) y el tamaño de cada imagen, comprimida y descomprimida |
+| `make scan-images` | Trivy sobre los Dockerfiles y sobre las imágenes que construyó `make up` (fallan los HIGH y CRITICAL con arreglo); SBOMs en `sbom/` |
 | `make tf-init` / `make tf-check` | Instala los providers de Terraform / fmt, validate, tflint, trivy y `terraform test` con mocks (sin acceso a GCP) |
 
 ## Estructura del repo

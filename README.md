@@ -528,9 +528,15 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
   - Configuration is 12-factor env, validated at startup with every error reported.
   - `/healthz` and `/readyz` are separate endpoints.
   - On SIGTERM, readiness fails first, then the service waits a drain delay, then in-flight requests finish.
-- **Containers:** multi-stage builds, distroless runtime, non-root user, pinned base images.
+- **Containers** ([ADR 0012](docs/adr/0012-container-images-smaller-faster-hardened.md), numbers in [verified-facts](docs/verified-facts.md)):
+  - multi-stage builds, base images pinned by digest; Go and Node on distroless Debian 13, Python on a slim image patched at build time (pip removed), its compiled extensions stripped and its layers flattened;
+  - every service runs non-root with a read-only root filesystem, no Linux capabilities and `no-new-privileges`;
+  - the seven images are 7.9% smaller unpacked than before ADR 0012 (Python −17% to −19%); a one-line change rebuilds in under 5 s;
+  - CI keeps a per-service layer cache: build plus start 80 s warm, against 169 s before.
 - **Supply chain:**
   - `govulncheck`, `npm audit` and `pip-audit` (on a hashed lock export) run in CI;
+  - Trivy scans the seven images and their Dockerfiles in CI and fails on any fixable HIGH or CRITICAL; a CycloneDX SBOM per image is kept as an artifact;
+  - Dependabot proposes base-image, Compose and CI-action patches weekly, after a 14-day cooldown;
   - lockfiles are verified;
   - signing keys live in volumes or Secret Manager, never in the repo.
 - **Cost as a requirement:** local runs use only open-source software, and the GCP deployment fits free tiers, about $0.12 a month ([ADR 0001](docs/adr/0001-document-store-mongodb-api-on-firestore.md), [ADR 0003](docs/adr/0003-observability-backends-at-zero-cost.md), [ADR 0009](docs/adr/0009-gcp-cloud-run-and-pubsub.md)).
@@ -598,6 +604,8 @@ Then open the trace in **Jaeger** at <http://localhost:16686>. **Prometheus** is
 | `make test-catalog-it` | Catalog integration tests on a throwaway MongoDB |
 | `make rotate-keys` | Add a new signing key; tokens signed with the old key stay valid |
 | `make logs` | Follow the application logs |
+| `make image-report` | Build times (cold, warm, one-line changes) and each image's shipped and unpacked size |
+| `make scan-images` | Trivy on the Dockerfiles and on the images `make up` built (fixable HIGH and CRITICAL fail); SBOMs in `sbom/` |
 | `make tf-init` / `make tf-check` | Install Terraform providers / fmt, validate, tflint, trivy and `terraform test` on mocks (no GCP access) |
 
 ## Repository layout
