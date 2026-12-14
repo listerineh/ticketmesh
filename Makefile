@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it test-payments test-payments-it test-notifier test-notifier-it gen-python up down e2e load load-availability load-orders load-live load-studio load-discovery logs rotate-keys tf-init tf-check image-report
+.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it test-payments test-payments-it test-notifier test-notifier-it gen-python up down e2e load load-availability load-orders load-live load-studio load-discovery logs rotate-keys tf-init tf-check image-report scan-images
 
 MONGO_IT_IMAGE := mongo:8.0.4
 K6_IMAGE       := grafana/k6:1.8.2
@@ -221,3 +221,7 @@ e2e: up
 
 logs:
 	docker compose logs -f gateway auth catalog-sidecar catalog inventory-sidecar inventory
+
+# Trivy on the Dockerfiles and on the images `make up` built; SBOMs in sbom/ (ADR 0012).
+scan-images:
+	scripts/scan-images.sh

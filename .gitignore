@@ -7,3 +7,6 @@ coverage/
 *.tfvars
 .terraform/
 tfplan
+
+# SBOMs written by `make scan-images`
+/sbom/
