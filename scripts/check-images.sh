@@ -8,15 +8,19 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# What an image holds: its layers and its config. Not its id, which changes on every build
+# even when nothing else does (BuildKit's provenance attestation gets a new timestamp).
+content() { docker image inspect --format '{{json .RootFS.Layers}}{{json .Config}}' "$1" 2>/dev/null | shasum | cut -c1-12; }
+
 stale=()
 for service in $(docker compose ps --services); do
   for container in $(docker compose ps -q "$service"); do
     ref=$(docker inspect --format '{{.Config.Image}}' "$container")
-    running=$(docker inspect --format '{{.Image}}' "$container")
-    current=$(docker image inspect --format '{{.Id}}' "$ref" 2>/dev/null || echo missing)
+    running=$(content "$(docker inspect --format '{{.Image}}' "$container")")
+    current=$(content "$ref")
     if [ "$running" != "$current" ]; then
       stale+=("$service")
-      echo "stale: $service runs ${running:7:12}, but $ref is now ${current:7:12}" >&2
+      echo "stale: $service runs an older build of $ref" >&2
     fi
     mode=$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$container")
     if [[ "$mode" == container:* ]]; then
