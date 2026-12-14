@@ -40,6 +40,18 @@ describe.skipIf(!url)('MongoEventsRepo (integration)', () => {
     expect(created).not.toHaveProperty('businessId');
   });
 
+  it('stores a pin as GeoJSON too, longitude first, and drops it with the pin (C15)', async () => {
+    const venue = { name: 'Hall', city: 'Quito', coordinates: { lat: -0.21289, lng: -78.49428 } };
+    const created = await repo.create(eventInput({ slug: 'geo', venue }), member);
+    const raw = () => db.collection('events').findOne({ _id: created.id as never });
+    expect((await raw())?.location).toEqual({ type: 'Point', coordinates: [-78.49428, -0.21289] });
+    await repo.patch(created.id, { version: 1, venue: { ...venue, coordinates: { lat: -2.9, lng: -79 } } }, member);
+    expect((await raw())?.location).toEqual({ type: 'Point', coordinates: [-79, -2.9] });
+    await repo.patch(created.id, { version: 2, venue: { name: 'Hall', city: 'Quito' } }, member);
+    expect(await raw()).not.toHaveProperty('location');
+    expect(await raw()).not.toHaveProperty('venue.coordinates');
+  });
+
   it('enforces unique slugs with the index, even under concurrency', async () => {
     const results = await Promise.allSettled(Array.from({ length: 10 }, () => repo.create(eventInput({ slug: 'race' }), member)));
     expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);

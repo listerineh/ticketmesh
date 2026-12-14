@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { Collection, Db, Filter } from 'mongodb';
-import { ConflictError, InvalidCursorError, NotFoundError, SeatedRow, blockId, checkRows } from './domain.js';
+import { ConflictError, Coordinates, InvalidCursorError, NotFoundError, SeatedRow, blockId, checkRows } from './domain.js';
 
 // The venue library (C10, TicketStudio F3 slice c): a business keeps its venues and their
 // saved layouts, and the Studio copies a layout into an event (R9). A saved layout is layout
@@ -23,7 +23,7 @@ const fields = {
   name: z.string().trim().min(1).max(200),
   address: z.string().trim().min(1).max(200),
   city: z.string().trim().min(1).max(100),
-  coordinates: z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180) }).strict().optional(),
+  coordinates: Coordinates.optional(),
   layouts: z.array(VenueLayout).max(VENUE_LAYOUTS_MAX),
 };
 

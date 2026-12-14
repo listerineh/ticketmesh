@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -69,5 +70,67 @@ func TestListsByCityThroughGateway(t *testing.T) {
 
 	if resp, body := do(t, http.MethodGet, base+"/v1/events?from=tomorrow", nil, nil); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("bad from: %d %s", resp.StatusCode, body)
+	}
+}
+
+// An event's pin (C15, TicketStudio F4 slice b): a business sets it on a draft with PATCH, it is
+// published with the event and read back by anyone, its city is centred on it in C13, and once
+// published it no longer moves.
+func TestEventPinThroughGateway(t *testing.T) {
+	base := gatewayURL(t)
+	owner, _ := newBusinessMember(t, base, login(t, base, adminCreds()))
+	city := "E2E Pin " + suffix()
+	ev := event("e2e-pin-" + suffix())
+	ev["venue"] = map[string]any{"name": "Teatro", "city": city}
+	resp, body := do(t, http.MethodPost, base+"/v1/events", ev, bearer(owner))
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create: %d %s", resp.StatusCode, body)
+	}
+	var created catalogEvent
+	_ = json.Unmarshal(body, &created)
+
+	pin := map[string]any{"lat": -0.21289, "lng": -78.49428}
+	venue := map[string]any{"name": "Teatro", "city": city, "coordinates": pin}
+	if resp, body := do(t, http.MethodPatch, base+"/v1/events/"+created.ID, map[string]any{"version": 1, "venue": venue}, bearer(owner)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch the pin: %d %s", resp.StatusCode, body)
+	}
+	if resp, body := do(t, http.MethodPost, base+"/v1/events/"+created.ID+"/publish", nil, bearer(owner)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("publish: %d %s", resp.StatusCode, body)
+	}
+
+	resp, body = do(t, http.MethodGet, base+"/v1/events/"+created.ID, nil, nil)
+	var read struct {
+		Venue struct{ Coordinates *struct{ Lat, Lng float64 } }
+	}
+	_ = json.Unmarshal(body, &read)
+	if resp.StatusCode != http.StatusOK || read.Venue.Coordinates == nil || read.Venue.Coordinates.Lat != -0.21289 || read.Venue.Coordinates.Lng != -78.49428 {
+		t.Fatalf("public read: %d %s, want the pin", resp.StatusCode, body)
+	}
+	if bytes.Contains(body, []byte(`"location"`)) {
+		t.Fatalf("the pin's GeoJSON copy is shown: %s", body)
+	}
+
+	_, body = do(t, http.MethodGet, base+"/v1/events/cities", nil, nil)
+	var cities struct {
+		Items []struct {
+			Key    string
+			Center *struct{ Lat, Lng float64 }
+		}
+	}
+	_ = json.Unmarshal(body, &cities)
+	key := "e2e pin " + city[len("E2E Pin "):]
+	centred := false
+	for _, c := range cities.Items {
+		if c.Key == key {
+			centred = c.Center != nil && c.Center.Lat == -0.21289 && c.Center.Lng == -78.49428
+		}
+	}
+	if !centred {
+		t.Fatalf("city %q is not centred on its event's pin: %s", key, body)
+	}
+
+	moved := map[string]any{"name": "Teatro", "city": city, "coordinates": map[string]any{"lat": 0, "lng": 0}}
+	if resp, body := do(t, http.MethodPatch, base+"/v1/events/"+created.ID, map[string]any{"version": 2, "venue": moved}, bearer(owner)); resp.StatusCode != http.StatusConflict || !bytes.Contains(body, []byte("event_not_draft")) {
+		t.Fatalf("moving a published event's pin: %d %s, want 409 event_not_draft", resp.StatusCode, body)
 	}
 }

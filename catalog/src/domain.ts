@@ -72,7 +72,14 @@ export const DESCRIPTION_MAX = 2000;
 const name = z.string().trim().min(1).max(200);
 const startsAt = z.iso.datetime({ offset: true });
 const description = z.string().trim().max(DESCRIPTION_MAX);
-const Venue = z.object({ name: z.string().trim().min(1).max(200), city: z.string().trim().min(1).max(100) }).strict();
+/** A point on the map in WGS 84 degrees: a venue's pin (C10) and its events' (C15, phase 14). */
+export const Coordinates = z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180) }).strict();
+export type Coordinates = z.infer<typeof Coordinates>;
+
+/** An event's venue: its name, city and, optionally, its pin (C15), locked once published. */
+const Venue = z
+  .object({ name: z.string().trim().min(1).max(200), city: z.string().trim().min(1).max(100), coordinates: Coordinates.optional() })
+  .strict();
 /** The business's venue layout a draft's layout was copied from (R9), kept for the record. */
 const VenueRef = z.object({ venueId: z.uuid(), layoutId: blockId }).strict();
 
@@ -235,6 +242,16 @@ export interface City {
   /** As its soonest upcoming event writes it. */
   name: string;
   events: number;
+  /** The mean of its upcoming events' pins, to 5 decimals; absent when none has one (C15). */
+  center?: Coordinates;
+}
+
+/** A city's centre (C13, C15): the plain mean of its events' pins, which lie a few km apart. */
+export function centerOf(pins: Coordinates[]): Coordinates | undefined {
+  if (!pins.length) return undefined;
+  const round5 = (n: number) => Math.round(n * 1e5) / 1e5;
+  const sum = pins.reduce((s, p) => ({ lat: s.lat + p.lat, lng: s.lng + p.lng }), { lat: 0, lng: 0 });
+  return { lat: round5(sum.lat / pins.length), lng: round5(sum.lng / pins.length) };
 }
 
 /** `GET /v1/business/events` (C11): a page of the caller's business's events, every status. */

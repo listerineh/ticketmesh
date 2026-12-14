@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import type { Caller } from '../src/domain.js';
+import { type Caller, type Coordinates, NotDraftError } from '../src/domain.js';
 import type { EventsRepo } from '../src/repo.js';
 import { eventInput } from './fixtures.js';
 
@@ -14,8 +14,9 @@ export function discoveryCases(name: string, fresh: () => Promise<EventsRepo>) {
     let repo: EventsRepo;
     let n = 0;
 
-    async function published(city: string, startsAt: string) {
-      const ev = await repo.create(eventInput({ slug: `show-${++n}`, startsAt, venue: { name: 'Hall', city } }), member);
+    async function published(city: string, startsAt: string, coordinates?: Coordinates) {
+      const venue = { name: 'Hall', city, ...(coordinates ? { coordinates } : {}) };
+      const ev = await repo.create(eventInput({ slug: `show-${++n}`, startsAt, venue }), member);
       return (await repo.publish(ev.id, member)).id;
     }
     const ids = async (q: Parameters<EventsRepo['list']>[0], now = NOW) => (await repo.list(q, now)).items.map((e) => e.id);
@@ -90,6 +91,50 @@ export function discoveryCases(name: string, fresh: () => Promise<EventsRepo>) {
       expect((await repo.cities(NOW)).items).toEqual([
         { key: 'quito', name: 'quito', events: 2 },
         { key: 'ambato', name: 'Ambato', events: 1 },
+        { key: 'cuenca', name: 'Cuenca', events: 1 },
+      ]);
+    });
+
+    it('a pin travels with its event, and is locked once published (C15)', async () => {
+      const pin = { lat: -0.21289, lng: -78.49428 };
+      const ev = await repo.create(eventInput({ slug: 'pinned', startsAt: '2027-01-01T20:00:00Z', venue: { name: 'Hall', city: 'Quito' } }), member);
+      expect(ev.venue).not.toHaveProperty('coordinates');
+      const moved = await repo.patch(ev.id, { version: 1, venue: { name: 'Hall', city: 'Quito', coordinates: pin } }, member);
+      expect(moved.venue).toEqual({ name: 'Hall', city: 'Quito', coordinates: pin });
+      await repo.publish(ev.id, member);
+      expect((await repo.get(ev.id))?.venue?.coordinates).toEqual(pin);
+      expect((await repo.list({ limit: 20, city: 'quito' }, NOW)).items[0]?.venue?.coordinates).toEqual(pin);
+      await expect(repo.patch(ev.id, { version: 3, venue: { name: 'Hall', city: 'Quito', coordinates: { lat: 0, lng: 0 } } }, member)).rejects.toBeInstanceOf(
+        NotDraftError,
+      );
+      expect((await repo.get(ev.id))?.venue?.coordinates).toEqual(pin);
+    });
+
+    it('a draft’s venue patched without a pin loses it; its GeoJSON copy is never shown', async () => {
+      const ev = await repo.create(
+        eventInput({ slug: 'unpinned', startsAt: '2027-01-01T20:00:00Z', venue: { name: 'Hall', city: 'Quito', coordinates: { lat: -0.2, lng: -78.5 } } }),
+        member,
+      );
+      expect(ev).not.toHaveProperty('location');
+      const read = await repo.patch(ev.id, { version: 1, venue: { name: 'Hall', city: 'Quito' } }, member);
+      expect(read.venue).not.toHaveProperty('coordinates');
+      expect(await repo.getMine(ev.id, member)).not.toHaveProperty('location');
+      // A patch that leaves the venue alone keeps the pin it has.
+      const pinned = await repo.create(
+        eventInput({ slug: 'kept', startsAt: '2027-01-01T20:00:00Z', venue: { name: 'Hall', city: 'Quito', coordinates: { lat: -0.2, lng: -78.5 } } }),
+        member,
+      );
+      expect((await repo.patch(pinned.id, { version: 1, name: 'Renamed' }, member)).venue?.coordinates).toEqual({ lat: -0.2, lng: -78.5 });
+    });
+
+    it('centres a city on the mean of its events’ pins, to 5 decimals, leaving out the unpinned (C15)', async () => {
+      await published('Quito', '2027-01-01T20:00:00Z', { lat: -0.1, lng: -78.4 });
+      await published('Quito', '2027-01-02T20:00:00Z', { lat: -0.200004, lng: -78.5 });
+      await published('Quito', '2027-01-03T20:00:00Z');
+      await published('Cuenca', '2027-01-04T20:00:00Z');
+      await published('Loja', '2026-06-01T20:00:00Z', { lat: -4, lng: -79.2 });
+      expect((await repo.cities(NOW)).items).toEqual([
+        { key: 'quito', name: 'Quito', events: 3, center: { lat: -0.15, lng: -78.45 } },
         { key: 'cuenca', name: 'Cuenca', events: 1 },
       ]);
     });

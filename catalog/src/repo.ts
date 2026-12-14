@@ -19,6 +19,8 @@ import {
   NotFoundError,
   capacityOf,
   type City,
+  type Coordinates,
+  centerOf,
   cityKey,
   windowStart,
 } from './domain.js';
@@ -118,14 +120,31 @@ export function decodeCreatedCursor(raw: string): CreatedCursor {
 
 const EMPTY: Page = { items: [], nextCursor: null };
 
-/**
- * An event as stored: the public shape plus what the API does not show, the owning business and
- * the key of its venue's city (C12).
- */
-type StoredEvent = CatalogEvent & { businessId?: string; cityKey?: string };
+/** A pin as GeoJSON, longitude first, as MongoDB's `2dsphere` index wants it (slice c). */
+interface GeoPoint {
+  type: 'Point';
+  coordinates: [number, number];
+}
 
-/** The stored city key of an event with this venue, or none. */
-const keyOf = (venue: { city: string } | undefined) => (venue ? { cityKey: cityKey(venue.city) } : {});
+/**
+ * An event as stored: the public shape plus what the API does not show, the owning business, the
+ * key of its venue's city (C12) and its venue's pin as GeoJSON (`location`, C15), so that slice
+ * (c)'s distance index needs no migration.
+ */
+type StoredEvent = CatalogEvent & { businessId?: string; cityKey?: string; location?: GeoPoint };
+
+/** What catalog keeps beside an event's venue: its city key, and its pin as GeoJSON if it has one. */
+function derivedOf(venue: { city: string; coordinates?: Coordinates | undefined } | undefined) {
+  if (!venue) return {};
+  const { coordinates: c } = venue;
+  return { cityKey: cityKey(venue.city), ...(c ? { location: { type: 'Point' as const, coordinates: [c.lng, c.lat] as [number, number] } } : {}) };
+}
+
+/** A city of C13 with its centre, when any of its events has a pin. */
+function withCenter(city: City, pins: Coordinates[]): City {
+  const center = centerOf(pins);
+  return center ? { ...city, center } : city;
+}
 
 /** Where a list starts: the query's `from`, or now minus 3 hours. */
 const listFrom = (q: ListQuery, now: Date) => (q.from ? new Date(q.from) : windowStart(now));
@@ -143,14 +162,14 @@ function build(input: EventCreate, caller: Caller, now: Date): StoredEvent {
     capacity: capacityOf(input.seatMap),
     createdBy: caller.userId,
     ...(caller.businessId ? { businessId: caller.businessId } : {}),
-    ...keyOf(input.venue),
+    ...derivedOf(input.venue),
     createdAt: now.toISOString(),
     updatedAt: now.toISOString(),
   };
 }
 
 /** The public shape: the owning business and the city key stay inside catalog. */
-function shown({ businessId: _, cityKey: _k, ...ev }: StoredEvent): CatalogEvent {
+function shown({ businessId: _, cityKey: _k, location: _l, ...ev }: StoredEvent): CatalogEvent {
   return ev;
 }
 
@@ -162,7 +181,7 @@ interface EventDoc extends Omit<StoredEvent, 'id' | 'startsAt' | 'createdAt' | '
   updatedAt: Date;
 }
 
-function fromDoc({ _id, startsAt, createdAt, updatedAt, businessId: _, cityKey: _k, version, ...rest }: EventDoc): CatalogEvent {
+function fromDoc({ _id, startsAt, createdAt, updatedAt, businessId: _, cityKey: _k, location: _l, version, ...rest }: EventDoc): CatalogEvent {
   return {
     ...rest,
     id: _id,
@@ -283,16 +302,26 @@ export class MongoEventsRepo implements EventsRepo {
   }
 
   async cities(now = new Date()): Promise<{ items: City[] }> {
-    const items = await this.events
-      .aggregate<City>([
+    // $avg leaves out the events without a pin, and is null when none has one.
+    const groups = await this.events
+      .aggregate<City & { lat: number | null; lng: number | null }>([
         { $match: { status: 'published', startsAt: { $gte: windowStart(now) }, cityKey: { $exists: true } } },
         { $sort: { startsAt: 1, _id: 1 } },
-        { $group: { _id: '$cityKey', name: { $first: '$venue.city' }, events: { $sum: 1 } } },
+        {
+          $group: {
+            _id: '$cityKey',
+            name: { $first: '$venue.city' },
+            events: { $sum: 1 },
+            lat: { $avg: '$venue.coordinates.lat' },
+            lng: { $avg: '$venue.coordinates.lng' },
+          },
+        },
         { $sort: { events: -1, _id: 1 } },
-        { $project: { _id: 0, key: '$_id', name: 1, events: 1 } },
+        { $project: { _id: 0, key: '$_id', name: 1, events: 1, lat: 1, lng: 1 } },
       ])
       .toArray();
-    return { items };
+    // The mean of one point is that point: centerOf only rounds it, as the in-memory repo does.
+    return { items: groups.map(({ lat, lng, ...city }) => withCenter(city, lat === null || lng === null ? [] : [{ lat, lng }])) };
   }
 
   async listByBusiness(businessId: string, q: BusinessListQuery): Promise<Page> {
@@ -320,10 +349,15 @@ export class MongoEventsRepo implements EventsRepo {
     const read = fromDoc(doc);
     if (read.version !== patch.version) throw STALE(read.version, patch.version);
     const { id: _, createdAt: _c, startsAt, updatedAt, ...rest } = patched(read, patch, new Date());
-    const unset = patch.description === null ? { $unset: { description: '' as const } } : {};
+    // A venue without a pin removes the pin's GeoJSON copy too; `description: null` removes it.
+    const gone = {
+      ...(patch.description === null ? { description: '' as const } : {}),
+      ...(patch.venue && !patch.venue.coordinates ? { location: '' as const } : {}),
+    };
+    const unset = Object.keys(gone).length ? { $unset: gone } : {};
     const updated = await this.events.findOneAndUpdate(
       { _id: id, status: doc.status, ...atVersion(patch.version) },
-      { $set: { ...rest, ...keyOf(patch.venue), startsAt: new Date(startsAt), updatedAt: new Date(updatedAt) }, ...unset },
+      { $set: { ...rest, ...derivedOf(patch.venue), startsAt: new Date(startsAt), updatedAt: new Date(updatedAt) }, ...unset },
       { returnDocument: 'after' },
     );
     if (updated) return fromDoc(updated);
@@ -413,16 +447,21 @@ export class MemoryEventsRepo implements EventsRepo {
 
   async cities(now = new Date()): Promise<{ items: City[] }> {
     const from = windowStart(now).toISOString();
-    const cities = new Map<string, City>();
+    const cities = new Map<string, City & { pins: Coordinates[] }>();
     const upcoming = [...this.byId.values()]
       .filter((e) => e.status === 'published' && e.startsAt >= from && e.cityKey && e.venue)
       .sort((a, b) => a.startsAt.localeCompare(b.startsAt) || a.id.localeCompare(b.id));
     for (const e of upcoming) {
-      const city = cities.get(e.cityKey!);
-      if (city) city.events += 1;
-      else cities.set(e.cityKey!, { key: e.cityKey!, name: e.venue!.city, events: 1 });
+      const city = cities.get(e.cityKey!) ?? { key: e.cityKey!, name: e.venue!.city, events: 0, pins: [] };
+      city.events += 1;
+      if (e.venue!.coordinates) city.pins.push(e.venue!.coordinates);
+      cities.set(e.cityKey!, city);
     }
-    return { items: [...cities.values()].sort((a, b) => b.events - a.events || a.key.localeCompare(b.key)) };
+    return {
+      items: [...cities.values()]
+        .sort((a, b) => b.events - a.events || a.key.localeCompare(b.key))
+        .map(({ pins, ...city }) => withCenter(city, pins)),
+    };
   }
 
   async listByBusiness(businessId: string, q: BusinessListQuery): Promise<Page> {
@@ -446,7 +485,8 @@ export class MemoryEventsRepo implements EventsRepo {
     if (!ev || !owns(ev, caller)) throw NOT_FOUND(id);
     if (!patchAllowed(ev.status, patch)) throw NOT_DRAFT(ev.status);
     if (ev.version !== patch.version) throw STALE(ev.version, patch.version);
-    const stored = { ...patched(ev, patch, new Date()), ...keyOf(patch.venue) };
+    const { location: _l, ...next } = patched(ev, patch, new Date());
+    const stored: StoredEvent = patch.venue ? { ...next, ...derivedOf(patch.venue) } : { ...next, ...(ev.location ? { location: ev.location } : {}) };
     this.byId.set(id, stored);
     return shown(stored);
   }

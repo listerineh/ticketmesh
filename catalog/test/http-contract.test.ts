@@ -29,7 +29,9 @@ afterAll(() => app.close());
 
 describe('catalog answers keep the HTTP contract', () => {
   it('create, publish, read by id and by slug, list: catalog.event and catalog.event-page', async () => {
-    for (const input of [eventInput(), eventInputV2()]) {
+    // The last one has its venue's pin (C15): the event and the city list carry it.
+    const pinned = eventInput({ slug: 'pinned-quito', venue: { name: 'Coliseo', city: 'Quito', coordinates: { lat: -0.21289, lng: -78.49428 } } });
+    for (const input of [eventInput(), eventInputV2(), pinned]) {
       const created = await app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: input });
       expect(created.statusCode).toBe(201);
       expectContract('catalog.event-draft', created.json());
@@ -50,6 +52,10 @@ describe('catalog answers keep the HTTP contract', () => {
     const cities = await app.inject({ url: '/v1/events/cities' });
     expect(cities.statusCode).toBe(200);
     expect((cities.json() as { items: unknown[] }).items.length).toBeGreaterThan(0);
+    expect((cities.json() as { items: { key: string; center?: unknown }[] }).items.find((c) => c.key === 'quito')?.center).toEqual({
+      lat: -0.21289,
+      lng: -78.49428,
+    });
     expectContract('catalog.city-list', cities.json());
     expectContract('error', (await app.inject({ url: '/v1/events?from=tomorrow' })).json());
   });
