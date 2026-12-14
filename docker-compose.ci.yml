@@ -1,0 +1,39 @@
+# CI only (ADR 0012, item 11): the e2e job builds with Buildx and keeps the layer cache in
+# GitHub's Actions cache, one scope per service. Locally Compose builds without it.
+# docker compose -f docker-compose.yml -f docker-compose.ci.yml build --builder <buildx builder>
+services:
+  gateway:
+    build:
+      context: ./gateway
+      cache_from: ["type=gha,scope=gateway"]
+      cache_to: ["type=gha,scope=gateway,mode=max,ignore-error=true"]
+  catalog:
+    build:
+      context: ./catalog
+      cache_from: ["type=gha,scope=catalog"]
+      cache_to: ["type=gha,scope=catalog,mode=max,ignore-error=true"]
+  orders:
+    build:
+      context: ./orders
+      cache_from: ["type=gha,scope=orders"]
+      cache_to: ["type=gha,scope=orders,mode=max,ignore-error=true"]
+  payments:
+    build:
+      context: ./payments
+      cache_from: ["type=gha,scope=payments"]
+      cache_to: ["type=gha,scope=payments,mode=max,ignore-error=true"]
+  notifier:
+    build:
+      context: ./notifier
+      cache_from: ["type=gha,scope=notifier"]
+      cache_to: ["type=gha,scope=notifier,mode=max,ignore-error=true"]
+  auth:
+    build:
+      context: ./identity
+      cache_from: ["type=gha,scope=auth"]
+      cache_to: ["type=gha,scope=auth,mode=max,ignore-error=true"]
+  inventory:
+    build:
+      context: ./inventory
+      cache_from: ["type=gha,scope=inventory"]
+      cache_to: ["type=gha,scope=inventory,mode=max,ignore-error=true"]
