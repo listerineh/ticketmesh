@@ -183,7 +183,7 @@ services:
     stop_grace_period: 20s
 
   orders-db:
-    image: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
+    image: postgres:17.11-alpine@sha256:e5d2edd28b1f8d40a0a6c0c9cdc545b19b56a0d5d88f94bc11a97d970d4700d0
     environment:
       POSTGRES_USER: orders
       POSTGRES_PASSWORD: orders
@@ -226,7 +226,7 @@ services:
     stop_grace_period: 20s
 
   payments-db:
-    image: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
+    image: postgres:17.11-alpine@sha256:e5d2edd28b1f8d40a0a6c0c9cdc545b19b56a0d5d88f94bc11a97d970d4700d0
     environment:
       POSTGRES_USER: payments
       POSTGRES_PASSWORD: payments
@@ -352,7 +352,7 @@ services:
     stop_grace_period: 20s
 
   auth-db:
-    image: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
+    image: postgres:17.11-alpine@sha256:e5d2edd28b1f8d40a0a6c0c9cdc545b19b56a0d5d88f94bc11a97d970d4700d0
     # Dev only: local credentials, not published to the host.
     environment:
       POSTGRES_USER: auth
@@ -366,7 +366,7 @@ services:
       retries: 20
 
   mongo:
-    image: mongo:8.0.4@sha256:aaad67f2dca93148e5343c03210bcfc89a0107516a4756bfa018acd6579e5b18
+    image: mongo:8.0.34@sha256:b9924c330a8bbc5800fe9c69f04a84e221eca7b28fd049a0354147d9908fa142
     # Dev only: no auth, not published to the host. Cloud uses Firestore with
     # MongoDB compatibility and IAM (ADR 0001).
     # A single-node replica set: multi-document transactions (the outbox)
@@ -383,7 +383,7 @@ services:
   # --- messaging ------------------------------------------------------------
 
   nats:
-    image: nats:2.15.2-alpine@sha256:afae2fdbe2e326c65e1246cb83b9d05d319188734f3bd577ac8072daae78a10f
+    image: nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
     # JetStream with file storage. Dev only: no auth; not published to the host.
     command: ["--jetstream", "--store_dir", "/data", "--http_port", "8222", "--server_name", "ticketmesh-local"]
     volumes: ["nats-data:/data"]
@@ -454,7 +454,7 @@ services:
     stop_grace_period: 20s
 
   inventory-db:
-    image: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
+    image: postgres:17.11-alpine@sha256:e5d2edd28b1f8d40a0a6c0c9cdc545b19b56a0d5d88f94bc11a97d970d4700d0
     environment:
       POSTGRES_USER: inventory
       POSTGRES_PASSWORD: inventory
@@ -469,7 +469,7 @@ services:
   # --- observability -------------------------------------------------------
 
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.165.0@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea
+    image: otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
     command: ["--config=/etc/otelcol/config.yaml"]
     volumes: ["./observability/otel-collector/config.yaml:/etc/otelcol/config.yaml:ro"]
     depends_on: [jaeger]
@@ -478,7 +478,7 @@ services:
     # 2.20.0 is the last Jaeger that serves the v1 query API (/api/services, /api/traces search).
     # 2.21 removed it, and Grafana's Jaeger data source still calls it: on a newer Jaeger its
     # health check and trace search answer 404. Move up once grafana-jaeger-datasource#87 lands.
-    image: jaegertracing/jaeger:2.20.0@sha256:46a886260e04002d8f45e213fc39063fa11a50446048fdaa64786fc0840cb9f8
+    image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
     ports: ["127.0.0.1:16686:16686"] # UI + query API
 
   prometheus:
@@ -489,7 +489,7 @@ services:
     depends_on: [otel-collector]
 
   grafana:
-    image: grafana/grafana:13.3.0@sha256:488984b716c0862639f91a698adbe2862677a5a07bad42da5f03f3030883b205
+    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
     environment:
       # Dev only: anonymous read access, no login screen.
       GF_AUTH_ANONYMOUS_ENABLED: "true"
