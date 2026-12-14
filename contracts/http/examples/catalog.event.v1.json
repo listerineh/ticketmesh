@@ -3,7 +3,11 @@
   "name": "Sample band live (sample data)",
   "venue": {
     "name": "Sample theatre",
-    "city": "Cuenca"
+    "city": "Cuenca",
+    "coordinates": {
+      "lat": -0.21289,
+      "lng": -78.49428
+    }
   },
   "startsAt": "2027-03-06T20:30:00-05:00",
   "currency": "USD",

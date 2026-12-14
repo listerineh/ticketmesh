@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/listerineh/ticketmesh/contracts/http/catalog.city-list.v1.schema.json",
   "title": "catalog.city-list v1",
-  "description": "Each city with upcoming published events (from now minus 3 hours): its key, which `GET /v1/events?city=` takes; its name as its soonest event writes it; and how many such events it has. Most events first, then by key. Public. Contract: C13. Sent by ticketmesh: GET /v1/events/cities → 200. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "description": "Each city with upcoming published events (from now minus 3 hours): its key, which `GET /v1/events?city=` takes; its name as its soonest event writes it; and how many such events it has; `center` is the mean of those events' pins, absent when none has one (C15). Most events first, then by key. Public. Contract: C13. Sent by ticketmesh: GET /v1/events/cities → 200. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
   "type": "object",
   "properties": {
     "items": {
@@ -24,6 +24,25 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 9007199254740991
+          },
+          "center": {
+            "type": "object",
+            "properties": {
+              "lat": {
+                "type": "number",
+                "minimum": -90,
+                "maximum": 90
+              },
+              "lng": {
+                "type": "number",
+                "minimum": -180,
+                "maximum": 180
+              }
+            },
+            "required": [
+              "lat",
+              "lng"
+            ]
           }
         },
         "required": [

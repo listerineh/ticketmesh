@@ -3,7 +3,11 @@
     {
       "key": "quito",
       "name": "Quito",
-      "events": 2
+      "events": 2,
+      "center": {
+        "lat": -0.20317,
+        "lng": -78.49134
+      }
     },
     {
       "key": "cuenca",
