@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-FROM python:3.12.11-slim-bookworm AS deps
-COPY --from=ghcr.io/astral-sh/uv:0.13.1 /uv /usr/local/bin/uv
+FROM python:3.12.11-slim-bookworm@sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7 AS deps
+COPY --from=ghcr.io/astral-sh/uv:0.13.1@sha256:4a1f3666816dafadd20ceb71eac9a7d56d7ef30279f7d64048519ab901ada336 /uv /usr/local/bin/uv
 WORKDIR /app
 # uv's cache lives in a cache mount, so packages are copied (not linked) into the venv.
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
@@ -19,8 +19,19 @@ RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-edi
  && cd .venv/lib/python3.12/site-packages \
  && mv orders ticketmesh ticketmesh_orders-*.dist-info /project/
 
-FROM python:3.12.11-slim-bookworm
-RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin orders
+# The runtime, trimmed: no pip, ensurepip or apt lists (nothing installs at run time), and
+# one user for the service. Deleting in a later layer would not make the image smaller, so
+# the trimmed filesystem is copied into an empty image as one layer (ADR 0012, item 8). The
+# stage is the same in orders and payments, so both images share that layer.
+FROM python:3.12.11-slim-bookworm@sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7 AS runtime
+RUN python -m pip uninstall --yes --quiet pip \
+ && rm -rf /usr/local/lib/python3.12/ensurepip /var/lib/apt/lists/* /var/cache/apt/* /root/.cache \
+ && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin app
+
+FROM scratch
+COPY --from=runtime / /
+# What the python image set, and an empty image does not have.
+ENV PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 PYTHON_VERSION=3.12.11
 WORKDIR /app
 COPY --from=deps /app/.venv /app/.venv
 COPY --from=build /project/ /app/.venv/lib/python3.12/site-packages/

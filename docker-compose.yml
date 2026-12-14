@@ -7,8 +7,19 @@ x-otel: &otel
   OTEL_RESOURCE_ATTRIBUTES: "deployment.environment.name=local"
   OTEL_METRIC_EXPORT_INTERVAL: "5000"
 
+# Least privilege for every service of ours (ADR 0012, item 9): a read-only root filesystem
+# with a small writable /tmp, no Linux capabilities (every port is above 1024 and every
+# process runs as a non-root user), and no gaining privileges through setuid binaries.
+# Named volumes (auth-keys) stay writable. The infrastructure images keep their defaults.
+x-hardened: &hardened
+  read_only: true
+  tmpfs: ["/tmp:size=16m"]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
 services:
   gateway:
+    <<: *hardened
     build: ./gateway
     environment:
       <<: *otel
@@ -49,6 +60,7 @@ services:
     stop_grace_period: 20s
 
   catalog:
+    <<: *hardened
     build: ./catalog
     environment:
       <<: *otel
@@ -73,6 +85,7 @@ services:
     stop_grace_period: 20s
 
   catalog-sidecar:
+    <<: *hardened
     image: ticketmesh-identity:local # built by auth
     pull_policy: never
     entrypoint: ["/sidecar"]
@@ -107,6 +120,7 @@ services:
   # --- orders ---------------------------------------------------------------
 
   orders:
+    <<: *hardened
     build: ./orders
     environment:
       <<: *otel
@@ -140,6 +154,7 @@ services:
     stop_grace_period: 20s
 
   orders-sidecar:
+    <<: *hardened
     image: ticketmesh-identity:local # built by auth
     pull_policy: never
     entrypoint: ["/sidecar"]
@@ -168,7 +183,7 @@ services:
     stop_grace_period: 20s
 
   orders-db:
-    image: postgres:17.6-alpine
+    image: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
     environment:
       POSTGRES_USER: orders
       POSTGRES_PASSWORD: orders
@@ -184,6 +199,7 @@ services:
   # No public API, so no sidecar: it only talks to NATS and its own database.
 
   payments:
+    <<: *hardened
     build: ./payments
     environment:
       <<: *otel
@@ -210,7 +226,7 @@ services:
     stop_grace_period: 20s
 
   payments-db:
-    image: postgres:17.6-alpine
+    image: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
     environment:
       POSTGRES_USER: payments
       POSTGRES_PASSWORD: payments
@@ -225,6 +241,7 @@ services:
   # --- notifier -------------------------------------------------------------
 
   notifier:
+    <<: *hardened
     build: ./notifier
     environment:
       <<: *otel
@@ -250,6 +267,7 @@ services:
     stop_grace_period: 20s
 
   notifier-sidecar:
+    <<: *hardened
     image: ticketmesh-identity:local # built by auth
     pull_policy: never
     entrypoint: ["/sidecar"]
@@ -283,6 +301,7 @@ services:
   # --- identity -------------------------------------------------------------
 
   auth-keygen:
+    <<: *hardened
     image: ticketmesh-identity:local # built by auth
     pull_policy: never
     # Runs once per `up`: creates a signing key only if the volume has none.
@@ -292,6 +311,7 @@ services:
     volumes: ["auth-keys:/keys"]
 
   auth:
+    <<: *hardened
     # The identity image (/auth and /sidecar) is built here, once, and named so that
     # auth-keygen and the five sidecars run it without building it again (ADR 0012).
     build: ./identity
@@ -332,7 +352,7 @@ services:
     stop_grace_period: 20s
 
   auth-db:
-    image: postgres:17.6-alpine
+    image: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
     # Dev only: local credentials, not published to the host.
     environment:
       POSTGRES_USER: auth
@@ -346,7 +366,7 @@ services:
       retries: 20
 
   mongo:
-    image: mongo:8.0.4
+    image: mongo:8.0.4@sha256:aaad67f2dca93148e5343c03210bcfc89a0107516a4756bfa018acd6579e5b18
     # Dev only: no auth, not published to the host. Cloud uses Firestore with
     # MongoDB compatibility and IAM (ADR 0001).
     # A single-node replica set: multi-document transactions (the outbox)
@@ -363,7 +383,7 @@ services:
   # --- messaging ------------------------------------------------------------
 
   nats:
-    image: nats:2.15.2-alpine
+    image: nats:2.15.2-alpine@sha256:afae2fdbe2e326c65e1246cb83b9d05d319188734f3bd577ac8072daae78a10f
     # JetStream with file storage. Dev only: no auth; not published to the host.
     command: ["--jetstream", "--store_dir", "/data", "--http_port", "8222", "--server_name", "ticketmesh-local"]
     volumes: ["nats-data:/data"]
@@ -376,6 +396,7 @@ services:
   # --- inventory ------------------------------------------------------------
 
   inventory:
+    <<: *hardened
     build: ./inventory
     environment:
       <<: *otel
@@ -400,6 +421,7 @@ services:
     stop_grace_period: 20s
 
   inventory-sidecar:
+    <<: *hardened
     image: ticketmesh-identity:local # built by auth
     pull_policy: never
     entrypoint: ["/sidecar"]
@@ -432,7 +454,7 @@ services:
     stop_grace_period: 20s
 
   inventory-db:
-    image: postgres:17.6-alpine
+    image: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
     environment:
       POSTGRES_USER: inventory
       POSTGRES_PASSWORD: inventory
@@ -447,7 +469,7 @@ services:
   # --- observability -------------------------------------------------------
 
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.165.0
+    image: otel/opentelemetry-collector-contrib:0.165.0@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea
     command: ["--config=/etc/otelcol/config.yaml"]
     volumes: ["./observability/otel-collector/config.yaml:/etc/otelcol/config.yaml:ro"]
     depends_on: [jaeger]
@@ -456,18 +478,18 @@ services:
     # 2.20.0 is the last Jaeger that serves the v1 query API (/api/services, /api/traces search).
     # 2.21 removed it, and Grafana's Jaeger data source still calls it: on a newer Jaeger its
     # health check and trace search answer 404. Move up once grafana-jaeger-datasource#87 lands.
-    image: jaegertracing/jaeger:2.20.0
+    image: jaegertracing/jaeger:2.20.0@sha256:46a886260e04002d8f45e213fc39063fa11a50446048fdaa64786fc0840cb9f8
     ports: ["127.0.0.1:16686:16686"] # UI + query API
 
   prometheus:
-    image: prom/prometheus:v3.16.0
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
     command: ["--config.file=/etc/prometheus/prometheus.yml", "--web.enable-lifecycle"]
     volumes: ["./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
     ports: ["127.0.0.1:9090:9090"]
     depends_on: [otel-collector]
 
   grafana:
-    image: grafana/grafana:13.3.0
+    image: grafana/grafana:13.3.0@sha256:488984b716c0862639f91a698adbe2862677a5a07bad42da5f03f3030883b205
     environment:
       # Dev only: anonymous read access, no login screen.
       GF_AUTH_ANONYMOUS_ENABLED: "true"
