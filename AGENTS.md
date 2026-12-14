@@ -20,6 +20,8 @@ ticketmesh (the backend, `~/code/personal/ticketmesh`) and TicketStudio (the Sve
 - Reply in Spanish, short. Code, docs, commit messages and comments stay in English (READMEs have an `.es.md` twin).
 - Explain each piece before or while building it; stop at every task and checkpoint boundary and say what comes next.
 - Every command handed to the owner starts in the repo's local folder: `cd ~/code/personal/<repo> && …`, one fenced `bash` block per command.
+- Hand the owner **one command at a time** and wait for its result before giving the next.
+- Test first, push after: the owner runs the tests for a change (e2e, scans, reports) before `git push`, so a push command comes only once the tests of what it pushes have passed.
 - State what was verified and what was not. A number goes in a reply or a doc only once it has been measured.
 
 ### Spec, plan, slices
