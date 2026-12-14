@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The container images' baseline (ADR 0012, item 1): each image's size, compressed size and
-# layer count, and how long the stack takes to build cold, warm with nothing changed, and warm
-# after a one-line change in one Go, one Node and one Python service. Run it before and after
+# The container images' baseline (ADR 0012, item 1): each image's shipped (compressed) and
+# unpacked size and its layer count, and how long the stack takes to build cold, warm with
+# nothing changed, and warm after a one-line change in one Go, one Node and one Python service. Run it before and after
 # each task of the images slice and paste its output into docs/verified-facts.md.
 #
 #   scripts/image-report.sh            # everything (the cold build takes the longest)
@@ -62,19 +62,23 @@ docker compose build --quiet gateway catalog orders >/dev/null
 echo
 
 echo "## Images"
-echo "| Image | Size (MB) | Compressed, gzip (MB) | Layers | Same image as |"
+echo "Shipped: the layers compressed, as a registry stores them and a pull downloads them."
+echo "Unpacked: the layers once extracted. Images with the same layers are listed once."
+echo
+echo "| Image | Shipped (MB) | Unpacked (MB) | Layers | Same image as |"
 echo "| --- | ---: | ---: | ---: | --- |"
+mb() { python3 -c "import sys; v = sys.argv[1]; print(v if v == '?' else f'{int(v) / 1e6:.1f}')" "$1"; }
 seen=""
 for image in $(docker compose config --images | grep '^ticketmesh-' | sort -u); do
-  id=$(docker image inspect --format '{{.Id}}' "$image")
-  first=$(printf '%s\n' "$seen" | awk -v id="$id" '$1 == id { print $2; exit }')
+  # The layers' content digests: the same for the same image under another name, whatever the
+  # image store (containerd gives each name its own manifest, so .Id differs).
+  key=$(docker image inspect --format '{{json .RootFS.Layers}}' "$image" | shasum | cut -c1-16)
+  first=$(printf '%s\n' "$seen" | awk -v key="$key" '$1 == key { print $2; exit }')
   if [ -n "$first" ]; then
     echo "| $image | | | | $first |"
     continue
   fi
-  seen="$seen"$'\n'"$id $image"
-  size=$(docker image inspect --format '{{.Size}}' "$image")
-  layers=$(docker image inspect --format '{{len .RootFS.Layers}}' "$image")
-  packed=$(docker save "$image" | gzip -c | wc -c | tr -d ' ')
-  echo "| $image | $(python3 -c "print(f'{$size / 1e6:.1f}')") | $(python3 -c "print(f'{$packed / 1e6:.1f}')") | $layers | |"
+  seen="$seen"$'\n'"$key $image"
+  read -r shipped unpacked layers < <(docker save "$image" | python3 -I scripts/image_sizes.py)
+  echo "| $image | $(mb "$shipped") | $(mb "$unpacked") | $layers | |"
 done
