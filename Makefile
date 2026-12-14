@@ -207,6 +207,7 @@ tf-check:
 
 up:
 	docker compose up -d --build --wait
+	scripts/check-images.sh
 
 # ADR 0012's baseline: image sizes and build times (ARGS=--no-cold skips the cold build).
 image-report:

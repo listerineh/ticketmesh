@@ -93,7 +93,9 @@ services:
       SIDECAR_POLICY: "GET /v1/events=public;POST /v1/events=role:business;PATCH /v1/events=role:business;GET /v1/business=role:business;POST /v1/business=role:business;PUT /v1/business=role:business"
       SIDECAR_DRAIN_DELAY: 1s
     depends_on:
-      catalog: { condition: service_healthy }
+      # restart: Compose recreates this sidecar whenever it recreates catalog, so it never
+      # stays in the old container's network namespace (ADR 0012).
+      catalog: { condition: service_healthy, restart: true }
       auth: { condition: service_healthy }
     healthcheck:
       test: ["CMD", "/sidecar", "healthcheck"]
@@ -154,7 +156,9 @@ services:
       SIDECAR_POLICY: "POST /v1/orders=role:buyer;GET /v1/orders=authenticated"
       SIDECAR_DRAIN_DELAY: 1s
     depends_on:
-      orders: { condition: service_healthy }
+      # restart: Compose recreates this sidecar whenever it recreates orders, so it never
+      # stays in the old container's network namespace (ADR 0012).
+      orders: { condition: service_healthy, restart: true }
       auth: { condition: service_healthy }
     healthcheck:
       test: ["CMD", "/sidecar", "healthcheck"]
@@ -265,7 +269,9 @@ services:
       SIDECAR_POLICY: "POST /v1/notifications/ws-ticket=role:buyer;GET /v1/notifications/ws=public;GET /v1/notifications/events=public;GET /v1/notifications=role:buyer"
       SIDECAR_DRAIN_DELAY: 1s
     depends_on:
-      notifier: { condition: service_healthy }
+      # restart: Compose recreates this sidecar whenever it recreates notifier, so it never
+      # stays in the old container's network namespace (ADR 0012).
+      notifier: { condition: service_healthy, restart: true }
       auth: { condition: service_healthy }
     healthcheck:
       test: ["CMD", "/sidecar", "healthcheck"]
@@ -414,7 +420,9 @@ services:
       SIDECAR_GRPC_UPSTREAM: "http://127.0.0.1:9090"
       SIDECAR_DRAIN_DELAY: 1s
     depends_on:
-      inventory: { condition: service_healthy }
+      # restart: Compose recreates this sidecar whenever it recreates inventory, so it never
+      # stays in the old container's network namespace (ADR 0012).
+      inventory: { condition: service_healthy, restart: true }
       auth: { condition: service_healthy }
     healthcheck:
       test: ["CMD", "/sidecar", "healthcheck"]
