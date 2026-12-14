@@ -75,7 +75,8 @@ export function setup() {
   const member = { email: `load-discovery-${run}@ticketmesh.test`, password: 'a-long-business-password' };
   must(http.post(`${BASE}/v1/admin/businesses`, JSON.stringify({ name: `Load discovery ${run}`, member }),
     { headers: { ...json, Authorization: `Bearer ${admin}` } }), 201, 'create business');
-  const auth = { ...json, Authorization: `Bearer ${login(member.email, member.password).access_token}` };
+  const bearer = { Authorization: `Bearer ${login(member.email, member.password).access_token}` };
+  const auth = { ...json, ...bearer };
 
   const keys = [];
   for (let c = 0; c < CITIES; c++) {
@@ -94,7 +95,8 @@ export function setup() {
         seatMap: { sections: [{ id: 'floor', name: 'Floor', priceCents: 2000, rows: [{ label: 'A', seats: 10 }] }] },
         limits: { maxPerOrder: 4 },
       }), { headers: auth }), 201, `event ${c}/${e}`).json();
-      must(http.post(`${BASE}/v1/events/${created.id}/publish`, null, { headers: auth }), 200,
+      // No body, so no JSON content type: catalog refuses an empty JSON body.
+      must(http.post(`${BASE}/v1/events/${created.id}/publish`, null, { headers: bearer }), 200,
         `publish ${c}/${e}`);
     }
   }
