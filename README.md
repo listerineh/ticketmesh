@@ -590,6 +590,7 @@ Then open the trace in **Jaeger** at <http://localhost:16686>. **Prometheus** is
 | `make load` | k6 load test of the seat-hold path; results in `load/results/` |
 | `make load-orders` | k6 load test of the buyer's order list (`GET /v1/orders`, first page); results in `load/results/` |
 | `make load-studio` | k6 load test of the Studio's reads: 50 businesses renew their session and read their first page of events for 60 s; results in `load/results/` |
+| `make load-discovery` | k6 load test of the storefront's discovery reads: 300 events in 10 cities, then 200 public reads a second for 60 s (events by city, every city's events, the cities on sale); results in `load/results/` |
 | `make load-live` | k6 load test of an event's live channel: 500 anonymous sockets while a buyer holds and releases 10 times a second; results in `load/results/` |
 | `make gen-python` | Regenerate the Python gRPC stubs (Go: `buf generate`) |
 | `make test-catalog-it` | Catalog integration tests on a throwaway MongoDB |

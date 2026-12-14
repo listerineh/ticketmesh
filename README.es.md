@@ -590,6 +590,7 @@ Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus*
 | `make load` | Prueba de carga con k6 sobre los holds; resultados en `load/results/` |
 | `make load-orders` | Prueba de carga con k6 de la lista de órdenes del comprador (`GET /v1/orders`, primera página); resultados en `load/results/` |
 | `make load-studio` | Prueba de carga con k6 de las lecturas del Estudio: 50 negocios renuevan su sesión y leen su primera página de eventos durante 60 s; resultados en `load/results/` |
+| `make load-discovery` | Prueba de carga con k6 de las lecturas de descubrimiento de la boletería: 300 eventos en 10 ciudades y luego 200 lecturas públicas por segundo durante 60 s (eventos por ciudad, eventos de todas las ciudades, ciudades a la venta); resultados en `load/results/` |
 | `make load-live` | Prueba de carga con k6 del canal en vivo de un evento: 500 sockets anónimos mientras un comprador retiene y libera 10 veces por segundo; resultados en `load/results/` |
 | `make gen-python` | Regenera los stubs gRPC de Python (Go: `buf generate`) |
 | `make test-catalog-it` | Integración del catálogo con un MongoDB desechable |
