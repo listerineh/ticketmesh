@@ -18,11 +18,12 @@ exporters:
   otlp_grpc/jaeger:
     endpoint: jaeger:4317
     tls: { insecure: true }
-  # Prometheus scrapes this; service.name becomes the `job` label and other
-  # resource attributes become labels too.
+  # Prometheus scrapes this; service.name becomes the `job` label and every other
+  # resource attribute becomes a label too (`included: ["*"]`, what the deprecated
+  # resource_to_telemetry_conversion did; 0.166.0 refuses that option).
   prometheus:
     endpoint: 0.0.0.0:8889
-    resource_to_telemetry_conversion: { enabled: true }
+    resource_constant_labels: { included: ["*"] }
 
 extensions:
   health_check: { endpoint: 0.0.0.0:13133 }
