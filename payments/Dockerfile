@@ -1,12 +1,20 @@
 # syntax=docker/dockerfile:1
 FROM python:3.12.11-slim-bookworm@sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7 AS deps
 COPY --from=ghcr.io/astral-sh/uv:0.13.1@sha256:4a1f3666816dafadd20ceb71eac9a7d56d7ef30279f7d64048519ab901ada336 /uv /usr/local/bin/uv
+# binutils for `strip`, in this stage only: the runtime copies just the venv from here.
+RUN apt-get update \
+ && apt-get install --yes --no-install-recommends binutils=2.40-2 \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 # uv's cache lives in a cache mount, so packages are copied (not linked) into the venv.
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 # Dependencies only, exactly as locked: this stage changes only with uv.lock.
 COPY pyproject.toml uv.lock ./
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-install-project
+# Compiled extensions ship with their symbol tables; the runtime never needs them (ADR 0012,
+# item 8). Libraries vendored by auditwheel (`*.libs/`) are left alone: patchelf rewrote them,
+# and strip can corrupt such files.
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-install-project \
+ && find .venv -type f -name '*.so*' -not -path '*.libs/*' -exec strip --strip-unneeded {} +
 
 FROM deps AS build
 # Then the project itself, installed as a wheel, and moved out of the venv so the
