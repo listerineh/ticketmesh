@@ -43,9 +43,13 @@ updates:
     cooldown:
       default-days: 14
     # Postgres 18, MongoDB 9 and the like change data formats: a decision, not a weekly bump.
+    # MongoDB's minors after 8.0 are rapid releases, not patches of the 8.0 line we run (8.3.13
+    # refuses to start on Linux 6.19 and newer, SERVER-121912, which the CI runners use).
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+      - dependency-name: mongo
+        update-types: ["version-update:semver-minor"]
     groups:
       compose-images:
         patterns: ["*"]
