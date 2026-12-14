@@ -1,0 +1,61 @@
+# Version updates for the base images and the CI actions (ADR 0012, item 6).
+# Every entry waits 14 days before proposing a release, as dependencies do (AGENTS.md),
+# and groups its updates into one pull request a week. Security updates are not delayed.
+# Review rule for the Node services: a `node` build-stage bump is merged only with, or after,
+# the `distroless/nodejs22` runtime that ships that version (`--version`), so code is built on
+# the Node that runs it.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directories:
+      - /catalog
+      - /gateway
+      - /identity
+      - /inventory
+      - /notifier
+      - /orders
+      - /payments
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    # A new major base (Python 3.13, Go 2, Debian 14) is a decision of its own, as Python 3.12.16
+    # and the Debian 13 distroless images were.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      base-images:
+        patterns: ["*"]
+    commit-message:
+      prefix: build(repo)
+
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    # Postgres 18, MongoDB 9 and the like change data formats: a decision, not a weekly bump.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      compose-images:
+        patterns: ["*"]
+    commit-message:
+      prefix: build(compose)
+
+  # Majors allowed here: moving off the deprecated Node 20 runtime is a major bump of
+  # checkout, setup-go and setup-node.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci(repo)

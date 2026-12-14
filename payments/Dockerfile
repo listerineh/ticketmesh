@@ -41,8 +41,9 @@ RUN apt-get update \
 
 FROM scratch
 COPY --from=runtime / /
-# What the python image set, and an empty image does not have.
-ENV PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 PYTHON_VERSION=3.12.16
+# What the python image set, and an empty image does not have (not PYTHON_VERSION: nothing
+# reads it, and Dependabot would bump the FROM tags and leave it stale).
+ENV PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8
 WORKDIR /app
 COPY --from=deps /app/.venv /app/.venv
 COPY --from=build /project/ /app/.venv/lib/python3.12/site-packages/
