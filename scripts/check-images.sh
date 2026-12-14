@@ -10,7 +10,13 @@ cd "$(dirname "$0")/.."
 
 # What an image holds: its layers and its config. Not its id, which changes on every build
 # even when nothing else does (BuildKit's provenance attestation gets a new timestamp).
-content() { docker image inspect --format '{{json .RootFS.Layers}}{{json .Config}}' "$1" 2>/dev/null | shasum | cut -c1-12; }
+# An image that cannot be read (removed, or not found by that id) counts as different.
+content() {
+  local out
+  out=$(docker image inspect --format '{{json .RootFS.Layers}}{{json .Config}}' "$1" 2>/dev/null) \
+    || { echo "unreadable:$1"; return 0; }
+  printf '%s' "$out" | shasum | cut -c1-12
+}
 
 stale=()
 for service in $(docker compose ps --services); do
@@ -20,12 +26,12 @@ for service in $(docker compose ps --services); do
     current=$(content "$ref")
     if [ "$running" != "$current" ]; then
       stale+=("$service")
-      echo "stale: $service runs an older build of $ref" >&2
+      echo "stale: $service runs an older build of $ref ($running, now $current)" >&2
     fi
     mode=$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$container")
     if [[ "$mode" == container:* ]]; then
       owner=${mode#container:}
-      if [ "$(docker inspect --format '{{.State.Running}}' "$owner" 2>/dev/null || echo gone)" != true ]; then
+      if [ "$(docker inspect --format '{{.State.Running}}' "$owner" 2>/dev/null || true)" != true ]; then
         stale+=("$service")
         echo "stale: $service shares the network of ${owner:0:12}, which no longer runs" >&2
       fi
