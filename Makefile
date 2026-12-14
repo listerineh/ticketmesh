@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it test-payments test-payments-it test-notifier test-notifier-it gen-python up down e2e load load-availability load-orders load-live load-studio load-discovery logs rotate-keys tf-init tf-check
+.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-orders test-orders-it test-payments test-payments-it test-notifier test-notifier-it gen-python up down e2e load load-availability load-orders load-live load-studio load-discovery logs rotate-keys tf-init tf-check image-report
 
 MONGO_IT_IMAGE := mongo:8.0.4
 K6_IMAGE       := grafana/k6:1.8.2
@@ -207,6 +207,10 @@ tf-check:
 
 up:
 	docker compose up -d --build --wait
+
+# ADR 0012's baseline: image sizes and build times (ARGS=--no-cold skips the cold build).
+image-report:
+	scripts/image-report.sh $(ARGS)
 
 down:
 	docker compose down -v

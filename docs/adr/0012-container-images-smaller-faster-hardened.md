@@ -1,6 +1,6 @@
 # ADR 0012 — Container images: smaller, faster to build, hardened
 
-- Status: proposed (2026-12-14), waiting for the owner's confirmation of each decision below
+- Status: accepted (all 11 decisions confirmed by the owner on 2026-12-14, `docker/setup-buildx-action` included); built task by task in `docs/plan.md`
 - Date: 2026-12-14
 - Builds on: [ADR 0009](0009-gcp-cloud-run-and-pubsub.md) (the same images run on Cloud Run)
 
@@ -29,9 +29,9 @@ What reading them, `docker-compose.yml`, the CI workflow and the build log of `m
 
 No size or build time is known yet: none has been measured. A number goes in this ADR or the README only once it is (`docs/verified-facts.md`).
 
-## Decision (proposed)
+## Decision
 
-Each item is a decision for the owner to confirm, change or drop.
+Confirmed by the owner on 2026-12-14, all eleven as proposed.
 
 1. **Measure first, then judge every change against it.** A script, `scripts/image-report.sh`, prints each image's size (uncompressed, and compressed as `docker save | gzip` gives it), its layer count, and three build times: cold (`docker compose build --no-cache` with base images pulled), warm with nothing changed, and warm after a one-line change in one service. CI records the e2e job's "start the stack" step. The owner runs it before and after; the numbers go in verified-facts. Size and time targets are set by the owner after this baseline, not guessed now.
 2. **Build the identity image once.** One service builds `./identity` and names it (`image: ticketmesh-identity:local`); auth, auth-keygen and the sidecars use that image with no `build:` of their own. Six exports become one.
