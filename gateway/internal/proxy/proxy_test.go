@@ -96,6 +96,52 @@ func TestForwardsPathQueryAndHeaders(t *testing.T) {
 	}
 }
 
+// B14 (TicketStudio F4 slice c): catalog's cache headers reach the client as they are, the
+// client's If-None-Match reaches catalog, and catalog's 304 comes back with no body.
+func TestPassesCacheValidationThrough(t *testing.T) {
+	const etag = `"abc123"`
+	var sent string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent = r.Header.Get("If-None-Match")
+		w.Header().Set("Cache-Control", "public, max-age=0, s-maxage=60, stale-while-revalidate=300")
+		w.Header().Set("ETag", etag)
+		if sent == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		_, _ = io.WriteString(w, `{"items":[]}`)
+	}))
+	defer up.Close()
+	gw := httptest.NewServer(New([]config.Route{{Prefix: "/v1/events", Upstream: mustURL(t, up.URL)}}, time.Second, quiet()))
+	defer gw.Close()
+
+	for _, tc := range []struct {
+		ifNoneMatch string
+		status      int
+		body        string
+	}{
+		{"", http.StatusOK, `{"items":[]}`},
+		{etag, http.StatusNotModified, ""},
+	} {
+		req, _ := http.NewRequest(http.MethodGet, gw.URL+"/v1/events/cities", nil)
+		if tc.ifNoneMatch != "" {
+			req.Header.Set("If-None-Match", tc.ifNoneMatch)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.status || string(body) != tc.body || sent != tc.ifNoneMatch {
+			t.Fatalf("If-None-Match %q: %d %q, upstream saw %q", tc.ifNoneMatch, resp.StatusCode, body, sent)
+		}
+		if resp.Header.Get("ETag") != etag || resp.Header.Get("Cache-Control") != "public, max-age=0, s-maxage=60, stale-while-revalidate=300" {
+			t.Fatalf("headers lost: etag %q cache-control %q", resp.Header.Get("ETag"), resp.Header.Get("Cache-Control"))
+		}
+	}
+}
+
 type errBody struct {
 	Error struct {
 		Code string `json:"code"`

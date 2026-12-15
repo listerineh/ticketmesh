@@ -134,3 +134,66 @@ describe('health', () => {
     expect((await ctx.app.inject({ method: 'GET', url: '/readyz' })).statusCode).toBe(503);
   });
 });
+
+describe('cache headers on public reads (B14)', () => {
+  const CACHE = 'public, max-age=0, s-maxage=60, stale-while-revalidate=300';
+
+  async function publishedEvent() {
+    const created = await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: eventInput({ slug: 'cached-show' }) });
+    const { id } = created.json() as { id: string };
+    await ctx.app.inject({ method: 'POST', url: `/v1/events/${id}/publish`, headers: org });
+    return id;
+  }
+
+  it('every public read answers with the edge cache headers and an ETag', async () => {
+    const id = await publishedEvent();
+    for (const url of ['/v1/events', '/v1/events/cities', '/v1/events/near?lat=0&lng=0', `/v1/events/${id}`, '/v1/events/slug/cached-show']) {
+      const res = await ctx.app.inject({ method: 'GET', url });
+      expect(res.statusCode, url).toBe(200);
+      expect(res.headers['cache-control'], url).toBe(CACHE);
+      expect(res.headers.etag, url).toMatch(/^"[A-Za-z0-9_-]{27}"$/);
+    }
+  });
+
+  it('answers 304 with no body to the tag it gave, strong or weak, or *, and 200 to another', async () => {
+    const id = await publishedEvent();
+    const first = await ctx.app.inject({ method: 'GET', url: `/v1/events/${id}` });
+    const etag = first.headers.etag as string;
+    for (const ifNoneMatch of [etag, `W/${etag}`, `"other", ${etag}`, '*']) {
+      const again = await ctx.app.inject({ method: 'GET', url: `/v1/events/${id}`, headers: { 'if-none-match': ifNoneMatch } });
+      expect(again.statusCode, ifNoneMatch).toBe(304);
+      expect(again.body, ifNoneMatch).toBe('');
+      expect(again.headers.etag).toBe(etag);
+      expect(again.headers['cache-control']).toBe(CACHE);
+    }
+    const stale = await ctx.app.inject({ method: 'GET', url: `/v1/events/${id}`, headers: { 'if-none-match': '"not-this-one"' } });
+    expect(stale.statusCode).toBe(200);
+    expect(stale.json()).toEqual(first.json());
+  });
+
+  it('a changed event gets a new tag', async () => {
+    const id = await publishedEvent();
+    const before = (await ctx.app.inject({ method: 'GET', url: `/v1/events/${id}` })).headers.etag;
+    await ctx.app.inject({ method: 'PATCH', url: `/v1/events/${id}`, headers: org, payload: { version: 2, name: 'Renamed' } });
+    const after = await ctx.app.inject({ method: 'GET', url: `/v1/events/${id}`, headers: { 'if-none-match': before as string } });
+    expect(after.statusCode).toBe(200);
+    expect(after.json().name).toBe('Renamed');
+    expect(after.headers.etag).not.toBe(before);
+  });
+
+  it('errors, writes and a business’s own reads carry none of it', async () => {
+    const created = await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: eventInput({ slug: 'a-draft' }) });
+    const draft = (created.json() as { id: string }).id;
+    const answers = [
+      created,
+      await ctx.app.inject({ method: 'GET', url: `/v1/events/${draft}` }),
+      await ctx.app.inject({ method: 'GET', url: '/v1/events?limit=0' }),
+      await ctx.app.inject({ method: 'GET', url: '/v1/events/near?lat=91&lng=0' }),
+      await ctx.app.inject({ method: 'GET', url: '/v1/business/events', headers: org }),
+    ];
+    for (const res of answers) {
+      expect(res.headers['cache-control'], res.body).toBeUndefined();
+      expect(res.headers.etag, res.body).toBeUndefined();
+    }
+  });
+});

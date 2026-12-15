@@ -190,3 +190,39 @@ func TestEventsNearThroughGateway(t *testing.T) {
 		t.Fatalf("bad point: %d %s", resp.StatusCode, body)
 	}
 }
+
+// Cache headers on the public reads (B14, TicketStudio F4 slice c): catalog's Cache-Control and
+// ETag come through the sidecar and the gateway, a request with that tag gets 304 with no body,
+// and a write gets neither.
+func TestPublicReadsAreCacheableThroughGateway(t *testing.T) {
+	base := gatewayURL(t)
+	const cache = "public, max-age=0, s-maxage=60, stale-while-revalidate=300"
+	ev := event("e2e-cache-" + suffix())
+	resp, body := do(t, http.MethodPost, base+"/v1/events", ev, asOrganizer(t))
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create: %d %s", resp.StatusCode, body)
+	}
+	if resp.Header.Get("Cache-Control") != "" || resp.Header.Get("ETag") != "" {
+		t.Fatalf("a write is cacheable: %q %q", resp.Header.Get("Cache-Control"), resp.Header.Get("ETag"))
+	}
+	var created catalogEvent
+	_ = json.Unmarshal(body, &created)
+	if resp, body := do(t, http.MethodPost, base+"/v1/events/"+created.ID+"/publish", nil, asOrganizer(t)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("publish: %d %s", resp.StatusCode, body)
+	}
+
+	for _, path := range []string{"/v1/events?status=published&limit=1", "/v1/events/cities", "/v1/events/near?lat=0&lng=0", "/v1/events/" + created.ID, "/v1/events/slug/" + ev["slug"].(string)} {
+		resp, body := do(t, http.MethodGet, base+path, nil, nil)
+		etag := resp.Header.Get("ETag")
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Cache-Control") != cache || etag == "" {
+			t.Fatalf("%s: %d cache-control %q etag %q %s", path, resp.StatusCode, resp.Header.Get("Cache-Control"), etag, body)
+		}
+		if path != "/v1/events/"+created.ID {
+			continue
+		}
+		again, body := do(t, http.MethodGet, base+path, nil, map[string]string{"If-None-Match": etag})
+		if again.StatusCode != http.StatusNotModified || len(body) != 0 || again.Header.Get("ETag") != etag {
+			t.Fatalf("revalidating %s: %d etag %q body %q, want 304 and no body", path, again.StatusCode, again.Header.Get("ETag"), body)
+		}
+	}
+}

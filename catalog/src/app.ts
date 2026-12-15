@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, type FastifyServerOptions } from 'fastify';
 import { context, propagation } from '@opentelemetry/api';
 import { ZodError } from 'zod';
@@ -44,6 +44,32 @@ export interface App {
 
 const validID = /^[A-Za-z0-9._-]{8,128}$/;
 
+declare module 'fastify' {
+  interface FastifyContextConfig {
+    /** A public read (C12–C14, the public event): cacheable at the edge, with an ETag (B14). */
+    publicRead?: boolean;
+  }
+}
+
+/**
+ * B14 (TicketStudio F4 slice c, decision 7): shared caches keep a public read for 60 s and may
+ * serve it up to 5 minutes stale while they revalidate; browsers always revalidate (max-age=0).
+ */
+export const PUBLIC_READ_CACHE = 'public, max-age=0, s-maxage=60, stale-while-revalidate=300';
+const publicRead = { config: { publicRead: true } };
+
+/** A strong ETag of the body: the same bytes, the same tag. */
+export const etagOf = (body: string | Buffer): string => `"${createHash('sha256').update(body).digest('base64url').slice(0, 27)}"`;
+
+/** `If-None-Match` holds the tag (weakly compared, as RFC 9110 says for GET), or `*`. */
+function matches(ifNoneMatch: string | undefined, etag: string): boolean {
+  if (!ifNoneMatch) return false;
+  return ifNoneMatch.split(',').some((t) => {
+    const tag = t.trim();
+    return tag === '*' || tag.replace(/^W\//, '') === etag;
+  });
+}
+
 function sendError(reply: FastifyReply, req: FastifyRequest, status: number, code: string, message: string, details?: unknown) {
   return reply.status(status).send({ error: { code, message, request_id: req.id, ...(details ? { details } : {}) } });
 }
@@ -62,6 +88,18 @@ export function buildApp(deps: AppDeps): App {
 
   app.addHook('onRequest', async (req, reply) => {
     reply.header('x-request-id', req.id);
+  });
+
+  // B14: a 200 on a public read gets the edge cache's headers and an ETag; a request that already
+  // holds that tag gets 304 with no body. Errors and every other route are left as they are.
+  app.addHook('onSend', async (req, reply, payload) => {
+    if (!req.routeOptions.config.publicRead || reply.statusCode !== 200) return payload;
+    if (typeof payload !== 'string' && !Buffer.isBuffer(payload)) return payload;
+    const etag = etagOf(payload);
+    reply.header('cache-control', PUBLIC_READ_CACHE).header('etag', etag);
+    if (!matches(req.headers['if-none-match'], etag)) return payload;
+    reply.code(304).removeHeader('content-type').removeHeader('content-length');
+    return '';
   });
 
   app.setNotFoundHandler((req, reply) => sendError(reply, req, 404, 'route_not_found', `no route for ${req.url}`));
@@ -135,12 +173,12 @@ export function buildApp(deps: AppDeps): App {
     return deps.repo.patch(req.params.id, EventPatch.parse(req.body), caller);
   });
 
-  app.get('/v1/events', async (req) => deps.repo.list(ListQuery.parse(req.query)));
+  app.get('/v1/events', publicRead, async (req) => deps.repo.list(ListQuery.parse(req.query)));
   // C13: the cities with upcoming published events. Public, like the list; a static route, so
   // Fastify matches it before `/v1/events/:id`.
-  app.get('/v1/events/cities', async () => deps.repo.cities());
+  app.get('/v1/events/cities', publicRead, async () => deps.repo.cities());
   // C14: published events with a pin near a point, nearest first. Public and static too.
-  app.get('/v1/events/near', async (req) => deps.repo.near(NearQuery.parse(req.query)));
+  app.get('/v1/events/near', publicRead, async (req) => deps.repo.near(NearQuery.parse(req.query)));
 
   // C11: the caller's business's events, drafts included, newest first. The sidecar lets only
   // role business through; the business itself comes from X-Business-Id.
@@ -206,14 +244,14 @@ export function buildApp(deps: AppDeps): App {
   if (deps.tick) registerTick(app, deps.tick);
 
   // Public event pages use the slug (TicketStudio's /events/{slug}).
-  app.get<{ Params: { slug: string } }>('/v1/events/slug/:slug', async (req, reply) => {
+  app.get<{ Params: { slug: string } }>('/v1/events/slug/:slug', publicRead, async (req, reply) => {
     const ev = await deps.repo.getBySlug(req.params.slug);
     // Public reads never show a draft (decided 2026-12-09): it is not found until published.
     if (!ev || ev.status === 'draft') return sendError(reply, req, 404, 'not_found', `event ${req.params.slug} not found`);
     return ev;
   });
 
-  app.get<{ Params: { id: string } }>('/v1/events/:id', async (req, reply) => {
+  app.get<{ Params: { id: string } }>('/v1/events/:id', publicRead, async (req, reply) => {
     const ev = await deps.repo.get(req.params.id);
     if (!ev || ev.status === 'draft') return sendError(reply, req, 404, 'not_found', `event ${req.params.id} not found`);
     return ev;
