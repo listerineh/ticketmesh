@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"testing"
 	"time"
@@ -141,22 +142,30 @@ func TestCreateThenReadThroughGateway(t *testing.T) {
 
 func TestListPaginatesThroughGateway(t *testing.T) {
 	base := gatewayURL(t)
-	for range 3 {
-		resp, body := do(t, http.MethodPost, base+"/v1/events", event("e2e-page-"+suffix()), asOrganizer(t))
+	// A city of its own: walking every event on the stack would grow with each load run's
+	// data (hundreds of pages of 2) until the read rate limit answers 429.
+	city := "E2E Pages " + suffix()
+	want := map[string]bool{}
+	for range 5 {
+		ev := event("e2e-page-" + suffix())
+		ev["venue"] = map[string]any{"name": "Teatro Sucre", "city": city}
+		resp, body := do(t, http.MethodPost, base+"/v1/events", ev, asOrganizer(t))
 		if resp.StatusCode != http.StatusCreated {
 			t.Fatalf("seed: %d %s", resp.StatusCode, body)
 		}
 		// The public list shows published events only.
-		var ev catalogEvent
-		_ = json.Unmarshal(body, &ev)
-		if resp, body := do(t, http.MethodPost, base+"/v1/events/"+ev.ID+"/publish", nil, asOrganizer(t)); resp.StatusCode != http.StatusOK {
+		var created catalogEvent
+		_ = json.Unmarshal(body, &created)
+		if resp, body := do(t, http.MethodPost, base+"/v1/events/"+created.ID+"/publish", nil, asOrganizer(t)); resp.StatusCode != http.StatusOK {
 			t.Fatalf("publish: %d %s", resp.StatusCode, body)
 		}
+		want[created.ID] = true
 	}
+	list := base + "/v1/events?limit=2&city=" + url.QueryEscape(city)
 	seen := map[string]bool{}
-	next := base + "/v1/events?limit=2"
-	for pages := 0; next != ""; pages++ {
-		if pages > 1000 {
+	next, pages := list, 0
+	for ; next != ""; pages++ {
+		if pages > 10 {
 			t.Fatal("pagination does not terminate")
 		}
 		resp, body := do(t, http.MethodGet, next, nil, nil)
@@ -176,11 +185,16 @@ func TestListPaginatesThroughGateway(t *testing.T) {
 		}
 		next = ""
 		if page.NextCursor != nil {
-			next = base + "/v1/events?limit=2&cursor=" + *page.NextCursor
+			next = list + "&cursor=" + url.QueryEscape(*page.NextCursor)
 		}
 	}
-	if len(seen) < 3 {
-		t.Fatalf("saw %d events, want at least 3", len(seen))
+	if pages != 3 || len(seen) != len(want) {
+		t.Fatalf("%d pages with %d events, want 3 pages with the %d seeded", pages, len(seen), len(want))
+	}
+	for id := range seen {
+		if !want[id] {
+			t.Fatalf("event %s is not of city %q", id, city)
+		}
 	}
 }
 
