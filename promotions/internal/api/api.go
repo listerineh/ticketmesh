@@ -3,6 +3,11 @@
 // opened, at POST /v1/referrals/{code}/visits. The auth sidecar in front
 // verifies the token and the business role for C16 and sets X-User-Id and
 // X-Business-Id; handlers trust only those headers. C17 is public.
+//
+// Two internal routes serve orders (C18, phase 15 slice c): what a code gives
+// an order (…/quote, read-only) and the order's redemption (…/redemptions),
+// which reserves its tickets against the code's cap. The gateway routes
+// neither; the sidecar lets only service tokens in.
 package api
 
 import (
@@ -29,6 +34,8 @@ type Store interface {
 	Update(ctx context.Context, businessID, eventID, code string, p store.Patch, now time.Time) (store.Referral, error)
 	List(ctx context.Context, businessID, eventID string, limit int, after *store.Cursor) ([]store.Referral, bool, error)
 	Visit(ctx context.Context, code, visitorHash string, now time.Time) (store.Visit, error)
+	Quote(ctx context.Context, code, eventID string, tickets int) (store.Terms, error)
+	Redeem(ctx context.Context, orderID, code, eventID string, tickets int, now time.Time) (store.Terms, error)
 }
 
 // Config of the API.
@@ -64,6 +71,8 @@ func New(s Store, cfg Config) http.Handler {
 	mux.HandleFunc("POST /v1/business/events/{id}/referrals", a.create)
 	mux.HandleFunc("PATCH /v1/business/events/{id}/referrals/{code}", a.update)
 	mux.HandleFunc("POST /v1/referrals/{code}/visits", a.visit)
+	mux.HandleFunc("POST /internal/referrals/{code}/quote", a.terms(false))
+	mux.HandleFunc("POST /internal/referrals/{code}/redemptions", a.terms(true))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -98,19 +107,25 @@ type discountJSON struct {
 	Percent     *int   `json:"percent,omitempty"`
 }
 
+func discountToJSON(d *store.Discount) *discountJSON {
+	if d == nil {
+		return nil
+	}
+	out := &discountJSON{Kind: d.Kind}
+	if d.Kind == "fixed" {
+		out.AmountCents = &d.AmountCents
+	} else {
+		out.Percent = &d.Percent
+	}
+	return out
+}
+
 func toJSON(r store.Referral) referralJSON {
 	out := referralJSON{
 		Code: r.Code, EventID: r.EventID, Label: r.Label, MaxTickets: r.MaxTickets,
 		Active: r.Active, Used: r.Used, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
 	}
-	if d := r.Discount; d != nil {
-		out.Discount = &discountJSON{Kind: d.Kind}
-		if d.Kind == "fixed" {
-			out.Discount.AmountCents = &d.AmountCents
-		} else {
-			out.Discount.Percent = &d.Percent
-		}
-	}
+	out.Discount = discountToJSON(r.Discount)
 	return out
 }
 
@@ -352,4 +367,53 @@ func (a *api) visit(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, visitJSON{
 		Code: v.Code, Label: v.Label, Active: v.Active, EventID: v.EventID, EventSlug: v.EventSlug, Counted: v.Counted,
 	})
+}
+
+// termsJSON is what a code gives an order (internal, C18): its discount, or
+// null when it gives none or the cap cannot take the order's tickets.
+type termsJSON struct {
+	Code       string        `json:"code"`
+	Label      string        `json:"label"`
+	Discount   *discountJSON `json:"discount"`
+	CapReached bool          `json:"capReached"`
+}
+
+// terms serves POST /internal/referrals/{code}/quote (redeem false: read
+// only) and …/redemptions (redeem true: reserves the order's tickets). A code
+// that is unknown, off or another event's is 404, which orders ignores.
+func (a *api) terms(redeem bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		code := strings.ToUpper(r.PathValue("code"))
+		if !codeRe.MatchString(code) {
+			notFound(w, r, "referral "+r.PathValue("code")+" not found")
+			return
+		}
+		f, ok := body(w, r)
+		if !ok {
+			return
+		}
+		in, details := readTerms(f, redeem)
+		if len(details) > 0 {
+			httpx.WriteValidation(w, r, details)
+			return
+		}
+		var t store.Terms
+		var err error
+		if redeem {
+			t, err = a.s.Redeem(r.Context(), in.OrderID, code, in.EventID, in.Tickets, a.cfg.Now())
+		} else {
+			t, err = a.s.Quote(r.Context(), code, in.EventID, in.Tickets)
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			notFound(w, r, "referral "+code+" does not apply")
+			return
+		}
+		if err != nil {
+			a.internal(w, r, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, termsJSON{
+			Code: t.Code, Label: t.Label, Discount: discountToJSON(t.Discount), CapReached: t.CapReached,
+		})
+	}
 }

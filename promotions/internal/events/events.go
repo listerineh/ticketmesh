@@ -5,6 +5,9 @@
 // checks the envelope and the three fields it uses, and ignores the seat map, the limits
 // and anything a later version adds, so a change there cannot stop codes.
 // inventory, which materialises the seat map, is the strict consumer.
+//
+// From slice c it also reads orders.order.cancelled and orders.order.expired,
+// for the order's id only, the same tolerant way.
 package events
 
 import (
@@ -76,4 +79,44 @@ func DecodeEventPublished(body []byte) (Published, error) {
 		p.BusinessID = *b
 	}
 	return p, nil
+}
+
+const (
+	OrderCancelledSubject = "orders.order.cancelled"
+	OrderExpiredSubject   = "orders.order.expired"
+)
+
+// OrderEnded is what promotions keeps from an order that ended unpaid.
+type OrderEnded struct {
+	MessageID string
+	OrderID   string
+}
+
+type orderEnvelope struct {
+	SpecVersion string `json:"specversion"`
+	ID          string `json:"id"`
+	Type        string `json:"type"`
+	Source      string `json:"source"`
+	Subject     string `json:"subject"`
+	Data        struct {
+		OrderID string `json:"orderId"`
+	} `json:"data"`
+}
+
+// DecodeOrderEnded reads orders.order.cancelled or orders.order.expired, v1.
+// Every error wraps ErrInvalid.
+func DecodeOrderEnded(body []byte) (OrderEnded, error) {
+	var e orderEnvelope
+	if err := json.Unmarshal(body, &e); err != nil {
+		return OrderEnded{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	o := OrderEnded{MessageID: e.ID, OrderID: e.Data.OrderID}
+	switch {
+	case e.SpecVersion != "1.0" || e.Source != "/orders" ||
+		(e.Type != "ticketmesh."+OrderCancelledSubject+".v1" && e.Type != "ticketmesh."+OrderExpiredSubject+".v1"):
+		return o, fmt.Errorf("%w: unexpected envelope %s %s %s", ErrInvalid, e.SpecVersion, e.Type, e.Source)
+	case !uuidRe.MatchString(e.ID) || !uuidRe.MatchString(e.Data.OrderID) || e.Subject != e.Data.OrderID:
+		return o, fmt.Errorf("%w: bad ids", ErrInvalid)
+	}
+	return o, nil
 }

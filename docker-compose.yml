@@ -509,7 +509,7 @@ services:
       SIDECAR_AUDIENCE: ticketmesh
       # C16: a business's codes, members only (ADR 0013). C17: a referral link
       # opened, public (TicketStudio's BFF calls it from /r/{code}).
-      SIDECAR_POLICY: "GET /v1/business=role:business;POST /v1/business=role:business;PATCH /v1/business=role:business;POST /v1/referrals=public"
+      SIDECAR_POLICY: "GET /v1/business=role:business;POST /v1/business=role:business;PATCH /v1/business=role:business;POST /v1/referrals=public;POST /internal/referrals=role:service"
       SIDECAR_DRAIN_DELAY: 1s
     depends_on:
       # restart: recreated with promotions, as inventory's sidecar is (ADR 0012).

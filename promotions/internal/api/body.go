@@ -210,3 +210,39 @@ func readVisit(f fields) (string, []httpx.Detail) {
 	}
 	return hash, c.details
 }
+
+// termsInput is the body of the internal quote and redemption routes (C18).
+type termsInput struct {
+	OrderID string
+	EventID string
+	Tickets int
+}
+
+// readTerms reads {eventId, tickets} and, for a redemption, {orderId}. An
+// order holds 1 to 100 tickets, as the redemptions table allows.
+func readTerms(f fields, redeem bool) (termsInput, []httpx.Detail) {
+	var c checker
+	var in termsInput
+	allowed := []string{"eventId", "tickets"}
+	if redeem {
+		allowed = append(allowed, "orderId")
+	}
+	c.unknown("", f, allowed...)
+	id := func(name string, out *string) {
+		if raw, ok := f[name]; !ok {
+			c.fail(name, "required")
+		} else if json.Unmarshal(raw, out) != nil || !uuidRe.MatchString(*out) {
+			c.fail(name, "a UUID")
+		}
+	}
+	id("eventId", &in.EventID)
+	if redeem {
+		id("orderId", &in.OrderID)
+	}
+	if raw, ok := f["tickets"]; !ok {
+		c.fail("tickets", "required")
+	} else if json.Unmarshal(raw, &in.Tickets) != nil || in.Tickets < 1 || in.Tickets > 100 {
+		c.fail("tickets", "a whole number from 1 to 100")
+	}
+	return in, c.details
+}

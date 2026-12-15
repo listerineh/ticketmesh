@@ -99,3 +99,36 @@ func TestASlugThatIsNotAnAddressIsRefused(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodesTheOrdersThatEndUnpaid(t *testing.T) {
+	for _, name := range []string{"orders.order.cancelled.v1.json", "orders.order.expired.v1.json"} {
+		m := example(t, name)
+		o, err := DecodeOrderEnded(encode(t, m))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		data := m["data"].(map[string]any)
+		if o.OrderID != data["orderId"] || o.MessageID != m["id"] {
+			t.Fatalf("%s: %+v", name, o)
+		}
+	}
+}
+
+func TestRefusesAnOrderMessageItCannotTrust(t *testing.T) {
+	for name, change := range map[string]func(m map[string]any){
+		"a paid order":       func(m map[string]any) { m["type"] = "ticketmesh.orders.order.paid.v1" },
+		"another source":     func(m map[string]any) { m["source"] = "/payments" },
+		"subject not the id": func(m map[string]any) { m["subject"] = "7c9e6679-7425-40de-944b-e07fc1f90ae8" },
+		"an order id not a uuid": func(m map[string]any) {
+			m["data"].(map[string]any)["orderId"] = "x"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := example(t, "orders.order.cancelled.v1.json")
+			change(m)
+			if _, err := DecodeOrderEnded(encode(t, m)); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("err = %v, want ErrInvalid", err)
+			}
+		})
+	}
+}

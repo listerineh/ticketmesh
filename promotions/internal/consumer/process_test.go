@@ -67,3 +67,37 @@ func TestAStoreFailureIsRetriedAndABadMessageIsPoison(t *testing.T) {
 		t.Fatalf("bad message: %+v", res)
 	}
 }
+
+type fakeReleaser struct {
+	released []string
+	err      error
+}
+
+func (f *fakeReleaser) Release(_ context.Context, orderID string) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.released = append(f.released, orderID)
+	return nil
+}
+
+func TestAnOrderThatEndsUnpaidReleasesItsTickets(t *testing.T) {
+	for _, name := range []string{"orders.order.cancelled.v1.json", "orders.order.expired.v1.json"} {
+		s := &fakeReleaser{}
+		res := OrderProcessor{Store: s}.Process(context.Background(), example(t, name))
+		if res.Outcome != Ack || len(s.released) != 1 {
+			t.Fatalf("%s: %+v, released %v", name, res, s.released)
+		}
+	}
+}
+
+func TestAReleaseFailureIsRetriedAndABadOrderMessageIsPoison(t *testing.T) {
+	body := example(t, "orders.order.cancelled.v1.json")
+	if res := (OrderProcessor{Store: &fakeReleaser{err: errors.New("down")}}).Process(context.Background(), body); res.Outcome != Retry {
+		t.Fatalf("store down: %+v", res)
+	}
+	paid := []byte(strings.Replace(string(body), "order.cancelled.v1", "order.paid.v1", 1))
+	if res := (OrderProcessor{Store: &fakeReleaser{}}).Process(context.Background(), paid); res.Outcome != Poison {
+		t.Fatalf("paid: %+v", res)
+	}
+}

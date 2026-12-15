@@ -3,8 +3,10 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,7 +27,7 @@ func testStore(t *testing.T) (*Store, *pgxpool.Pool) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS referral_visits, referrals, published_events, schema_migrations`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS referral_redemptions, referral_visits, referrals, published_events, schema_migrations`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Migrate(ctx, pool); err != nil {
@@ -269,5 +271,149 @@ func TestAVisitToAnUnknownCodeOrAnEventWithoutASlugIsNotFound(t *testing.T) {
 	}
 	if _, _, err := s.List(ctx, biz2, ev2, 10, nil); err != nil {
 		t.Fatalf("the owner changed: %v", err)
+	}
+}
+
+func order(n int) string { return fmt.Sprintf("f0000000-0000-4000-8000-%012d", n) }
+
+// A code on ev1 with a cap of max discounted tickets (nil: no cap).
+func capped(t *testing.T, s *Store, code string, max *int) {
+	t.Helper()
+	ctx := context.Background()
+	_ = s.RecordPublished(ctx, ev1, biz1, slug1)
+	r := referral(code, ev1)
+	r.MaxTickets = max
+	if _, err := s.Create(ctx, biz1, r, t0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestARedemptionReservesAgainstTheCapAllOrNothing(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	three := 3
+	capped(t, s, "RADIO-K7Q", &three)
+
+	q, err := s.Quote(ctx, "RADIO-K7Q", ev1, 2)
+	if err != nil || q.Discount == nil || q.CapReached || q.Label != "Radio Cuenca" {
+		t.Fatalf("quote %+v %v", q, err)
+	}
+	if n, _ := s.Redeemed(ctx, "RADIO-K7Q"); n != 0 {
+		t.Fatalf("a quote reserved %d", n)
+	}
+	r, err := s.Redeem(ctx, order(1), "RADIO-K7Q", ev1, 2, t0)
+	if err != nil || r.Discount == nil || r.Discount.Percent != 20 {
+		t.Fatalf("redeem %+v %v", r, err)
+	}
+	// 2 of 3 reserved: an order of 2 does not fit, so it gets nothing.
+	r, err = s.Redeem(ctx, order(2), "RADIO-K7Q", ev1, 2, t0)
+	if err != nil || r.Discount != nil || !r.CapReached {
+		t.Fatalf("over the cap %+v %v", r, err)
+	}
+	// An order of 1 still fits.
+	if r, _ := s.Redeem(ctx, order(3), "RADIO-K7Q", ev1, 1, t0); r.Discount == nil {
+		t.Fatalf("the last ticket: %+v", r)
+	}
+	if n, _ := s.Redeemed(ctx, "RADIO-K7Q"); n != 3 {
+		t.Fatalf("reserved %d, want 3", n)
+	}
+	// The first reservation froze the discount.
+	if _, err := s.Update(ctx, biz1, ev1, "RADIO-K7Q", Patch{Discount: Opt[*Discount]{Set: true}}, t0); !errors.Is(err, ErrUsed) {
+		t.Fatalf("discount change after an order: %v", err)
+	}
+}
+
+func TestARedemptionIsOncePerOrderAndReleasesOnce(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	two := 2
+	capped(t, s, "RADIO-K7Q", &two)
+	if _, err := s.Redeem(ctx, order(1), "RADIO-K7Q", ev1, 2, t0); err != nil {
+		t.Fatal(err)
+	}
+	// The code is turned off; the order's retry still gets what it reserved.
+	if _, err := s.pool.Exec(ctx, `UPDATE referrals SET active = false`); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Redeem(ctx, order(1), "RADIO-K7Q", ev1, 2, t0)
+	if err != nil || r.Discount == nil {
+		t.Fatalf("repeat %+v %v", r, err)
+	}
+	if n, _ := s.Redeemed(ctx, "RADIO-K7Q"); n != 2 {
+		t.Fatalf("reserved %d after a repeat, want 2", n)
+	}
+	for range 2 {
+		if err := s.Release(ctx, order(1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, _ := s.Redeemed(ctx, "RADIO-K7Q"); n != 0 {
+		t.Fatalf("reserved %d after release, want 0", n)
+	}
+	// Off now, so a new order ignores it.
+	if _, err := s.Redeem(ctx, order(2), "RADIO-K7Q", ev1, 1, t0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("an off code: %v", err)
+	}
+}
+
+func TestACodeThatDoesNotApplyIsNotFound(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	capped(t, s, "RADIO-K7Q", nil)
+	if _, err := s.Quote(ctx, "NOPE-123", ev1, 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown: %v", err)
+	}
+	if _, err := s.Quote(ctx, "RADIO-K7Q", ev2, 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("another event: %v", err)
+	}
+	// No cap: any number fits.
+	if r, err := s.Redeem(ctx, order(1), "RADIO-K7Q", ev1, 100, t0); err != nil || r.Discount == nil {
+		t.Fatalf("no cap: %+v %v", r, err)
+	}
+}
+
+func TestACodeWithoutDiscountReservesNothing(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	_ = s.RecordPublished(ctx, ev1, biz1, slug1)
+	plain := Referral{Code: "INSTAGRAM", EventID: ev1, Label: "Instagram"}
+	if _, err := s.Create(ctx, biz1, plain, t0); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Redeem(ctx, order(1), "INSTAGRAM", ev1, 2, t0)
+	if err != nil || r.Discount != nil || r.CapReached || r.Label != "Instagram" {
+		t.Fatalf("plain %+v %v", r, err)
+	}
+	if n, _ := s.Redeemed(ctx, "INSTAGRAM"); n != 0 {
+		t.Fatalf("reserved %d", n)
+	}
+}
+
+// Ten orders race for a cap of 3 tickets, one each: exactly three win.
+func TestOrdersRacingForTheLastTicketsNeverPassTheCap(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	three := 3
+	capped(t, s, "RADIO-K7Q", &three)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	won := 0
+	for i := range 10 {
+		wg.Go(func() {
+			r, err := s.Redeem(ctx, order(i+1), "RADIO-K7Q", ev1, 1, t0)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if r.Discount != nil {
+				mu.Lock()
+				won++
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	if n, _ := s.Redeemed(ctx, "RADIO-K7Q"); won != 3 || n != 3 {
+		t.Fatalf("won %d, reserved %d, want 3 and 3", won, n)
 	}
 }

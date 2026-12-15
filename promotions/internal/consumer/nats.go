@@ -22,6 +22,7 @@ import (
 
 const (
 	CatalogStream = "CATALOG" // owned by the catalog (producer)
+	OrdersStream  = "ORDERS"  // owned by orders (producer)
 	DLQStream     = "DLQ"     // owned by consumers
 	// Durable is v2 since phase 15 slice (b): a new durable reads CATALOG from
 	// its start (DeliverAll), so events recorded before slugs were kept get
@@ -29,17 +30,48 @@ const (
 	Durable = "promotions-v2"
 	// formerDurable is v1's, deleted at start so it does not linger unread.
 	formerDurable = "promotions"
+	// OrdersDurable reads the orders that end without being paid (slice c),
+	// from new messages only: no reservation exists before slice c.
+	OrdersDurable = "promotions-orders"
 	MaxDeliver    = 5
 )
+
+// Source is one durable on one stream: what a Runner reads.
+type Source struct {
+	Stream   string
+	Durable  string
+	Subjects []string
+	Deliver  jetstream.DeliverPolicy
+	// Former is a durable this one replaced, deleted at start ("" for none).
+	Former string
+}
+
+// CatalogSource is catalog.event.published, from the stream's start.
+var CatalogSource = Source{
+	Stream: CatalogStream, Durable: Durable, Former: formerDurable,
+	Subjects: []string{events.EventPublishedSubject}, Deliver: jetstream.DeliverAllPolicy,
+}
+
+// OrdersSource is the orders that release their reserved tickets.
+var OrdersSource = Source{
+	Stream: OrdersStream, Durable: OrdersDurable,
+	Subjects: []string{events.OrderCancelledSubject, events.OrderExpiredSubject}, Deliver: jetstream.DeliverNewPolicy,
+}
+
+// Handler processes one message's bytes.
+type Handler interface {
+	Process(ctx context.Context, body []byte) Result
+}
 
 // Backoff between redeliveries after a transient failure. The fifth failed
 // attempt goes to the dead-letter subject.
 var Backoff = []time.Duration{time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second}
 
-// Runner connects Processor to a JetStream durable pull consumer.
+// Runner connects a Handler to a JetStream durable pull consumer.
 type Runner struct {
 	JS        jetstream.JetStream
-	Processor Processor
+	Source    Source
+	Processor Handler
 	Logger    *slog.Logger
 
 	running  atomic.Bool
@@ -51,8 +83,9 @@ func (r *Runner) Running() bool { return r.running.Load() }
 
 // Run blocks until ctx ends, then drains in-flight messages and returns.
 func (r *Runner) Run(ctx context.Context) error {
+	src := r.Source
 	r.messages, _ = otel.Meter("promotions-consumer").Int64Counter("promotions.messages",
-		metric.WithDescription("catalog messages handled, by outcome"))
+		metric.WithDescription("messages handled, by stream and outcome"))
 
 	if _, err := r.JS.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
 		Name: DLQStream, Subjects: []string{"dlq.>"}, Storage: jetstream.FileStorage, MaxAge: 14 * 24 * time.Hour,
@@ -60,12 +93,12 @@ func (r *Runner) Run(ctx context.Context) error {
 		return fmt.Errorf("dlq stream: %w", err)
 	}
 
-	// The producer creates CATALOG; wait for it instead of racing it.
+	// The producer creates the stream; wait for it instead of racing it.
 	for {
-		if _, err := r.JS.Stream(ctx, CatalogStream); err == nil {
+		if _, err := r.JS.Stream(ctx, src.Stream); err == nil {
 			break
 		} else if !errors.Is(err, jetstream.ErrStreamNotFound) {
-			r.Logger.Warn("waiting for stream", "stream", CatalogStream, "err", err)
+			r.Logger.Warn("waiting for stream", "stream", src.Stream, "err", err)
 		}
 		select {
 		case <-ctx.Done():
@@ -74,18 +107,20 @@ func (r *Runner) Run(ctx context.Context) error {
 		}
 	}
 
-	if err := r.JS.DeleteConsumer(ctx, CatalogStream, formerDurable); err != nil && !errors.Is(err, jetstream.ErrConsumerNotFound) {
-		r.Logger.Warn("former consumer not deleted", "durable", formerDurable, "err", err)
+	if src.Former != "" {
+		if err := r.JS.DeleteConsumer(ctx, src.Stream, src.Former); err != nil && !errors.Is(err, jetstream.ErrConsumerNotFound) {
+			r.Logger.Warn("former consumer not deleted", "durable", src.Former, "err", err)
+		}
 	}
 
-	cons, err := r.JS.CreateOrUpdateConsumer(ctx, CatalogStream, jetstream.ConsumerConfig{
-		Durable:       Durable,
-		FilterSubject: events.EventPublishedSubject,
-		AckPolicy:     jetstream.AckExplicitPolicy,
-		AckWait:       30 * time.Second,
-		MaxDeliver:    MaxDeliver,
-		MaxAckPending: 64,
-		DeliverPolicy: jetstream.DeliverAllPolicy,
+	cons, err := r.JS.CreateOrUpdateConsumer(ctx, src.Stream, jetstream.ConsumerConfig{
+		Durable:        src.Durable,
+		FilterSubjects: src.Subjects,
+		AckPolicy:      jetstream.AckExplicitPolicy,
+		AckWait:        30 * time.Second,
+		MaxDeliver:     MaxDeliver,
+		MaxAckPending:  64,
+		DeliverPolicy:  src.Deliver,
 	})
 	if err != nil {
 		return fmt.Errorf("consumer: %w", err)
@@ -96,7 +131,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		return fmt.Errorf("consume: %w", err)
 	}
 	r.running.Store(true)
-	r.Logger.Info("consuming", "stream", CatalogStream, "durable", Durable, "subject", events.EventPublishedSubject)
+	r.Logger.Info("consuming", "stream", src.Stream, "durable", src.Durable, "subjects", src.Subjects)
 
 	<-ctx.Done()
 	r.running.Store(false)
@@ -135,7 +170,7 @@ func (r *Runner) handle(parent context.Context, msg jetstream.Msg) {
 		outcome = Poison // retries exhausted
 	}
 	if r.messages != nil {
-		r.messages.Add(ctx, 1, metric.WithAttributes(attribute.String("outcome", outcome.String()), attribute.Bool("duplicate", res.Duplicate)))
+		r.messages.Add(ctx, 1, metric.WithAttributes(attribute.String("stream", r.Source.Stream), attribute.String("outcome", outcome.String()), attribute.Bool("duplicate", res.Duplicate)))
 	}
 
 	switch outcome {
@@ -143,7 +178,7 @@ func (r *Runner) handle(parent context.Context, msg jetstream.Msg) {
 		if res.Duplicate {
 			log.InfoContext(ctx, "duplicate delivery ignored")
 		} else {
-			log.InfoContext(ctx, "event recorded")
+			log.InfoContext(ctx, "message handled")
 		}
 		_ = msg.Ack()
 	case Retry:
@@ -173,7 +208,7 @@ func (r *Runner) deadLetter(ctx context.Context, msg jetstream.Msg, res Result) 
 	h.Set("Ticketmesh-Error", truncate(fmt.Sprint(res.Err), 512))
 	h.Set("Ticketmesh-Original-Subject", msg.Subject())
 	h.Del(nats.MsgIdHdr)
-	_, err := r.JS.PublishMsg(ctx, &nats.Msg{Subject: "dlq." + Durable + "." + msg.Subject(), Data: msg.Data(), Header: h})
+	_, err := r.JS.PublishMsg(ctx, &nats.Msg{Subject: "dlq." + r.Source.Durable + "." + msg.Subject(), Data: msg.Data(), Header: h})
 	return err
 }
 

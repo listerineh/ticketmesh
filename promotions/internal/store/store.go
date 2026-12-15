@@ -353,3 +353,133 @@ func (s *Store) Visits(ctx context.Context, code string) (int, error) {
 	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM referral_visits WHERE code = $1`, code).Scan(&n)
 	return n, err
 }
+
+// Terms is what a code gives an order (C18, phase 15 slice c).
+type Terms struct {
+	Code  string
+	Label string
+	// Discount is nil when the code gives none, or when CapReached.
+	Discount *Discount
+	// CapReached: the order's tickets do not all fit under what is left of
+	// the code's cap, so it gets no discount (all or nothing, decision 4).
+	CapReached bool
+}
+
+// termsFor applies the cap to a code's discount for an order of tickets,
+// given the tickets already reserved on the code.
+func termsFor(r Referral, reserved, tickets int) Terms {
+	t := Terms{Code: r.Code, Label: r.Label, Discount: r.Discount}
+	if r.Discount != nil && r.MaxTickets != nil && reserved+tickets > *r.MaxTickets {
+		t.Discount, t.CapReached = nil, true
+	}
+	return t
+}
+
+// usable reads a code for an order on eventID: ErrNotFound when it is
+// unknown, off, or another event's, so the order ignores it.
+func usable(ctx context.Context, q pgx.Tx, code, eventID string, lock bool) (Referral, error) {
+	sql := `SELECT ` + columns + ` FROM referrals WHERE code = $1`
+	if lock {
+		sql += ` FOR UPDATE`
+	}
+	r, err := scan(q.QueryRow(ctx, sql, code))
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (!r.Active || r.EventID != eventID)) {
+		return Referral{}, ErrNotFound
+	}
+	return r, err
+}
+
+func reservedOn(ctx context.Context, q pgx.Tx, code string) (int, error) {
+	var n int
+	err := q.QueryRow(ctx, `SELECT coalesce(sum(tickets), 0) FROM referral_redemptions WHERE code = $1`, code).Scan(&n)
+	return n, err
+}
+
+// Quote is what code would give an order of tickets on eventID now,
+// reserving nothing. ErrNotFound when the code does not apply.
+func (s *Store) Quote(ctx context.Context, code, eventID string, tickets int) (Terms, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return Terms{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	r, err := usable(ctx, tx, code, eventID, false)
+	if err != nil {
+		return Terms{}, err
+	}
+	reserved, err := reservedOn(ctx, tx, code)
+	if err != nil {
+		return Terms{}, err
+	}
+	return termsFor(r, reserved, tickets), nil
+}
+
+// Redeem reserves an order's tickets against code's cap and returns what the
+// code gives it, once per order: a repeat answers what the first reserved,
+// even if the code was turned off since. The code's row is locked, so two
+// orders racing for the last discounted tickets cannot both get them. A code
+// with no discount reserves nothing; one whose cap cannot take the order
+// answers CapReached and reserves nothing. The first reservation marks the
+// code used, which freezes its discount (C16).
+func (s *Store) Redeem(ctx context.Context, orderID, code, eventID string, tickets int, now time.Time) (Terms, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Terms{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var before int
+	err = tx.QueryRow(ctx, `SELECT tickets FROM referral_redemptions WHERE order_id = $1 AND code = $2`, orderID, code).Scan(&before)
+	if err == nil {
+		r, err := scan(tx.QueryRow(ctx, `SELECT `+columns+` FROM referrals WHERE code = $1`, code))
+		if err != nil {
+			return Terms{}, err
+		}
+		return Terms{Code: r.Code, Label: r.Label, Discount: r.Discount}, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return Terms{}, err
+	}
+
+	r, err := usable(ctx, tx, code, eventID, true)
+	if err != nil {
+		return Terms{}, err
+	}
+	reserved, err := reservedOn(ctx, tx, code)
+	if err != nil {
+		return Terms{}, err
+	}
+	t := termsFor(r, reserved, tickets)
+	if t.Discount == nil {
+		return t, nil
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO referral_redemptions (order_id, code, tickets, created_at) VALUES ($1, $2, $3, $4)`,
+		orderID, code, tickets, now); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			// The order reserved on another code: one code per order.
+			return Terms{}, ErrNotFound
+		}
+		return Terms{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE referrals SET used = true WHERE code = $1 AND NOT used`, code); err != nil {
+		return Terms{}, err
+	}
+	return t, tx.Commit(ctx)
+}
+
+// Release gives an order's reserved tickets back to its code's cap, when the
+// order is cancelled or expires. Releasing twice, or an order that reserved
+// nothing, is harmless.
+func (s *Store) Release(ctx context.Context, orderID string) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM referral_redemptions WHERE order_id = $1`, orderID)
+	return err
+}
+
+// Redeemed counts the tickets reserved on a code (tests and slice d read this).
+func (s *Store) Redeemed(ctx context.Context, code string) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT coalesce(sum(tickets), 0) FROM referral_redemptions WHERE code = $1`, code).Scan(&n)
+	return n, err
+}

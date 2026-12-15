@@ -33,6 +33,15 @@ type fakeStore struct {
 	// visit is what Visit answers; visited is the code and hash it was asked.
 	visit   store.Visit
 	visited [2]string
+	// terms is what Quote and Redeem answer; asked is what they were asked.
+	terms store.Terms
+	asked termsAsked
+}
+
+type termsAsked struct {
+	redeem               bool
+	orderID, code, event string
+	tickets              int
 }
 
 func (f *fakeStore) Ping(context.Context) error { return nil }
@@ -62,6 +71,16 @@ func (f *fakeStore) List(_ context.Context, b, _ string, limit int, after *store
 func (f *fakeStore) Visit(_ context.Context, code, hash string, _ time.Time) (store.Visit, error) {
 	f.visited = [2]string{code, hash}
 	return f.visit, f.err
+}
+
+func (f *fakeStore) Quote(_ context.Context, code, event string, tickets int) (store.Terms, error) {
+	f.asked = termsAsked{code: code, event: event, tickets: tickets}
+	return f.terms, f.err
+}
+
+func (f *fakeStore) Redeem(_ context.Context, orderID, code, event string, tickets int, _ time.Time) (store.Terms, error) {
+	f.asked = termsAsked{redeem: true, orderID: orderID, code: code, event: event, tickets: tickets}
+	return f.terms, f.err
 }
 
 func serve(t *testing.T, s *fakeStore, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
@@ -322,6 +341,76 @@ func TestAVisitErrors(t *testing.T) {
 		{"no hash", "/v1/referrals/RADIO-K7Q/visits", `{}`, nil, 400, "validation_failed"},
 		{"an extra field", "/v1/referrals/RADIO-K7Q/visits", `{"visitorHash":"` + strings.Repeat("a", 64) + `","ip":"x"}`, nil, 400, "validation_failed"},
 		{"the store fails", "/v1/referrals/RADIO-K7Q/visits", hash, errors.New("down"), 500, "internal"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rec := serve(t, &fakeStore{err: c.err}, "POST", c.path, c.body, map[string]string{})
+			if rec.Code != c.status || errCode(t, rec) != c.code {
+				t.Fatalf("status %d %s, want %d %s", rec.Code, rec.Body, c.status, c.code)
+			}
+		})
+	}
+}
+
+const orderID = "f0000000-0000-4000-8000-000000000001"
+
+func TestTermsAnswerTheDiscountForAnOrder(t *testing.T) {
+	twenty := &store.Discount{Kind: "percent", Percent: 20}
+	for _, c := range []struct {
+		name, path, body string
+		want             termsAsked
+	}{
+		{"a quote reserves nothing", "/internal/referrals/radio-k7q/quote",
+			`{"eventId":"` + eventID + `","tickets":2}`,
+			termsAsked{code: "RADIO-K7Q", event: eventID, tickets: 2}},
+		{"a redemption names its order", "/internal/referrals/RADIO-K7Q/redemptions",
+			`{"orderId":"` + orderID + `","eventId":"` + eventID + `","tickets":2}`,
+			termsAsked{redeem: true, orderID: orderID, code: "RADIO-K7Q", event: eventID, tickets: 2}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := &fakeStore{terms: store.Terms{Code: "RADIO-K7Q", Label: "Radio Cuenca", Discount: twenty}}
+			rec := serve(t, s, "POST", c.path, c.body, map[string]string{})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", rec.Code, rec.Body)
+			}
+			if s.asked != c.want {
+				t.Fatalf("asked %+v, want %+v", s.asked, c.want)
+			}
+			got := decode(t, rec)
+			d, _ := got["discount"].(map[string]any)
+			if got["code"] != "RADIO-K7Q" || got["label"] != "Radio Cuenca" || got["capReached"] != false ||
+				d["kind"] != "percent" || d["percent"] != float64(20) {
+				t.Fatalf("got %v", got)
+			}
+		})
+	}
+}
+
+func TestTermsWhenTheCapIsReachedAnswerNoDiscount(t *testing.T) {
+	s := &fakeStore{terms: store.Terms{Code: "RADIO-K7Q", Label: "Radio Cuenca", CapReached: true}}
+	rec := serve(t, s, "POST", "/internal/referrals/RADIO-K7Q/quote", `{"eventId":"`+eventID+`","tickets":3}`, map[string]string{})
+	got := decode(t, rec)
+	if rec.Code != http.StatusOK || got["discount"] != nil || got["capReached"] != true {
+		t.Fatalf("status %d, got %v", rec.Code, got)
+	}
+}
+
+func TestTermsErrors(t *testing.T) {
+	quote := `{"eventId":"` + eventID + `","tickets":2}`
+	redeem := `{"orderId":"` + orderID + `","eventId":"` + eventID + `","tickets":2}`
+	for _, c := range []struct {
+		name, path, body string
+		err              error
+		status           int
+		code             string
+	}{
+		{"a code that does not apply", "/internal/referrals/NOPE-123/quote", quote, store.ErrNotFound, 404, "not_found"},
+		{"not a code", "/internal/referrals/a!/redemptions", redeem, nil, 404, "not_found"},
+		{"a redemption without its order", "/internal/referrals/RADIO-K7Q/redemptions", quote, nil, 400, "validation_failed"},
+		{"a quote with an order", "/internal/referrals/RADIO-K7Q/quote", redeem, nil, 400, "validation_failed"},
+		{"no tickets", "/internal/referrals/RADIO-K7Q/quote", `{"eventId":"` + eventID + `","tickets":0}`, nil, 400, "validation_failed"},
+		{"too many tickets", "/internal/referrals/RADIO-K7Q/quote", `{"eventId":"` + eventID + `","tickets":101}`, nil, 400, "validation_failed"},
+		{"not an event id", "/internal/referrals/RADIO-K7Q/quote", `{"eventId":"x","tickets":2}`, nil, 400, "validation_failed"},
+		{"the store fails", "/internal/referrals/RADIO-K7Q/redemptions", redeem, errors.New("down"), 500, "internal"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			rec := serve(t, &fakeStore{err: c.err}, "POST", c.path, c.body, map[string]string{})

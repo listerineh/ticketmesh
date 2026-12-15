@@ -89,12 +89,13 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	runner := &consumer.Runner{JS: js, Processor: consumer.Processor{Store: st}, Logger: logger}
+	catalog := &consumer.Runner{JS: js, Source: consumer.CatalogSource, Processor: consumer.Processor{Store: st}, Logger: logger}
+	orders := &consumer.Runner{JS: js, Source: consumer.OrdersSource, Processor: consumer.OrderProcessor{Store: st}, Logger: logger}
 
 	lc := &httpx.Lifecycle{}
 	handler := otelhttp.NewHandler(api.New(st, api.Config{
 		Lifecycle: lc,
-		Consuming: func() bool { return runner.Running() && nc.IsConnected() },
+		Consuming: func() bool { return catalog.Running() && orders.Running() && nc.IsConnected() },
 		Logger:    logger,
 	}), "promotions",
 		otelhttp.WithFilter(func(r *http.Request) bool { return r.URL.Path != "/healthz" && r.URL.Path != "/readyz" }),
@@ -107,15 +108,17 @@ func run(logger *slog.Logger) error {
 	}
 
 	var wg sync.WaitGroup
-	errs := make(chan error, 2)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		if err := runner.Run(ctx); err != nil {
-			errs <- fmt.Errorf("consumer: %w", err)
-			stop() // a dead consumer takes the process down; the orchestrator restarts it
-		}
-	}()
+	errs := make(chan error, 3)
+	wg.Add(3)
+	for _, runner := range []*consumer.Runner{catalog, orders} {
+		go func() {
+			defer wg.Done()
+			if err := runner.Run(ctx); err != nil {
+				errs <- fmt.Errorf("consumer %s: %w", runner.Source.Durable, err)
+				stop() // a dead consumer takes the process down; the orchestrator restarts it
+			}
+		}()
+	}
 	logger.Info("started")
 	go func() {
 		defer wg.Done()
