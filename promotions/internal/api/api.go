@@ -1,0 +1,309 @@
+// Package api serves C16: a business's referral codes on its published
+// events, under /v1/business/events/{id}/referrals. The auth sidecar in front
+// verifies the token and the business role and sets X-User-Id and
+// X-Business-Id; handlers trust only those headers.
+package api
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"strconv"
+	"time"
+
+	"github.com/listerineh/ticketmesh/promotions/internal/httpx"
+	"github.com/listerineh/ticketmesh/promotions/internal/store"
+)
+
+// Store is what the API needs.
+type Store interface {
+	Ping(ctx context.Context) error
+	Create(ctx context.Context, businessID string, r store.Referral, now time.Time) (store.Referral, error)
+	Update(ctx context.Context, businessID, eventID, code string, p store.Patch, now time.Time) (store.Referral, error)
+	List(ctx context.Context, businessID, eventID string, limit int, after *store.Cursor) ([]store.Referral, bool, error)
+}
+
+// Config of the API.
+type Config struct {
+	Lifecycle *httpx.Lifecycle
+	// Consuming reports whether the NATS consumer is attached.
+	Consuming func() bool
+	Now       func() time.Time
+	Logger    *slog.Logger
+}
+
+// The page size of GET …/referrals (C16's REFERRAL_PAGE).
+const (
+	pageMin     = 1
+	pageMax     = 100
+	pageDefault = 50
+	maxBody     = 16 << 10
+)
+
+var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// New returns the HTTP handler.
+func New(s Store, cfg Config) http.Handler {
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	a := &api{s: s, cfg: cfg}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/business/events/{id}/referrals", a.list)
+	mux.HandleFunc("POST /v1/business/events/{id}/referrals", a.create)
+	mux.HandleFunc("PATCH /v1/business/events/{id}/referrals/{code}", a.update)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /readyz", a.readyz)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		httpx.WriteError(w, r, http.StatusNotFound, "route_not_found", "no route for "+r.URL.Path)
+	})
+	return mux
+}
+
+type api struct {
+	s   Store
+	cfg Config
+}
+
+// The wire shape of a code (contracts promotions.referral, C16).
+type referralJSON struct {
+	Code       string        `json:"code"`
+	EventID    string        `json:"eventId"`
+	Label      string        `json:"label"`
+	Discount   *discountJSON `json:"discount"`
+	MaxTickets *int          `json:"maxTickets"`
+	Active     bool          `json:"active"`
+	Used       bool          `json:"used"`
+	CreatedAt  time.Time     `json:"createdAt"`
+	UpdatedAt  time.Time     `json:"updatedAt"`
+}
+
+type discountJSON struct {
+	Kind        string `json:"kind"`
+	AmountCents *int   `json:"amountCents,omitempty"`
+	Percent     *int   `json:"percent,omitempty"`
+}
+
+func toJSON(r store.Referral) referralJSON {
+	out := referralJSON{
+		Code: r.Code, EventID: r.EventID, Label: r.Label, MaxTickets: r.MaxTickets,
+		Active: r.Active, Used: r.Used, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+	}
+	if d := r.Discount; d != nil {
+		out.Discount = &discountJSON{Kind: d.Kind}
+		if d.Kind == "fixed" {
+			out.Discount.AmountCents = &d.AmountCents
+		} else {
+			out.Discount.Percent = &d.Percent
+		}
+	}
+	return out
+}
+
+func (a *api) list(w http.ResponseWriter, r *http.Request) {
+	business, ok := member(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	if !uuidRe.MatchString(id) {
+		notFound(w, r, "event "+id+" not found")
+		return
+	}
+	q := r.URL.Query()
+	limit := pageDefault
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < pageMin || n > pageMax {
+			httpx.WriteError(w, r, http.StatusBadRequest, "validation_failed", "limit: 1 to 100")
+			return
+		}
+		limit = n
+	}
+	var after *store.Cursor
+	if v := q.Get("cursor"); v != "" {
+		c, ok := readCursor(v)
+		if !ok {
+			httpx.WriteError(w, r, http.StatusBadRequest, "invalid_cursor", "this cursor is not one of ours")
+			return
+		}
+		after = &c
+	}
+	items, more, err := a.s.List(r.Context(), business, id, limit, after)
+	if errors.Is(err, store.ErrNotFound) {
+		notFound(w, r, "event "+id+" not found")
+		return
+	}
+	if err != nil {
+		a.internal(w, r, err)
+		return
+	}
+	page := struct {
+		Items      []referralJSON `json:"items"`
+		NextCursor *string        `json:"nextCursor"`
+	}{Items: make([]referralJSON, 0, len(items))}
+	for _, it := range items {
+		page.Items = append(page.Items, toJSON(it))
+	}
+	if more {
+		c := cursorOf(items[len(items)-1])
+		page.NextCursor = &c
+	}
+	httpx.WriteJSON(w, http.StatusOK, page)
+}
+
+func (a *api) create(w http.ResponseWriter, r *http.Request) {
+	business, ok := member(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	f, ok := body(w, r)
+	if !ok {
+		return
+	}
+	in, details := readInput(f)
+	if len(details) > 0 {
+		httpx.WriteValidation(w, r, details)
+		return
+	}
+	if !uuidRe.MatchString(id) {
+		notFound(w, r, "event "+id+" not found")
+		return
+	}
+	in.EventID = id
+	created, err := a.s.Create(r.Context(), business, in, a.cfg.Now())
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		notFound(w, r, "event "+id+" not found")
+	case errors.Is(err, store.ErrCodeTaken):
+		httpx.WriteError(w, r, http.StatusConflict, "code_taken", "code "+in.Code+" is taken")
+	case err != nil:
+		a.internal(w, r, err)
+	default:
+		w.Header().Set("Location", "/v1/business/events/"+id+"/referrals/"+created.Code)
+		httpx.WriteJSON(w, http.StatusCreated, toJSON(created))
+	}
+}
+
+func (a *api) update(w http.ResponseWriter, r *http.Request) {
+	business, ok := member(w, r)
+	if !ok {
+		return
+	}
+	id, code := r.PathValue("id"), r.PathValue("code")
+	f, ok := body(w, r)
+	if !ok {
+		return
+	}
+	p, details := readPatch(f)
+	if len(details) > 0 {
+		httpx.WriteValidation(w, r, details)
+		return
+	}
+	if !uuidRe.MatchString(id) || !codeRe.MatchString(code) {
+		notFound(w, r, "referral "+code+" not found")
+		return
+	}
+	updated, err := a.s.Update(r.Context(), business, id, code, p, a.cfg.Now())
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		notFound(w, r, "referral "+code+" not found")
+	case errors.Is(err, store.ErrUsed):
+		httpx.WriteError(w, r, http.StatusConflict, "referral_used", "an order used "+code+": its discount no longer changes")
+	case err != nil:
+		a.internal(w, r, err)
+	default:
+		httpx.WriteJSON(w, http.StatusOK, toJSON(updated))
+	}
+}
+
+// body reads a JSON object of at most maxBody bytes.
+func body(w http.ResponseWriter, r *http.Request) (fields, bool) {
+	var raw json.RawMessage
+	if err := httpx.DecodeJSON(w, r, maxBody, &raw); err != nil {
+		httpx.WriteError(w, r, http.StatusBadRequest, "bad_request", err.Error())
+		return nil, false
+	}
+	f, ok := object(raw)
+	if !ok {
+		httpx.WriteError(w, r, http.StatusBadRequest, "bad_request", "invalid JSON body: expected an object")
+		return nil, false
+	}
+	return f, true
+}
+
+// The cursor is opaque to clients: base64url of [createdAt, code], as the mock's.
+func cursorOf(r store.Referral) string {
+	b, _ := json.Marshal([2]string{r.CreatedAt.Format(time.RFC3339Nano), r.Code})
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func readCursor(s string) (store.Cursor, bool) {
+	b, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return store.Cursor{}, false
+	}
+	var v [2]string
+	if json.Unmarshal(b, &v) != nil || !codeRe.MatchString(v[1]) {
+		return store.Cursor{}, false
+	}
+	at, err := time.Parse(time.RFC3339Nano, v[0])
+	if err != nil {
+		return store.Cursor{}, false
+	}
+	return store.Cursor{CreatedAt: at, Code: v[1]}, true
+}
+
+func (a *api) readyz(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case a.cfg.Lifecycle != nil && a.cfg.Lifecycle.Draining():
+		httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "draining"})
+		return
+	case a.cfg.Consuming != nil && !a.cfg.Consuming():
+		httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "error": "consumer not attached"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+	defer cancel()
+	if err := a.s.Ping(ctx); err != nil {
+		httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "error": "database"})
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// member returns the caller's business, as the sidecar set it. A missing
+// identity is 401 and a caller without a business 403: defense in depth if
+// the service were ever reachable without its sidecar.
+func member(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if r.Header.Get("X-User-Id") == "" {
+		httpx.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "missing caller identity")
+		return "", false
+	}
+	b := r.Header.Get("X-Business-Id")
+	if b == "" {
+		httpx.WriteError(w, r, http.StatusForbidden, "forbidden", "business members only")
+		return "", false
+	}
+	return b, true
+}
+
+func notFound(w http.ResponseWriter, r *http.Request, message string) {
+	httpx.WriteError(w, r, http.StatusNotFound, "not_found", message)
+}
+
+func (a *api) internal(w http.ResponseWriter, r *http.Request, err error) {
+	a.cfg.Logger.ErrorContext(r.Context(), "internal error", "err", err, "path", r.URL.Path)
+	httpx.WriteError(w, r, http.StatusInternalServerError, "internal", "internal error")
+}

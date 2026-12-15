@@ -1,0 +1,186 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Runs against a real Postgres. CI sets PROMOTIONS_TEST_DATABASE_URL and
+// fails the job if these tests skip.
+func testStore(t *testing.T) (*Store, *pgxpool.Pool) {
+	t.Helper()
+	url := os.Getenv("PROMOTIONS_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("PROMOTIONS_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS referrals, published_events, schema_migrations`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	return New(pool), pool
+}
+
+const (
+	ev1  = "e0000000-0000-4000-8000-000000000001"
+	ev2  = "e0000000-0000-4000-8000-000000000002"
+	biz1 = "c0000000-0000-4000-8000-000000000001"
+	biz2 = "c0000000-0000-4000-8000-000000000002"
+)
+
+var t0 = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+
+func referral(code, event string) Referral {
+	limit := 50
+	return Referral{Code: code, EventID: event, Label: "Radio Cuenca", Discount: &Discount{Kind: "percent", Percent: 20}, MaxTickets: &limit}
+}
+
+func TestMigrateTwiceAppliesNothingTheSecondTime(t *testing.T) {
+	_, pool := testStore(t)
+	n, err := Migrate(context.Background(), pool)
+	if err != nil || n != 0 {
+		t.Fatalf("second migrate: %d, %v", n, err)
+	}
+}
+
+func TestCodesLiveOnlyOnTheirBusinesssPublishedEvents(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	if err := s.RecordPublished(ctx, ev1, biz1); err != nil {
+		t.Fatal(err)
+	}
+	// A redelivery, even one claiming another owner, changes nothing.
+	if err := s.RecordPublished(ctx, ev1, biz2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordPublished(ctx, ev2, biz2); err != nil {
+		t.Fatal(err)
+	}
+
+	created, err := s.Create(ctx, biz1, referral("RADIO-K7Q", ev1), t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !created.Active || created.Used || !created.CreatedAt.Equal(t0) || created.Discount.Percent != 20 || *created.MaxTickets != 50 {
+		t.Fatalf("created %+v", created)
+	}
+
+	// Another business's event, an unknown one, and a taken code on an event
+	// that is not the caller's: all not found, so nothing leaks.
+	for name, c := range map[string]struct {
+		business string
+		r        Referral
+	}{
+		"another business's event":     {biz1, referral("OTHER", ev2)},
+		"an unknown event":             {biz1, referral("OTHER", "e0000000-0000-4000-8000-000000000009")},
+		"a taken code, not your event": {biz2, referral("RADIO-K7Q", ev1)},
+	} {
+		if _, err := s.Create(ctx, c.business, c.r, t0); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	// A code is unique across the platform.
+	if _, err := s.Create(ctx, biz2, referral("RADIO-K7Q", ev2), t0); !errors.Is(err, ErrCodeTaken) {
+		t.Fatalf("taken code: err = %v", err)
+	}
+	if _, _, err := s.List(ctx, biz2, ev1, 10, nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("list another business's event: %v", err)
+	}
+	if _, err := s.Update(ctx, biz2, ev1, "RADIO-K7Q", Patch{Active: Opt[bool]{Set: true}}, t0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("patch another business's code: %v", err)
+	}
+}
+
+func TestPatchFreezesOnlyAUsedCodesDiscount(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	_ = s.RecordPublished(ctx, ev1, biz1)
+	if _, err := s.Create(ctx, biz1, referral("RADIO-K7Q", ev1), t0); err != nil {
+		t.Fatal(err)
+	}
+	later := t0.Add(time.Hour)
+	fixed := &Discount{Kind: "fixed", AmountCents: 500}
+	r, err := s.Update(ctx, biz1, ev1, "RADIO-K7Q", Patch{Discount: Opt[*Discount]{Set: true, Value: fixed}, MaxTickets: Opt[*int]{Set: true}}, later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *r.Discount != *fixed || r.MaxTickets != nil || r.Label != "Radio Cuenca" || !r.UpdatedAt.Equal(later) || !r.CreatedAt.Equal(t0) {
+		t.Fatalf("patched %+v", r)
+	}
+
+	// Slice c's orders will set this; the test sets it directly.
+	if _, err := pool.Exec(ctx, `UPDATE referrals SET used = true WHERE code = 'RADIO-K7Q'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Update(ctx, biz1, ev1, "RADIO-K7Q", Patch{Discount: Opt[*Discount]{Set: true}}, later); !errors.Is(err, ErrUsed) {
+		t.Fatalf("new discount on a used code: %v", err)
+	}
+	// The same discount again, the label, the cap and on or off still change.
+	ten := 10
+	r, err = s.Update(ctx, biz1, ev1, "RADIO-K7Q", Patch{
+		Discount:   Opt[*Discount]{Set: true, Value: &Discount{Kind: "fixed", AmountCents: 500}},
+		Label:      Opt[string]{Set: true, Value: "Radio"},
+		MaxTickets: Opt[*int]{Set: true, Value: &ten},
+		Active:     Opt[bool]{Set: true, Value: false},
+	}, later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Label != "Radio" || *r.MaxTickets != 10 || r.Active || !r.Used {
+		t.Fatalf("patched used code %+v", r)
+	}
+}
+
+func TestListIsNewestFirstAndPagesWithoutGapsOrRepeats(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	_ = s.RecordPublished(ctx, ev1, biz1)
+	// Two codes share a timestamp: the code breaks the tie.
+	for i, code := range []string{"AAAA", "BBBB", "CCCC", "DDDD", "EEEE"} {
+		at := t0.Add(time.Duration(i/2) * time.Minute)
+		if _, err := s.Create(ctx, biz1, referral(code, ev1), at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	var after *Cursor
+	for range 5 {
+		page, more, err := s.List(ctx, biz1, ev1, 2, after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range page {
+			got = append(got, r.Code)
+		}
+		if !more {
+			break
+		}
+		last := page[len(page)-1]
+		after = &Cursor{CreatedAt: last.CreatedAt, Code: last.Code}
+	}
+	want := []string{"EEEE", "DDDD", "CCCC", "BBBB", "AAAA"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	empty, more, err := s.List(ctx, biz1, ev1, 2, &Cursor{CreatedAt: t0.Add(-time.Hour), Code: "ZZZZ"})
+	if err != nil || len(empty) != 0 || more {
+		t.Fatalf("past the end: %v %v %v", empty, more, err)
+	}
+}

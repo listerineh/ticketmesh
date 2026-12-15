@@ -5,7 +5,7 @@ A distributed ticketing backend for flash sales: Go (gateway, auth, sidecar, inv
 ## This repo
 
 - **Docs:** `docs/spec.md`, `docs/plan.md` (phases, follow-ups), `docs/architecture.md`, `docs/adr/`, `docs/verified-facts.md`, `README.md` + `README.es.md`.
-- **Commit scopes:** gateway, auth, sidecar, catalog, inventory, orders, payments, notifier, contracts, e2e, load, terraform, compose, adr, repo.
+- **Commit scopes:** gateway, auth, sidecar, catalog, inventory, promotions, orders, payments, notifier, contracts, e2e, load, terraform, compose, adr, repo.
 - **Tests:** `make test-<service>` for unit suites, `make test-<service>-it` for integration (Docker, owner), `make e2e` (owner), `make load` (owner).
 - **GCP cost stays as close to $0 a month as possible** (spec and ADR 0003): prefer scale-to-zero and free tiers, and say what anything new would cost.
 - **Terraform:** never apply; `make tf-check` (fmt, validate, tflint, trivy, `terraform test`) and plan only.

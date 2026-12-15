@@ -1,0 +1,305 @@
+// Package store keeps promotions state in PostgreSQL: the published events
+// and their business, and the referral codes on them (C16, ADR 0013).
+package store
+
+import (
+	"context"
+	"embed"
+	"errors"
+	"fmt"
+	"io/fs"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+//go:embed migrations/*.sql
+var migrationFiles embed.FS
+
+var (
+	// ErrNotFound: the event is not a published event of the caller's
+	// business, or the code is not one of its codes. One error for all, so a
+	// business cannot learn that another's event or code exists.
+	ErrNotFound = errors.New("store: not found")
+	// ErrCodeTaken: another code with these characters exists, on any event.
+	ErrCodeTaken = errors.New("store: code taken")
+	// ErrUsed: an order used the code, so its discount no longer changes.
+	ErrUsed = errors.New("store: referral used")
+)
+
+// Discount is a code's discount: a fixed amount off each ticket, or a
+// percentage of the order. Exactly one of the two values is set, by Kind.
+type Discount struct {
+	Kind        string // "fixed" or "percent"
+	AmountCents int
+	Percent     int
+}
+
+// Referral is one code.
+type Referral struct {
+	Code       string
+	EventID    string
+	Label      string
+	Discount   *Discount // nil: the code only attributes
+	MaxTickets *int      // nil: no cap
+	Active     bool
+	Used       bool
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+// Opt is a field of a merge patch: Set when the body named it, even as null.
+type Opt[T any] struct {
+	Set   bool
+	Value T
+}
+
+// Patch changes some fields of a code.
+type Patch struct {
+	Label      Opt[string]
+	Discount   Opt[*Discount]
+	MaxTickets Opt[*int]
+	Active     Opt[bool]
+}
+
+// Cursor is where a page of codes continues: after this code.
+type Cursor struct {
+	CreatedAt time.Time
+	Code      string
+}
+
+type Store struct{ pool *pgxpool.Pool }
+
+func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
+
+func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
+
+// Migrate applies pending migrations once each, serialised across replicas
+// by a transaction-level advisory lock.
+func Migrate(ctx context.Context, pool *pgxpool.Pool) (int, error) {
+	entries, err := fs.ReadDir(migrationFiles, "migrations")
+	if err != nil {
+		return 0, err
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	slices.Sort(names)
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('promotions.migrations'))`); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+		return 0, err
+	}
+	applied := 0
+	for _, name := range names {
+		v, err := strconv.Atoi(strings.SplitN(name, "_", 2)[0])
+		if err != nil {
+			return applied, fmt.Errorf("migration %s: bad version prefix", name)
+		}
+		var done bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, v).Scan(&done); err != nil {
+			return applied, err
+		}
+		if done {
+			continue
+		}
+		sql, _ := migrationFiles.ReadFile("migrations/" + name)
+		if _, err := tx.Exec(ctx, string(sql)); err != nil {
+			return applied, fmt.Errorf("migration %s: %w", name, err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, v); err != nil {
+			return applied, err
+		}
+		applied++
+	}
+	return applied, tx.Commit(ctx)
+}
+
+// RecordPublished remembers that businessID owns the published eventID.
+// A redelivery changes nothing: an event is published once, by one business.
+func (s *Store) RecordPublished(ctx context.Context, eventID, businessID string) error {
+	_, err := s.pool.Exec(ctx,
+		`INSERT INTO published_events (event_id, business_id) VALUES ($1, $2) ON CONFLICT (event_id) DO NOTHING`,
+		eventID, businessID)
+	return err
+}
+
+const columns = `code, event_id::text, label, discount_kind, discount_amount_cents, discount_percent,
+	max_tickets, active, used, created_at, updated_at`
+
+func scan(row pgx.Row) (Referral, error) {
+	var r Referral
+	var kind *string
+	var amount, percent, maxTickets *int32
+	if err := row.Scan(&r.Code, &r.EventID, &r.Label, &kind, &amount, &percent, &maxTickets,
+		&r.Active, &r.Used, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		return r, err
+	}
+	if kind != nil {
+		d := &Discount{Kind: *kind}
+		if amount != nil {
+			d.AmountCents = int(*amount)
+		}
+		if percent != nil {
+			d.Percent = int(*percent)
+		}
+		r.Discount = d
+	}
+	if maxTickets != nil {
+		n := int(*maxTickets)
+		r.MaxTickets = &n
+	}
+	r.CreatedAt, r.UpdatedAt = r.CreatedAt.UTC(), r.UpdatedAt.UTC()
+	return r, nil
+}
+
+// discountColumns spreads a discount over its three nullable columns.
+func discountColumns(d *Discount) (kind *string, amount, percent *int) {
+	if d == nil {
+		return nil, nil, nil
+	}
+	k := d.Kind
+	if d.Kind == "fixed" {
+		a := d.AmountCents
+		return &k, &a, nil
+	}
+	p := d.Percent
+	return &k, nil, &p
+}
+
+// Create adds an active code to one of the business's published events.
+// The event check comes first, so a taken code on an event that is not the
+// caller's is still ErrNotFound.
+func (s *Store) Create(ctx context.Context, businessID string, r Referral, now time.Time) (Referral, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	kind, amount, percent := discountColumns(r.Discount)
+	row := s.pool.QueryRow(ctx, `
+		INSERT INTO referrals (code, event_id, label, discount_kind, discount_amount_cents, discount_percent,
+			max_tickets, active, used, created_at, updated_at)
+		SELECT $1, p.event_id, $3, $4, $5, $6, $7, true, false, $8, $8
+		FROM published_events p WHERE p.event_id = $2 AND p.business_id = $9
+		RETURNING `+columns,
+		r.Code, r.EventID, r.Label, kind, amount, percent, r.MaxTickets, now, businessID)
+	created, err := scan(row)
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return Referral{}, ErrNotFound
+	case errors.As(err, &pgErr) && pgErr.Code == "23505":
+		return Referral{}, ErrCodeTaken
+	case err != nil:
+		return Referral{}, err
+	}
+	return created, nil
+}
+
+// Update applies a patch to one of the event's codes. A different discount
+// on a used code is ErrUsed; the label, the cap and on or off always change.
+func (s *Store) Update(ctx context.Context, businessID, eventID, code string, p Patch, now time.Time) (Referral, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Referral{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	r, err := scan(tx.QueryRow(ctx, `
+		SELECT `+columns+` FROM referrals r
+		WHERE r.code = $1 AND r.event_id = $2
+		  AND EXISTS (SELECT 1 FROM published_events p WHERE p.event_id = r.event_id AND p.business_id = $3)
+		FOR UPDATE`, code, eventID, businessID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Referral{}, ErrNotFound
+	}
+	if err != nil {
+		return Referral{}, err
+	}
+	if p.Discount.Set && r.Used && !sameDiscount(p.Discount.Value, r.Discount) {
+		return Referral{}, ErrUsed
+	}
+	if p.Label.Set {
+		r.Label = p.Label.Value
+	}
+	if p.Discount.Set {
+		r.Discount = p.Discount.Value
+	}
+	if p.MaxTickets.Set {
+		r.MaxTickets = p.MaxTickets.Value
+	}
+	if p.Active.Set {
+		r.Active = p.Active.Value
+	}
+	kind, amount, percent := discountColumns(r.Discount)
+	updated, err := scan(tx.QueryRow(ctx, `
+		UPDATE referrals SET label = $2, discount_kind = $3, discount_amount_cents = $4, discount_percent = $5,
+			max_tickets = $6, active = $7, updated_at = $8
+		WHERE code = $1
+		RETURNING `+columns,
+		code, r.Label, kind, amount, percent, r.MaxTickets, r.Active, now.UTC().Truncate(time.Microsecond)))
+	if err != nil {
+		return Referral{}, err
+	}
+	return updated, tx.Commit(ctx)
+}
+
+func sameDiscount(a, b *Discount) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// List returns up to limit of the event's codes after the cursor, the newest
+// first, and whether more follow.
+func (s *Store) List(ctx context.Context, businessID, eventID string, limit int, after *Cursor) ([]Referral, bool, error) {
+	var owned bool
+	if err := s.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM published_events WHERE event_id = $1 AND business_id = $2)`,
+		eventID, businessID).Scan(&owned); err != nil {
+		return nil, false, err
+	}
+	if !owned {
+		return nil, false, ErrNotFound
+	}
+	var at *time.Time
+	var code *string
+	if after != nil {
+		at, code = &after.CreatedAt, &after.Code
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+columns+` FROM referrals
+		WHERE event_id = $1 AND ($2::timestamptz IS NULL OR (created_at, code) < ($2, $3::text))
+		ORDER BY created_at DESC, code DESC
+		LIMIT $4`, eventID, at, code, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	out := make([]Referral, 0, limit)
+	for rows.Next() {
+		r, err := scan(rows)
+		if err != nil {
+			return nil, false, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	if len(out) > limit {
+		return out[:limit], true, nil
+	}
+	return out, false, nil
+}

@@ -1,0 +1,70 @@
+// Package events decodes the integration events promotions consumes.
+//
+// promotions reads catalog.event.published only to learn which business owns
+// a published event (ADR 0013). It is a tolerant reader: it checks the
+// envelope and the two fields it uses, and ignores the seat map, the limits
+// and anything a later version adds, so a change there cannot stop codes.
+// inventory, which materialises the seat map, is the strict consumer.
+package events
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+)
+
+const (
+	EventPublishedSubject = "catalog.event.published"
+	EventPublishedType    = "ticketmesh.catalog.event.published.v1"
+	EventPublishedV2Type  = "ticketmesh.catalog.event.published.v2"
+)
+
+// ErrInvalid marks a message that can never be processed: retrying will not help.
+var ErrInvalid = errors.New("invalid message")
+
+var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// Published is what promotions keeps from catalog.event.published.
+type Published struct {
+	MessageID string
+	EventID   string
+	// BusinessID is empty for an event created before businesses
+	// (ADR 0010); such an event gets no codes.
+	BusinessID string
+}
+
+type envelope struct {
+	SpecVersion string `json:"specversion"`
+	ID          string `json:"id"`
+	Type        string `json:"type"`
+	Source      string `json:"source"`
+	Subject     string `json:"subject"`
+	Data        struct {
+		EventID    string  `json:"eventId"`
+		BusinessID *string `json:"businessId"`
+	} `json:"data"`
+}
+
+// DecodeEventPublished reads the envelope and the event's owner. Every error
+// wraps ErrInvalid.
+func DecodeEventPublished(body []byte) (Published, error) {
+	var e envelope
+	if err := json.Unmarshal(body, &e); err != nil {
+		return Published{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	p := Published{MessageID: e.ID, EventID: e.Data.EventID}
+	switch {
+	case e.SpecVersion != "1.0" || (e.Type != EventPublishedType && e.Type != EventPublishedV2Type) || e.Source != "/catalog":
+		return p, fmt.Errorf("%w: unexpected envelope %s %s %s", ErrInvalid, e.SpecVersion, e.Type, e.Source)
+	case !uuidRe.MatchString(e.ID) || !uuidRe.MatchString(e.Data.EventID) || e.Subject != e.Data.EventID:
+		return p, fmt.Errorf("%w: bad ids", ErrInvalid)
+	}
+	if b := e.Data.BusinessID; b != nil {
+		if *b == "" || len(*b) > 128 {
+			return p, fmt.Errorf("%w: bad businessId", ErrInvalid)
+		}
+		p.BusinessID = *b
+	}
+	return p, nil
+}
