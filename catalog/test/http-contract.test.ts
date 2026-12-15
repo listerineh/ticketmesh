@@ -60,6 +60,17 @@ describe('catalog answers keep the HTTP contract', () => {
     expectContract('error', (await app.inject({ url: '/v1/events?from=tomorrow' })).json());
   });
 
+  it('events near a point: catalog.event-near-page (C14)', async () => {
+    const near = await app.inject({ url: '/v1/events/near?lat=-0.21&lng=-78.49' });
+    expect(near.statusCode).toBe(200);
+    const body = near.json() as { items: Array<{ slug: string; distanceMetres: number }> };
+    expect(body.items.map((e) => e.slug)).toEqual(['pinned-quito']);
+    expectContract('catalog.event-near-page', body);
+    const bad = await app.inject({ url: '/v1/events/near?lat=91&lng=0' });
+    expect(bad.statusCode).toBe(400);
+    expectContract('error', bad.json());
+  });
+
   it('my business’s events: catalog.business-event-page v2 (C11)', async () => {
     await app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: eventInput({ slug: 'a-draft-for-c11' }) });
     const page = await app.inject({ url: '/v1/business/events?limit=1', headers: org });

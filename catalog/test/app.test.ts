@@ -89,6 +89,20 @@ describe('GET /v1/events', () => {
     });
   });
 
+  it('lists events near a point (C14), the near route not taken for an id', async () => {
+    const pinned = eventInput({ slug: 'near-quito', venue: { name: 'Hall', city: 'Quito', coordinates: { lat: -0.21289, lng: -78.49428 } } });
+    const created = await ctx.app.inject({ method: 'POST', url: '/v1/events', headers: org, payload: pinned });
+    await ctx.app.inject({ method: 'POST', url: `/v1/events/${created.json().id}/publish`, headers: org });
+    const near = await ctx.app.inject({ method: 'GET', url: '/v1/events/near?lat=-0.21289&lng=-78.49428&radiusKm=1' });
+    expect(near.statusCode).toBe(200);
+    expect(near.json().items.map((e: { slug: string; distanceMetres: number }) => [e.slug, e.distanceMetres])).toEqual([['near-quito', 0]]);
+    for (const q of ['', 'lat=0', 'lat=0&lng=200', 'lat=0&lng=0&radiusKm=0.5', 'lat=0&lng=0&offset=-1', 'lat=0&lng=0&city=quito']) {
+      const res = await ctx.app.inject({ method: 'GET', url: `/v1/events/near?${q}` });
+      expect(res.statusCode, q).toBe(400);
+      expect(res.json().error.code, q).toBe('validation_failed');
+    }
+  });
+
   it('rejects a bad from and an empty city', async () => {
     for (const q of ['from=tomorrow', 'city=', 'city=%20%20', 'near=1'])
       expect((await ctx.app.inject({ method: 'GET', url: `/v1/events?${q}` })).statusCode, q).toBe(400);

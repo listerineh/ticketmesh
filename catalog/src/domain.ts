@@ -254,6 +254,49 @@ export function centerOf(pins: Coordinates[]): Coordinates | undefined {
   return { lat: round5(sum.lat / pins.length), lng: round5(sum.lng / pins.length) };
 }
 
+/**
+ * C14's limits (TicketStudio F4 slice c): the radius in km, 1 to 100, 25 by default; pages of 20
+ * by offset over the 100 nearest at most, since a distance order has no stable cursor.
+ */
+export const NEAR = { radiusKm: { min: 1, max: 100, default: 25 }, page: 20, results: 100 } as const;
+
+/** `GET /v1/events/near` (C14): a point, a radius and an offset. */
+export const NearQuery = z
+  .object({
+    lat: z.coerce.number().min(-90).max(90),
+    lng: z.coerce.number().min(-180).max(180),
+    radiusKm: z.coerce.number().min(NEAR.radiusKm.min).max(NEAR.radiusKm.max).default(NEAR.radiusKm.default),
+    offset: z.coerce.number().int().min(0).max(NEAR.results - 1).default(0),
+  })
+  .strict();
+export type NearQuery = z.infer<typeof NearQuery>;
+
+/** A published event with a pin, and how far it is from the asked point, in whole metres (C14). */
+export type NearEvent = CatalogEvent & { distanceMetres: number };
+
+/** A page of C14, nearest first; `nextOffset` is absent on the last page. */
+export interface NearPage {
+  items: NearEvent[];
+  nextOffset?: number;
+}
+
+/** The Earth's radius `$geoNear` uses for GeoJSON points, so both repos measure alike. */
+const EARTH_RADIUS_METRES = 6_378_100;
+
+/** The great-circle distance between two points, in whole metres (haversine). */
+export function metresBetween(a: Coordinates, b: Coordinates): number {
+  const rad = (deg: number) => (deg * Math.PI) / 180;
+  const h = Math.sin(rad(b.lat - a.lat) / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(rad(b.lng - a.lng) / 2) ** 2;
+  return Math.round(2 * EARTH_RADIUS_METRES * Math.asin(Math.min(1, Math.sqrt(h))));
+}
+
+/** A page of C14 from the events within reach, already sorted and cut to the 100 nearest. */
+export function nearPage(nearest: NearEvent[], offset: number): NearPage {
+  const items = nearest.slice(offset, offset + NEAR.page);
+  const next = offset + NEAR.page;
+  return next < nearest.length ? { items, nextOffset: next } : { items };
+}
+
 /** `GET /v1/business/events` (C11): a page of the caller's business's events, every status. */
 export const BusinessListQuery = z
   .object({

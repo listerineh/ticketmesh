@@ -5,7 +5,11 @@
       "name": "Sample night (sample data)",
       "venue": {
         "name": "Sample hall",
-        "city": "Quito"
+        "city": "Quito",
+        "coordinates": {
+          "lat": -0.21289,
+          "lng": -78.49428
+        }
       },
       "startsAt": "2027-02-12T21:00:00-05:00",
       "currency": "USD",

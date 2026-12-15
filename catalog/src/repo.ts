@@ -20,6 +20,12 @@ import {
   capacityOf,
   type City,
   type Coordinates,
+  NEAR,
+  type NearEvent,
+  type NearPage,
+  type NearQuery,
+  metresBetween,
+  nearPage,
   centerOf,
   cityKey,
   windowStart,
@@ -46,6 +52,11 @@ export interface EventsRepo {
   list(q: ListQuery, now?: Date): Promise<Page>;
   /** The cities with upcoming published events, most events first, then by key (C13). */
   cities(now?: Date): Promise<{ items: City[] }>;
+  /**
+   * Published events with a pin within `q.radiusKm` of the point, from now minus 3 hours, nearest
+   * first (then soonest, then by id), 20 from `q.offset` over the 100 nearest at most (C14).
+   */
+  near(q: NearQuery, now?: Date): Promise<NearPage>;
   /** A business's events in every status, newest first (C11), by its own keyset cursor. */
   listByBusiness(businessId: string, q: BusinessListQuery): Promise<Page>;
   /** One event of the caller's business, any status (C11); null when it is not theirs (404). */
@@ -238,6 +249,8 @@ export class MongoEventsRepo implements EventsRepo {
       { key: { startsAt: 1, _id: 1 }, name: 'startsAt' },
       { key: { businessId: 1, createdAt: -1, _id: -1 }, name: 'business_createdAt' },
       { key: { status: 1, cityKey: 1, startsAt: 1, _id: 1 }, name: 'status_city_startsAt' },
+      // C14: events without a pin have no `location` and stay out of the index (2dsphere v2+).
+      { key: { location: '2dsphere' }, name: 'location_2dsphere' },
     ]);
   }
 
@@ -322,6 +335,32 @@ export class MongoEventsRepo implements EventsRepo {
       .toArray();
     // The mean of one point is that point: centerOf only rounds it, as the in-memory repo does.
     return { items: groups.map(({ lat, lng, ...city }) => withCenter(city, lat === null || lng === null ? [] : [{ lat, lng }])) };
+  }
+
+  async near(q: NearQuery, now = new Date()): Promise<NearPage> {
+    // $geoNear measures on a sphere of 6,378,100 m; rounding before the sort keeps the order the
+    // one the client sees, ties broken by start and id as the in-memory repo does.
+    const docs = await this.events
+      .aggregate<EventDoc & { distanceMetres: number }>([
+        {
+          $geoNear: {
+            near: { type: 'Point', coordinates: [q.lng, q.lat] },
+            key: 'location',
+            distanceField: 'distanceMetres',
+            maxDistance: q.radiusKm * 1000,
+            spherical: true,
+            query: { status: 'published', startsAt: { $gte: windowStart(now) } },
+          },
+        },
+        { $set: { distanceMetres: { $round: ['$distanceMetres', 0] } } },
+        { $sort: { distanceMetres: 1, startsAt: 1, _id: 1 } },
+        { $limit: NEAR.results },
+      ])
+      .toArray();
+    return nearPage(
+      docs.map(({ distanceMetres, ...doc }) => ({ ...fromDoc(doc), distanceMetres: Math.round(distanceMetres) })),
+      q.offset,
+    );
   }
 
   async listByBusiness(businessId: string, q: BusinessListQuery): Promise<Page> {
@@ -462,6 +501,18 @@ export class MemoryEventsRepo implements EventsRepo {
         .sort((a, b) => b.events - a.events || a.key.localeCompare(b.key))
         .map(({ pins, ...city }) => withCenter(city, pins)),
     };
+  }
+
+  async near(q: NearQuery, now = new Date()): Promise<NearPage> {
+    const from = windowStart(now).toISOString();
+    const point = { lat: q.lat, lng: q.lng };
+    const nearest: NearEvent[] = [...this.byId.values()]
+      .filter((e) => e.status === 'published' && e.startsAt >= from && e.venue?.coordinates)
+      .map((e) => ({ ...shown(e), distanceMetres: metresBetween(point, e.venue!.coordinates!) }))
+      .filter((e) => e.distanceMetres <= q.radiusKm * 1000)
+      .sort((a, b) => a.distanceMetres - b.distanceMetres || a.startsAt.localeCompare(b.startsAt) || a.id.localeCompare(b.id))
+      .slice(0, NEAR.results);
+    return nearPage(nearest, q.offset);
   }
 
   async listByBusiness(businessId: string, q: BusinessListQuery): Promise<Page> {

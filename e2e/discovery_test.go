@@ -3,6 +3,8 @@ package e2e
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"testing"
@@ -132,5 +134,59 @@ func TestEventPinThroughGateway(t *testing.T) {
 	moved := map[string]any{"name": "Teatro", "city": city, "coordinates": map[string]any{"lat": 0, "lng": 0}}
 	if resp, body := do(t, http.MethodPatch, base+"/v1/events/"+created.ID, map[string]any{"version": 2, "venue": moved}, bearer(owner)); resp.StatusCode != http.StatusConflict || !bytes.Contains(body, []byte("event_not_draft")) {
 		t.Fatalf("moving a published event's pin: %d %s, want 409 event_not_draft", resp.StatusCode, body)
+	}
+}
+
+// Events near a point (C14, TicketStudio F4 slice c), through the gateway and the catalog sidecar,
+// public: catalog's 2dsphere index and $geoNear. A point of its own per run, in the Southern
+// Ocean, keeps other runs' pins out of the radius.
+func TestEventsNearThroughGateway(t *testing.T) {
+	base := gatewayURL(t)
+	lat, lng := -60-rand.Float64()*5, -170+rand.Float64()*100
+	// A degree of latitude is 111.319 km on $geoNear's sphere.
+	pinAt := func(km float64) map[string]any { return map[string]any{"lat": lat + km/111.319, "lng": lng} }
+	var ids []string
+	for _, km := range []float64{3, 0.5} {
+		ev := event("e2e-near-" + suffix())
+		ev["venue"] = map[string]any{"name": "Teatro", "city": "E2E Near", "coordinates": pinAt(km)}
+		resp, body := do(t, http.MethodPost, base+"/v1/events", ev, asOrganizer(t))
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create: %d %s", resp.StatusCode, body)
+		}
+		var created catalogEvent
+		_ = json.Unmarshal(body, &created)
+		if resp, body := do(t, http.MethodPost, base+"/v1/events/"+created.ID+"/publish", nil, asOrganizer(t)); resp.StatusCode != http.StatusOK {
+			t.Fatalf("publish: %d %s", resp.StatusCode, body)
+		}
+		ids = append(ids, created.ID)
+	}
+
+	near := func(radiusKm int) []struct {
+		ID             string
+		DistanceMetres int
+	} {
+		t.Helper()
+		resp, body := do(t, http.MethodGet, fmt.Sprintf("%s/v1/events/near?lat=%f&lng=%f&radiusKm=%d", base, lat, lng, radiusKm), nil, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("near: %d %s", resp.StatusCode, body)
+		}
+		var page struct {
+			Items []struct {
+				ID             string
+				DistanceMetres int
+			}
+		}
+		_ = json.Unmarshal(body, &page)
+		return page.Items
+	}
+	if got := near(1); len(got) != 1 || got[0].ID != ids[1] || got[0].DistanceMetres < 490 || got[0].DistanceMetres > 510 {
+		t.Fatalf("within 1 km: %+v, want only %s at about 500 m", got, ids[1])
+	}
+	if got := near(5); len(got) != 2 || got[0].ID != ids[1] || got[1].ID != ids[0] || got[1].DistanceMetres < 2990 || got[1].DistanceMetres > 3010 {
+		t.Fatalf("within 5 km: %+v, want %v nearest first", got, []string{ids[1], ids[0]})
+	}
+
+	if resp, body := do(t, http.MethodGet, base+"/v1/events/near?lat=91&lng=0", nil, nil); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad point: %d %s", resp.StatusCode, body)
 	}
 }

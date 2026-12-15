@@ -7,7 +7,11 @@
       "currency": "USD",
       "venue": {
         "name": "Sample hall",
-        "city": "Quito"
+        "city": "Quito",
+        "coordinates": {
+          "lat": -0.21289,
+          "lng": -78.49428
+        }
       },
       "seatMap": {
         "sections": [

@@ -8,6 +8,7 @@ import {
   ConflictError,
   EventCreate,
   EventPatch,
+  NearQuery,
   ForbiddenError,
   IncompleteError,
   InvalidCursorError,
@@ -138,6 +139,8 @@ export function buildApp(deps: AppDeps): App {
   // C13: the cities with upcoming published events. Public, like the list; a static route, so
   // Fastify matches it before `/v1/events/:id`.
   app.get('/v1/events/cities', async () => deps.repo.cities());
+  // C14: published events with a pin near a point, nearest first. Public and static too.
+  app.get('/v1/events/near', async (req) => deps.repo.near(NearQuery.parse(req.query)));
 
   // C11: the caller's business's events, drafts included, newest first. The sidecar lets only
   // role business through; the business itself comes from X-Business-Id.
