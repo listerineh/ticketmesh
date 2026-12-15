@@ -18,15 +18,35 @@ content() {
   printf '%s' "$out" | shasum | cut -c1-12
 }
 
+# The containerd image store (Docker 28): a container records the platform manifest it runs,
+# and that digest survives a rebuild that changes nothing, while the image id it started from
+# (a manifest list with a fresh attestation) is gone after the next build. So compare the
+# manifest with the ones the image's name points to now, from the Engine API (1.48+), whose
+# `manifests=1` the CLI does not ask for. Empty on the classic store: compare content instead.
+socket=$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)
+socket=${socket#unix://}
+manifests() {
+  [ -S "$socket" ] || return 1
+  curl -fsS --unix-socket "$socket" "http://docker/images/$1/json?manifests=1"
+}
+
 stale=()
 for service in $(docker compose ps --services); do
   for container in $(docker compose ps -q "$service"); do
     ref=$(docker inspect --format '{{.Config.Image}}' "$container")
-    running=$(content "$(docker inspect --format '{{.Image}}' "$container")")
-    current=$(content "$ref")
-    if [ "$running" != "$current" ]; then
-      stale+=("$service")
-      echo "stale: $service runs an older build of $ref ($running, now $current)" >&2
+    manifest=$(docker inspect --format '{{with .ImageManifestDescriptor}}{{.Digest}}{{end}}' "$container" 2>/dev/null || true)
+    if [ -n "$manifest" ] && now=$(manifests "$ref"); then
+      if ! grep -q "\"$manifest\"" <<<"$now"; then
+        stale+=("$service")
+        echo "stale: $service runs manifest ${manifest:7:12} of $ref, which no longer points to it" >&2
+      fi
+    else
+      running=$(content "$(docker inspect --format '{{.Image}}' "$container")")
+      current=$(content "$ref")
+      if [ "$running" != "$current" ]; then
+        stale+=("$service")
+        echo "stale: $service runs an older build of $ref ($running, now $current)" >&2
+      fi
     fi
     mode=$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$container")
     if [[ "$mode" == container:* ]]; then
