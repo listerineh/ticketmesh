@@ -20,6 +20,12 @@
       "required": ["eventId", "slug", "startsAt", "currency", "capacity", "seatMap"],
       "properties": {
         "eventId": { "type": "string", "format": "uuid" },
+        "businessId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The business that owns the event (ADR 0010). Absent for an event created before businesses, which belongs to its creator."
+        },
         "slug": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$", "maxLength": 80 },
         "startsAt": { "type": "string", "format": "date-time" },
         "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },

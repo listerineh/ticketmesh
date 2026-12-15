@@ -6,7 +6,7 @@ The source of truth for messages between services. Producers and consumers each 
 
 | Subject | Schema | Producer | Consumers |
 |---|---|---|---|
-| `catalog.event.published` | [`events/catalog.event.published.v1.schema.json`](events/catalog.event.published.v1.schema.json) | catalog | inventory |
+| `catalog.event.published` | [`events/catalog.event.published.v1.schema.json`](events/catalog.event.published.v1.schema.json), [v2](events/catalog.event.published.v2.schema.json) (both with an optional `businessId` since phase 15) | catalog | inventory; promotions from phase 15 (task a2b) |
 | `orders.order.placed` | [`events/orders.order.placed.v1.schema.json`](events/orders.order.placed.v1.schema.json) | orders | payments |
 | `orders.order.paid` | [`events/orders.order.paid.v1.schema.json`](events/orders.order.paid.v1.schema.json) | orders | notifier |
 | `orders.order.cancelled` | [`events/orders.order.cancelled.v1.schema.json`](events/orders.order.cancelled.v1.schema.json) | orders | notifier |

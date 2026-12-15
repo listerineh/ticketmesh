@@ -66,6 +66,12 @@ describe('catalog.event.published v2 contract', () => {
     expect(validateV2(env), JSON.stringify(validateV2.errors)).toBe(true);
   });
 
+  it('carries the owning business when there is one, and still validates', () => {
+    const env = buildPublishedEnvelope(published(), new Date('2027-01-10T15:04:05Z'), 'biz-1');
+    expect(env.data.businessId).toBe('biz-1');
+    expect(validateV2(env), JSON.stringify(validateV2.errors)).toBe(true);
+  });
+
   it('an event with sections still publishes v1, for consumers that only know v1', () => {
     expect(buildPublishedEnvelope(published(eventInput()), new Date()).type).toBe(EVENT_PUBLISHED_TYPE);
   });

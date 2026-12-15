@@ -432,7 +432,7 @@ export class MongoEventsRepo implements EventsRepo {
         // A patch landed between the read and this write: the caller publishes what it saw, or not at all.
         if (!updated) throw new ConflictError('event changed while publishing; read it again');
         const ev = fromDoc(updated);
-        const envelope = buildPublishedEnvelope(ev, now);
+        const envelope = buildPublishedEnvelope(ev, now, updated.businessId);
         await this.outbox.insertOne(newOutboxDoc(EVENT_PUBLISHED_SUBJECT, envelope.id, envelope, traceparent, now), { session });
         published = ev;
       });
@@ -553,7 +553,7 @@ export class MemoryEventsRepo implements EventsRepo {
     const stored: StoredEvent = { ...ev, status: 'published', version: ev.version + 1, updatedAt: now.toISOString() };
     this.byId.set(id, stored);
     const published = shown(stored);
-    this.outbox.push({ subject: EVENT_PUBLISHED_SUBJECT, payload: buildPublishedEnvelope(published, now), traceparent });
+    this.outbox.push({ subject: EVENT_PUBLISHED_SUBJECT, payload: buildPublishedEnvelope(published, now, stored.businessId), traceparent });
     return published;
   }
 }

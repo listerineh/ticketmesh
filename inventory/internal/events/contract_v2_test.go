@@ -62,12 +62,16 @@ func TestV2SharedExampleSatisfiesSchemaAndDecodes(t *testing.T) {
 	if l := e.Data.Limits; l == nil || l.MaxPerOrder == nil || *l.MaxPerOrder != 6 {
 		t.Fatalf("limits = %+v", e.Data.Limits)
 	}
+	if b := e.Data.BusinessID; b == nil || *b != "c0000000-0000-4000-8000-000000000001" {
+		t.Fatalf("businessId = %v", e.Data.BusinessID)
+	}
 }
 
 func TestV2ConsumerRejectsWhatTheSchemaRejects(t *testing.T) {
 	s := compileV2(t)
 	cases := map[string]func(map[string]any){
 		"unknown field":             func(m map[string]any) { data(m)["venue"] = "x" },
+		"empty businessId":          func(m map[string]any) { data(m)["businessId"] = "" },
 		"block name leaks":          func(m map[string]any) { blocks(m)[0].(map[string]any)["name"] = "Platea" },
 		"standing without capacity": func(m map[string]any) { delete(blocks(m)[1].(map[string]any), "capacity") },
 		"unknown block kind":        func(m map[string]any) { blocks(m)[1].(map[string]any)["kind"] = "boxes" },

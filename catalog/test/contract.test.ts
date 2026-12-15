@@ -37,6 +37,12 @@ describe('catalog.event.published v1 contract', () => {
     expect(validate(env), JSON.stringify(validate.errors)).toBe(true);
   });
 
+  it('carries the owning business when there is one, and still validates', () => {
+    const env = buildPublishedEnvelope(catalogEvent(), new Date('2027-01-10T15:04:05Z'), 'biz-1');
+    expect(env.data.businessId).toBe('biz-1');
+    expect(validate(env), JSON.stringify(validate.errors)).toBe(true);
+  });
+
   it('does not leak fields the contract does not define (name, venue, createdBy)', () => {
     const env = buildPublishedEnvelope(catalogEvent(), new Date());
     expect(Object.keys(env.data).sort()).toEqual(['capacity', 'currency', 'eventId', 'seatMap', 'slug', 'startsAt']);

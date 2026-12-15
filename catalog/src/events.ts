@@ -23,6 +23,7 @@ interface Envelope<T extends string, D> {
 
 interface CommonData {
   eventId: string;
+  businessId?: string;
   slug: string;
   startsAt: string;
   currency: string;
@@ -47,9 +48,16 @@ export type EventPublishedEnvelope = EventPublishedV1 | EventPublishedV2;
 
 /**
  * Builds the integration event for a published catalog event. Only what
- * consumers need crosses the boundary: no names, venue or createdBy.
+ * consumers need crosses the boundary: no names, venue or createdBy. The
+ * owning business goes along when there is one (promotions checks codes
+ * against it, ADR 0013); an event from before businesses has none.
  */
-export function buildPublishedEnvelope(ev: CatalogEvent, now: Date, id: string = randomUUID()): EventPublishedEnvelope {
+export function buildPublishedEnvelope(
+  ev: CatalogEvent,
+  now: Date,
+  businessId?: string,
+  id: string = randomUUID(),
+): EventPublishedEnvelope {
   // Only a complete event is published (`missingParts`), so its layout is the priced one.
   const seatMap = SeatMap.parse(ev.seatMap);
   const head = {
@@ -62,6 +70,7 @@ export function buildPublishedEnvelope(ev: CatalogEvent, now: Date, id: string =
   };
   const common: CommonData = {
     eventId: ev.id,
+    ...(businessId ? { businessId } : {}),
     slug: ev.slug,
     startsAt: ev.startsAt,
     currency: ev.currency,

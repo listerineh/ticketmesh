@@ -83,10 +83,11 @@ func data(m map[string]any) map[string]any { return m["data"].(map[string]any) }
 func TestConsumerRejectsWhatTheSchemaRejects(t *testing.T) {
 	s := compile(t)
 	cases := map[string]func(map[string]any){
-		"unknown field":   func(m map[string]any) { data(m)["venue"] = "x" },
-		"future version":  func(m map[string]any) { m["type"] = "ticketmesh.catalog.event.published.v2" },
-		"missing id":      func(m map[string]any) { delete(m, "id") },
-		"lowercase money": func(m map[string]any) { data(m)["currency"] = "usd" },
+		"unknown field":    func(m map[string]any) { data(m)["venue"] = "x" },
+		"empty businessId": func(m map[string]any) { data(m)["businessId"] = "" },
+		"future version":   func(m map[string]any) { m["type"] = "ticketmesh.catalog.event.published.v2" },
+		"missing id":       func(m map[string]any) { delete(m, "id") },
+		"lowercase money":  func(m map[string]any) { data(m)["currency"] = "usd" },
 		"zero seats row": func(m map[string]any) {
 			data(m)["seatMap"].(map[string]any)["sections"].([]any)[0].(map[string]any)["rows"].([]any)[0].(map[string]any)["seats"] = 0
 		},

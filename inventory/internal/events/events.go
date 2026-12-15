@@ -36,13 +36,17 @@ type EventPublished struct {
 	Subject         string    `json:"subject"`
 	DataContentType string    `json:"datacontenttype"`
 	Data            struct {
-		EventID  string    `json:"eventId"`
-		Slug     string    `json:"slug"`
-		StartsAt time.Time `json:"startsAt"`
-		Currency string    `json:"currency"`
-		Capacity int       `json:"capacity"`
-		SeatMap  SeatMap   `json:"seatMap"`
-		Limits   *Limits   `json:"limits,omitempty"`
+		EventID string `json:"eventId"`
+		// BusinessID is read by promotions, not inventory; it is declared so
+		// the strict decoder accepts the optional field (phase 15). Nil when
+		// the event predates businesses.
+		BusinessID *string   `json:"businessId,omitempty"`
+		Slug       string    `json:"slug"`
+		StartsAt   time.Time `json:"startsAt"`
+		Currency   string    `json:"currency"`
+		Capacity   int       `json:"capacity"`
+		SeatMap    SeatMap   `json:"seatMap"`
+		Limits     *Limits   `json:"limits,omitempty"`
 	} `json:"data"`
 }
 
@@ -115,6 +119,8 @@ func DecodeEventPublished(body []byte) (EventPublished, error) {
 		return e, fmt.Errorf("%w: bad slug %q", ErrInvalid, e.Data.Slug)
 	case !currencyRe.MatchString(e.Data.Currency):
 		return e, fmt.Errorf("%w: bad currency %q", ErrInvalid, e.Data.Currency)
+	case e.Data.BusinessID != nil && (*e.Data.BusinessID == "" || len(*e.Data.BusinessID) > 128):
+		return e, fmt.Errorf("%w: bad businessId", ErrInvalid)
 	}
 	var total int
 	var err error

@@ -8,6 +8,7 @@
   "datacontenttype": "application/json",
   "data": {
     "eventId": "7c9e6679-7425-40de-944b-e07fc1f90ae8",
+    "businessId": "c0000000-0000-4000-8000-000000000001",
     "slug": "sample-band-live",
     "startsAt": "2027-03-07T01:30:00.000Z",
     "currency": "USD",

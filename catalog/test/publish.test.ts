@@ -29,6 +29,8 @@ describe('POST /v1/events/:id/publish', () => {
     expect(repo.outbox).toHaveLength(1);
     expect(repo.outbox[0]?.subject).toBe('catalog.event.published');
     expect(woken).toBe(1);
+    // The event names its business, so promotions can check codes against it (ADR 0013).
+    expect((repo.outbox[0]?.payload as { data: { businessId?: string } }).data.businessId).toBe('biz-1');
 
     const again = await ctx.app.inject({ method: 'POST', url: `/v1/events/${id}/publish`, headers: org });
     expect(again.statusCode).toBe(409);
