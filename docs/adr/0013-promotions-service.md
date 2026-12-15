@@ -1,0 +1,27 @@
+# ADR 0013 — The promotions service: referral codes in Go on PostgreSQL
+
+- Status: accepted (TicketStudio's F5 slice a, decisions confirmed by the owner on 2026-12-14)
+- Date: 2026-12-14
+
+## Context
+
+Phase 15 adds referral codes with discounts (TicketStudio's F5, its `SPEC-referrals.md`). A business creates codes for its events. Each code has a label, an optional discount (a fixed amount off each ticket, or a percentage of the order, up to 100%), an optional cap in tickets, and an on/off switch. A buyer reaches an event through `/r/{code}`. Later slices count visits, discount orders and report results per code.
+
+[docs/plan.md](../plan.md) left the language open ("Go or Node, decided in its ADR"). No service owns codes today. `catalog` owns events but not prices at order time, and `orders` owns orders but not who promotes them.
+
+## Decision
+
+**A new service, `promotions`, in Go on its own PostgreSQL database, behind its own auth sidecar,** laid out like `inventory`.
+
+- **Why Go and PostgreSQL.** Codes are relational: a code unique across the platform, an event, a business, a discount, a cap, and later counts of visits and paid orders. They need unique constraints and transactions, not documents. Go reuses what `inventory` and the gateway already have: the sidecar, the JetStream consumer with inbox and dead-letter subject, the Testcontainers harness, the distroless image and [ADR 0012](0012-container-images-smaller-faster-hardened.md)'s build. Node on MongoDB, like `catalog`, would add a second document store for relational data.
+- **Codes are unique across the platform** (stored upper case, 4–20 of `A–Z0–9-`). The link `/r/{code}` carries no event, so the code alone must name one. A taken code is 409 `code_taken`.
+- **Ownership without a call to catalog.** `promotions` keeps a table of published events and their business, fed by `catalog.event.published` on JetStream through a durable consumer with `DeliverAll`, as `inventory` does. The sidecar forwards `X-Business-Id` ([ADR 0010](0010-business-accounts-and-refresh-tokens.md)). A code for a draft, an unknown event or another business's event is 404, so one business cannot learn that another's exists. Codes exist on published events only in v1.
+- **A discount is frozen once an order used the code** (409 `referral_used`), so results never mix two prices. The label, the cap and on/off always change: lowering the cap or turning a code off stops a leaked one.
+- **HTTP (C16):** `GET/POST /v1/business/events/{id}/referrals` and `PATCH /v1/business/events/{id}/referrals/{code}` through the gateway, for business members. The JSON Schemas come from TicketStudio's contract export, as every C file does.
+- **Later slices:** visits (C17, public and rate-limited), the code on an order (C18) and results (C19) extend this service. When `orders` prices an order with a code (slice c), it asks `promotions` once, with a deadline, and prices without the code on timeout, so a slow `promotions` never blocks a sale.
+
+## Consequences
+
+- One more service, database and sidecar in Compose, CI, `make up` and `scripts/check-images.sh`. On GCP it maps as `inventory` does ([ADR 0009](0009-gcp-cloud-run-and-pubsub.md)).
+- Events published before `promotions` first starts reach it by replay from the stream's start.
+- A business's code list depends on the event feed: an event published a moment ago may answer 404 until its message arrives, usually within a second (the e2e measures seats visible about 1 s after publish).
