@@ -28,7 +28,7 @@ services:
       GATEWAY_ADDR: ":8080"
       # catalog:4000 is the catalog's sidecar; the catalog itself listens on
       # loopback only and cannot be reached from the gateway.
-      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/business=http://catalog:4000,/v1/inventory=http://inventory:4000,/v1/orders=http://orders:4000,/v1/notifications=http://notifier:4000,/v1/auth=http://auth:8081,/v1/admin=http://auth:8081,/.well-known=http://auth:8081"
+      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/business=http://catalog:4000,/v1/business/events/*/referrals=http://promotions:4000,/v1/inventory=http://inventory:4000,/v1/orders=http://orders:4000,/v1/notifications=http://notifier:4000,/v1/auth=http://auth:8081,/v1/admin=http://auth:8081,/.well-known=http://auth:8081"
       GATEWAY_UPSTREAM_TIMEOUT: 5s
       GATEWAY_REQUEST_TIMEOUT: 10s
       GATEWAY_DRAIN_DELAY: 1s
@@ -48,6 +48,7 @@ services:
     depends_on:
       catalog-sidecar: { condition: service_healthy }
       inventory-sidecar: { condition: service_healthy }
+      promotions-sidecar: { condition: service_healthy }
       orders-sidecar: { condition: service_healthy }
       notifier-sidecar: { condition: service_healthy }
       auth: { condition: service_healthy }
@@ -466,6 +467,70 @@ services:
       timeout: 5s
       retries: 20
 
+  promotions:
+    <<: *hardened
+    build: ./promotions
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: promotions
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
+      PROMOTIONS_ADDR: "127.0.0.1:8085" # loopback: only its sidecar reaches it
+      PROMOTIONS_DATABASE_URL: "postgres://promotions:promotions@promotions-db:5432/promotions?sslmode=disable"
+      NATS_URL: "nats://nats:4222"
+      PROMOTIONS_DRAIN_DELAY: 1s
+    depends_on:
+      promotions-db: { condition: service_healthy }
+      nats: { condition: service_healthy }
+      otel-collector: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "/promotions", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 20s
+
+  promotions-sidecar:
+    <<: *hardened
+    image: ticketmesh-identity:local # built by auth
+    pull_policy: never
+    entrypoint: ["/sidecar"]
+    network_mode: "service:promotions"
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: promotions-sidecar
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
+      SIDECAR_ADDR: ":4000"
+      SIDECAR_UPSTREAM: "http://127.0.0.1:8085"
+      SIDECAR_JWKS_URL: "http://auth:8081/.well-known/jwks.json"
+      SIDECAR_ISSUER: "http://auth:8081"
+      SIDECAR_AUDIENCE: ticketmesh
+      # C16: a business's codes, members only (ADR 0013).
+      SIDECAR_POLICY: "GET /v1/business=role:business;POST /v1/business=role:business;PATCH /v1/business=role:business"
+      SIDECAR_DRAIN_DELAY: 1s
+    depends_on:
+      # restart: recreated with promotions, as inventory's sidecar is (ADR 0012).
+      promotions: { condition: service_healthy, restart: true }
+      auth: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "/sidecar", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 20s
+
+  promotions-db:
+    image: postgres:17.11-alpine@sha256:e5d2edd28b1f8d40a0a6c0c9cdc545b19b56a0d5d88f94bc11a97d970d4700d0
+    environment:
+      POSTGRES_USER: promotions
+      POSTGRES_PASSWORD: promotions
+      POSTGRES_DB: promotions
+    volumes: ["promotions-db-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U promotions -d promotions"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
   # --- observability -------------------------------------------------------
 
   otel-collector:
@@ -507,5 +572,6 @@ volumes:
   auth-keys:
   auth-db-data:
   inventory-db-data:
+  promotions-db-data:
   orders-db-data:
   payments-db-data:

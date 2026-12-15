@@ -37,3 +37,8 @@ services:
       context: ./inventory
       cache_from: ["type=gha,scope=inventory"]
       cache_to: ["type=gha,scope=inventory,mode=max,ignore-error=true"]
+  promotions:
+    build:
+      context: ./promotions
+      cache_from: ["type=gha,scope=promotions"]
+      cache_to: ["type=gha,scope=promotions,mode=max,ignore-error=true"]

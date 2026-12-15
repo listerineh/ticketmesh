@@ -15,6 +15,7 @@ updates:
       - /notifier
       - /orders
       - /payments
+      - /promotions
     schedule:
       interval: weekly
     cooldown:

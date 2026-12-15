@@ -115,7 +115,8 @@ func Load(getenv func(string) string) (Config, error) {
 }
 
 // ParseRoutes parses "prefix=url,prefix=url". Prefixes must start with "/",
-// must not end with "/" and must be unique; URLs must be absolute http(s).
+// must not end with "/" and must be unique; a segment may be "*", which
+// matches any one segment. URLs must be absolute http(s).
 func ParseRoutes(s string) ([]Route, error) {
 	if strings.TrimSpace(s) == "" {
 		return nil, errors.New("at least one route is required")
@@ -129,6 +130,11 @@ func ParseRoutes(s string) ([]Route, error) {
 		}
 		if !strings.HasPrefix(prefix, "/") || (len(prefix) > 1 && strings.HasSuffix(prefix, "/")) {
 			return nil, fmt.Errorf("%q: prefix must start with / and not end with /", prefix)
+		}
+		for _, seg := range strings.Split(prefix, "/") {
+			if strings.Contains(seg, "*") && seg != "*" {
+				return nil, fmt.Errorf("%q: a wildcard is a whole segment, *", prefix)
+			}
 		}
 		if seen[prefix] {
 			return nil, fmt.Errorf("%q: duplicate prefix", prefix)

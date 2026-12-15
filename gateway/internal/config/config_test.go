@@ -50,6 +50,8 @@ func TestParseRoutes(t *testing.T) {
 		{name: "no leading slash", in: "v1=http://a:1", wantErr: "must start with /"},
 		{name: "trailing slash", in: "/v1/=http://a:1", wantErr: "not end with /"},
 		{name: "duplicate", in: "/a=http://a:1,/a=http://b:1", wantErr: "duplicate"},
+		{name: "wildcard segment", in: "/v1/business/events/*/referrals=http://promotions:4000", want: 1},
+		{name: "partial wildcard", in: "/v1/ev*=http://a:1", wantErr: "whole segment"},
 		{name: "relative url", in: "/a=catalog:3000", wantErr: "absolute http"},
 		{name: "bad scheme", in: "/a=ftp://a:1", wantErr: "absolute http"},
 	}

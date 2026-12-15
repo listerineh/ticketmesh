@@ -71,6 +71,14 @@ flowchart LR
     invdb[(Postgres<br/><sub>seats, holds, inbox</sub>)]
     inv --- invdb
 
+    subgraph promopod[promotions · shared network namespace]
+        psc[sidecar<br/><sub>Go · :4000</sub>]
+        promo[promotions<br/><sub>Go · 127.0.0.1:8085</sub>]
+        psc -->|loopback| promo
+    end
+    promodb[(Postgres<br/><sub>published events, referral codes</sub>)]
+    promo --- promodb
+
     pay[payments<br/><sub>Python · FastAPI · health only</sub>]
     paydb[(Postgres<br/><sub>payments, inbox, outbox</sub>)]
     pay --- paydb
@@ -96,15 +104,16 @@ flowchart LR
     client -->|HTTPS| gw
     gw -->|/v1/events| sc
     gw -->|/v1/inventory| isc
+    gw -->|/v1/business/events/*/referrals| psc
     gw -->|/v1/orders| osc
     gw -->|/v1/notifications · WebSocket| nsc
     gw -->|/v1/auth, /.well-known| auth
-    sc & isc & osc & nsc -.->|JWKS, cached| auth
+    sc & isc & psc & osc & nsc -.->|JWKS, cached| auth
     ord -.->|client_credentials| auth
 
     ord ==>|gRPC over h2c · service token| isc
     cat ==>|outbox relay| nats
-    nats ==>|catalog.event.published| inv
+    nats ==>|catalog.event.published| inv & promo
     inv -.->|inventory.availability.changed · core NATS| nats
     nats -.->|inventory.availability.changed| notif
     ord ==>|outbox relay| nats
@@ -474,11 +483,12 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
 
 | Component | Language | Store | Responsibilities | Status |
 |---|---|---|---|---|
-| [`gateway`](gateway/) | Go (stdlib) | none | Prefix routing, request IDs, body limits, readiness that aggregates upstreams, graceful drain; rate limit per IP, a circuit breaker per upstream, request deadlines. It is a public trace root. | done |
+| [`gateway`](gateway/) | Go (stdlib) | none | Prefix routing (a `*` segment matches any one path segment), request IDs, body limits, readiness that aggregates upstreams, graceful drain; rate limit per IP, a circuit breaker per upstream, request deadlines. It is a public trace root. | done |
 | [`identity`](identity/) · auth | Go | Postgres | Registration, argon2id passwords, RS256 tokens, JWKS, OIDC discovery, key rotation. Roles `buyer`, `business`, `admin`; businesses created by an admin; rotating refresh tokens with reuse detection (phase 11) | done |
 | [`identity`](identity/) · sidecar | Go | JWKS cache | Default-deny route policy, token and role checks, trusted identity headers (the caller's business included) | done |
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | MongoDB API | Events and seat-map layouts, each business's venue library, keyset pagination. Publish writes to a transactional outbox, and a relay sends it to NATS. | done |
 | [`inventory`](inventory/) | Go | Postgres | Materialises seats from `catalog.event.published` (inbox, DLQ). Availability API. Seat holds: atomic, idempotent, TTL, swept. gRPC `Hold/Confirm/Release/Get` for services. | done |
+| [`promotions`](promotions/) | Go | Postgres | A business's referral codes on its published events (C16): unique across the platform, a fixed or percentage discount, an optional cap. Learns each event's business from `catalog.event.published`. | in progress (phase 15) |
 | [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Idempotent order placement (`Idempotency-Key`) over gRPC seat holds, service token, outbox → NATS. The payment saga: confirm, release, refund, expiry. Orders from the buyer's own hold (C5, phase 12). The buyer's orders, newest first, by an opaque keyset cursor (`GET /v1/orders`, C6). | done |
 | [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Charges and refunds from order events, idempotent by order and payment id. Simulated provider chosen by token, with transient failures. | done |
 | [`notifier`](notifier/) | Node 22 · TypeScript · Fastify | MongoDB API | Order outcomes to the buyer over WebSocket (single-use ticket), history API, fan-out across replicas on core NATS. | done |
@@ -535,7 +545,7 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
   - CI keeps a per-service layer cache: build plus start 80 s warm, against 169 s before.
 - **Supply chain:**
   - `govulncheck`, `npm audit` and `pip-audit` (on a hashed lock export) run in CI;
-  - Trivy scans the seven images and their Dockerfiles in CI and fails on any fixable HIGH or CRITICAL; a CycloneDX SBOM per image is kept as an artifact;
+  - Trivy scans every image (eight with promotions) and their Dockerfiles in CI and fails on any fixable HIGH or CRITICAL; a CycloneDX SBOM per image is kept as an artifact;
   - Dependabot proposes base-image, Compose and CI-action patches weekly, after a 14-day cooldown;
   - lockfiles are verified;
   - signing keys live in volumes or Secret Manager, never in the repo.
@@ -592,6 +602,7 @@ Then open the trace in **Jaeger** at <http://localhost:16686>. **Prometheus** is
 | `make test` | Unit tests for every service |
 | `make test-identity-it` | Identity integration tests on a throwaway Postgres |
 | `make test-inventory-it` | Inventory integration tests on a throwaway Postgres and NATS JetStream |
+| `make test-promotions-it` | Promotions integration tests on a throwaway Postgres |
 | `make test-orders-it` | Orders tests (unit, integration, saga, gRPC wire) on a throwaway Postgres |
 | `make test-payments-it` | Payments tests (unit, contract, integration) on a throwaway Postgres |
 | `make test-notifier-it` | Notifier tests (unit, contract, real WebSockets, MongoDB) on a throwaway MongoDB |
@@ -615,6 +626,7 @@ gateway/      Go edge proxy
 identity/     Go auth service + sidecar (one module, two binaries)
 catalog/      Node/TS events service + outbox relay
 inventory/    Go seat inventory: NATS consumer with inbox, holds over HTTP and gRPC
+promotions/   Go referral codes (C16): NATS consumer of published events, codes over HTTP
 orders/       Python orders service (FastAPI, uv): idempotent placement, payment saga, outbox
 payments/     Python payments service (uv): simulated provider, inbox, outbox
 notifier/     Node/TS notifications: JetStream consumer, WebSocket with single-use tickets
@@ -645,7 +657,7 @@ docs/         spec, architecture, plan, ADRs, verified facts
 | 12 | Venues and mixed inventory: a reusable venue library, seated blocks and standing zones, purchase limits chosen per event (up to N per order, or one per account; enforced at the hold), live seat changes | ✅ done (TicketStudio's Checkpoint F3, 2026-12-11): layout v2, event by slug, seat availability, the buyer's active holds, orders from a hold, standing places in holds and orders, purchase limits at the hold, the buyer's order list, live seat changes on a public channel per event, each business's venue library with versioned saves, event drafts filled in step by step (`PATCH` at a version, publish refuses an incomplete one with 422), a published event's name, date and description editable at its version |
 | 13 | Event lifecycle and admin controls: unpublish to draft, cancel with refunds, audit log | 🗓 planned |
 | 14 | Discovery: by city and by distance, public event data cached at the edge | ✅ done (TicketStudio's F4, 2026-12-14): lists by city and the cities on sale, a pin on venues and events (C15), near a point (C14), edge cache headers with ETag on the public reads; p95 under 6 ms at 200 reads/s |
-| 15 | Referrals and discounts, fixed or percentage, free tickets included (new `promotions` service) | 🗓 planned |
+| 15 | Referrals and discounts, fixed or percentage, free tickets included (new `promotions` service) | 🚧 in progress: the event names its business, the `promotions` service with its codes (C16) behind the gateway (TicketStudio's F5 slice a) |
 | 16 | Reporting: sales, occupancy, referrals, platform revenue (new `reporting` service) | 🗓 planned |
 | 17 | A real payment gateway (hosted checkout, signed webhooks, 3-D Secure) behind a provider port | 🗓 planned |
 | 18 | Data model and analytics: data contracts, a dimensional model, DuckDB / BigQuery, PII rules | 🗓 planned |

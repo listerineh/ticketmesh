@@ -46,6 +46,34 @@ func TestMatchLongestPrefixOnSegmentBoundary(t *testing.T) {
 	}
 }
 
+func TestAWildcardSegmentTakesOnlyItsPaths(t *testing.T) {
+	r := New([]config.Route{
+		{Prefix: "/v1/business", Upstream: mustURL(t, "http://catalog:1")},
+		{Prefix: "/v1/business/events/*/referrals", Upstream: mustURL(t, "http://promotions:1")},
+		{Prefix: "/v1/business/events/*/other/deeper", Upstream: mustURL(t, "http://deep:1")},
+	}, time.Second, quiet())
+
+	tests := []struct{ path, want string }{
+		{"/v1/business/events/e1/referrals", "promotions:1"},
+		{"/v1/business/events/e1/referrals/RADIO-K7Q", "promotions:1"},
+		{"/v1/business/events/e1", "catalog:1"},
+		{"/v1/business/events/e1/publish", "catalog:1"},
+		{"/v1/business/events//referrals", "catalog:1"}, // * needs a segment
+		{"/v1/business/events/e1/referralsx", "catalog:1"},
+		{"/v1/business/events", "catalog:1"},
+		{"/v1/business/venues", "catalog:1"},
+		{"/v1/business/events/e1/other/deeper/x", "deep:1"},
+	}
+	for _, tc := range tests {
+		if got := r.Match(tc.path); got != tc.want {
+			t.Errorf("Match(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+	if got := r.Prefix("/v1/business/events/e1/referrals"); got != "/v1/business/events/*/referrals" {
+		t.Errorf("Prefix names the path, not the pattern: %q", got)
+	}
+}
+
 func TestForwardsPathQueryAndHeaders(t *testing.T) {
 	var got *http.Request
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

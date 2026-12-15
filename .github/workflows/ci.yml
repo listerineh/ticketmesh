@@ -164,6 +164,34 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
+  promotions:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: promotions } }
+    services:
+      postgres:
+        image: postgres:17.6-alpine
+        env: { POSTGRES_USER: promotions, POSTGRES_PASSWORD: promotions, POSTGRES_DB: promotions_test }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U promotions -d promotions_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PROMOTIONS_TEST_DATABASE_URL: postgres://promotions:promotions@localhost:5432/promotions_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: { go-version-file: promotions/go.mod, cache-dependency-path: promotions/go.sum }
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - run: go mod verify
+      - run: go vet ./...
+      - name: tests (race detector, real Postgres)
+        run: go test -race -count=1 -v ./... 2>&1 | tee test.log
+      - name: integration tests must not be skipped in CI
+        run: "! grep -q -- '--- SKIP' test.log"
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   orders:
     runs-on: ubuntu-latest
     defaults: { run: { working-directory: orders } }
@@ -258,7 +286,7 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    needs: [contracts, gateway, identity, catalog, inventory, orders, payments, notifier]
+    needs: [contracts, gateway, identity, catalog, inventory, promotions, orders, payments, notifier]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -286,7 +314,7 @@ jobs:
       - name: e2e tests must not be skipped in CI
         run: "! grep -q -- '--- SKIP' e2e/test.log"
       - name: graceful stop
-        run: docker compose stop -t 20 && docker compose logs --no-color gateway catalog auth catalog-sidecar inventory inventory-sidecar orders orders-sidecar payments notifier notifier-sidecar | grep -E '"(draining|stopped)"'
+        run: docker compose stop -t 20 && docker compose logs --no-color gateway catalog auth catalog-sidecar inventory inventory-sidecar promotions promotions-sidecar orders orders-sidecar payments notifier notifier-sidecar | grep -E '"(draining|stopped)"'
       - name: install trivy 0.76.0 (release .deb, checksum verified)
         run: |
           base=https://github.com/aquasecurity/trivy/releases/download/v0.76.0
@@ -294,7 +322,7 @@ jobs:
           curl -fsSL "$base/trivy_0.76.0_checksums.txt" | grep ' trivy_0.76.0_Linux-64bit.deb$' | sha256sum -c -
           sudo dpkg -i trivy_0.76.0_Linux-64bit.deb
       # ADR 0012, item 7: a new advisory can turn this red without a code change; fix forward.
-      - name: scan the Dockerfiles and the seven images (fixable HIGH and CRITICAL fail)
+      - name: scan the Dockerfiles and the eight images (fixable HIGH and CRITICAL fail)
         run: scripts/scan-images.sh
       - name: keep the SBOMs
         if: always()

@@ -32,12 +32,17 @@ var untrustedHeaders = []string{"X-User-Id", "X-User-Roles", "X-User-Scopes", "T
 
 type route struct {
 	prefix string
+	segs   []string // prefix split on "/"; a "*" segment matches any one segment
+	wild   int      // how many "*" segments
 	name   string
 	proxy  *httputil.ReverseProxy
 }
 
-// Router is an http.Handler that forwards to the upstream with the longest
-// matching prefix.
+// Router is an http.Handler that forwards to the upstream with the most
+// specific matching prefix: the one with the most segments, and among those
+// the one with the fewest "*" wildcards. A "*" matches exactly one non-empty
+// segment, so /v1/business/events/*/referrals (promotions, C16) takes those
+// paths from /v1/business (catalog) and nothing else.
 type Router struct {
 	routes []route
 }
@@ -115,9 +120,19 @@ func NewWithOptions(routes []config.Route, opts Options) *Router {
 				apierr.Write(w, req, status, code, "upstream "+name+" failed")
 			},
 		}
-		r.routes = append(r.routes, route{prefix: cr.Prefix, name: name, proxy: rp})
+		segs := strings.Split(cr.Prefix, "/")
+		if cr.Prefix == "/" {
+			segs = []string{""}
+		}
+		r.routes = append(r.routes, route{prefix: cr.Prefix, segs: segs, wild: wildcards(segs), name: name, proxy: rp})
 	}
-	sort.SliceStable(r.routes, func(i, j int) bool { return len(r.routes[i].prefix) > len(r.routes[j].prefix) })
+	sort.SliceStable(r.routes, func(i, j int) bool {
+		a, b := r.routes[i], r.routes[j]
+		if len(a.segs) != len(b.segs) {
+			return len(a.segs) > len(b.segs)
+		}
+		return a.wild < b.wild
+	})
 	return r
 }
 
@@ -139,13 +154,43 @@ func (r *Router) Prefix(path string) string {
 }
 
 func (r *Router) match(path string) *route {
+	parts := strings.Split(path, "/")
 	for i := range r.routes {
-		p := r.routes[i].prefix
-		if p == "/" || path == p || strings.HasPrefix(path, p+"/") {
+		if r.routes[i].prefix == "/" || matches(r.routes[i].segs, parts) {
 			return &r.routes[i]
 		}
 	}
 	return nil
+}
+
+// matches reports whether the path's segments start with the prefix's, on
+// segment boundaries ("/v1/events" does not match "/v1/eventsx").
+func matches(prefix, path []string) bool {
+	if len(path) < len(prefix) {
+		return false
+	}
+	for i, seg := range prefix {
+		if seg == "*" {
+			if path[i] == "" {
+				return false
+			}
+			continue
+		}
+		if path[i] != seg {
+			return false
+		}
+	}
+	return true
+}
+
+func wildcards(segs []string) int {
+	n := 0
+	for _, s := range segs {
+		if s == "*" {
+			n++
+		}
+	}
+	return n
 }
 
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {

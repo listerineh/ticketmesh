@@ -1,0 +1,14 @@
+{
+  "code": "RADIO-K7Q",
+  "eventId": "e0000000-0000-4000-8000-000000000001",
+  "label": "Radio Cuenca",
+  "discount": {
+    "kind": "percent",
+    "percent": 20
+  },
+  "maxTickets": 50,
+  "active": true,
+  "used": false,
+  "createdAt": "2026-12-14T15:00:00Z",
+  "updatedAt": "2026-12-14T15:00:00Z"
+}
