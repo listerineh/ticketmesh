@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/http/promotions.visit.v1.schema.json",
+  "title": "promotions.visit v1",
+  "description": "A referral link opened, sent by TicketStudio's BFF from `/r/{code}`. `visitorHash` is the SHA-256, in hex, of a random visitor id the BFF keeps in a cookie: never an IP. Public, rate-limited. Contract: C17. Sent by ticketmesh: POST /v1/referrals/{code}/visits (request body). Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "type": "object",
+  "properties": {
+    "visitorHash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "required": [
+    "visitorHash"
+  ]
+}

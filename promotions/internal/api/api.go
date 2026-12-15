@@ -1,7 +1,8 @@
 // Package api serves C16: a business's referral codes on its published
-// events, under /v1/business/events/{id}/referrals. The auth sidecar in front
-// verifies the token and the business role and sets X-User-Id and
-// X-Business-Id; handlers trust only those headers.
+// events, under /v1/business/events/{id}/referrals, and C17: a referral link
+// opened, at POST /v1/referrals/{code}/visits. The auth sidecar in front
+// verifies the token and the business role for C16 and sets X-User-Id and
+// X-Business-Id; handlers trust only those headers. C17 is public.
 package api
 
 import (
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/listerineh/ticketmesh/promotions/internal/httpx"
@@ -26,6 +28,7 @@ type Store interface {
 	Create(ctx context.Context, businessID string, r store.Referral, now time.Time) (store.Referral, error)
 	Update(ctx context.Context, businessID, eventID, code string, p store.Patch, now time.Time) (store.Referral, error)
 	List(ctx context.Context, businessID, eventID string, limit int, after *store.Cursor) ([]store.Referral, bool, error)
+	Visit(ctx context.Context, code, visitorHash string, now time.Time) (store.Visit, error)
 }
 
 // Config of the API.
@@ -60,6 +63,7 @@ func New(s Store, cfg Config) http.Handler {
 	mux.HandleFunc("GET /v1/business/events/{id}/referrals", a.list)
 	mux.HandleFunc("POST /v1/business/events/{id}/referrals", a.create)
 	mux.HandleFunc("PATCH /v1/business/events/{id}/referrals/{code}", a.update)
+	mux.HandleFunc("POST /v1/referrals/{code}/visits", a.visit)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -306,4 +310,46 @@ func notFound(w http.ResponseWriter, r *http.Request, message string) {
 func (a *api) internal(w http.ResponseWriter, r *http.Request, err error) {
 	a.cfg.Logger.ErrorContext(r.Context(), "internal error", "err", err, "path", r.URL.Path)
 	httpx.WriteError(w, r, http.StatusInternalServerError, "internal", "internal error")
+}
+
+// The wire shape of a visit (contracts promotions.visit-result, C17).
+type visitJSON struct {
+	Code      string `json:"code"`
+	Label     string `json:"label"`
+	Active    bool   `json:"active"`
+	EventID   string `json:"eventId"`
+	EventSlug string `json:"eventSlug"`
+	Counted   bool   `json:"counted"`
+}
+
+// visit is C17: where a code leads, counting the visit once per code,
+// visitor and UTC day. The code is matched in upper case, as codes are
+// stored. Public: TicketStudio's BFF calls it from /r/{code}.
+func (a *api) visit(w http.ResponseWriter, r *http.Request) {
+	code := strings.ToUpper(r.PathValue("code"))
+	if !codeRe.MatchString(code) {
+		notFound(w, r, "referral "+r.PathValue("code")+" not found")
+		return
+	}
+	f, ok := body(w, r)
+	if !ok {
+		return
+	}
+	hash, details := readVisit(f)
+	if len(details) > 0 {
+		httpx.WriteValidation(w, r, details)
+		return
+	}
+	v, err := a.s.Visit(r.Context(), code, hash, a.cfg.Now())
+	if errors.Is(err, store.ErrNotFound) {
+		notFound(w, r, "referral "+code+" not found")
+		return
+	}
+	if err != nil {
+		a.internal(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, visitJSON{
+		Code: v.Code, Label: v.Label, Active: v.Active, EventID: v.EventID, EventSlug: v.EventSlug, Counted: v.Counted,
+	})
 }

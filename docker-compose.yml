@@ -28,7 +28,7 @@ services:
       GATEWAY_ADDR: ":8080"
       # catalog:4000 is the catalog's sidecar; the catalog itself listens on
       # loopback only and cannot be reached from the gateway.
-      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/business=http://catalog:4000,/v1/business/events/*/referrals=http://promotions:4000,/v1/inventory=http://inventory:4000,/v1/orders=http://orders:4000,/v1/notifications=http://notifier:4000,/v1/auth=http://auth:8081,/v1/admin=http://auth:8081,/.well-known=http://auth:8081"
+      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/business=http://catalog:4000,/v1/business/events/*/referrals=http://promotions:4000,/v1/referrals=http://promotions:4000,/v1/inventory=http://inventory:4000,/v1/orders=http://orders:4000,/v1/notifications=http://notifier:4000,/v1/auth=http://auth:8081,/v1/admin=http://auth:8081,/.well-known=http://auth:8081"
       GATEWAY_UPSTREAM_TIMEOUT: 5s
       GATEWAY_REQUEST_TIMEOUT: 10s
       GATEWAY_DRAIN_DELAY: 1s
@@ -38,6 +38,9 @@ services:
       GATEWAY_RATELIMIT_WRITE_BURST: "200"
       GATEWAY_RATELIMIT_READ_RPS: "200"
       GATEWAY_RATELIMIT_READ_BURST: "400"
+      # C17: referral links opened, all from TicketStudio's BFF (phase 15 b).
+      GATEWAY_RATELIMIT_VISIT_RPS: "200"
+      GATEWAY_RATELIMIT_VISIT_BURST: "400"
       # Circuit breaker per upstream: >= 50% of >= 20 calls failing in 10 s
       # opens it for 5 s (the defaults, spelled out).
       GATEWAY_BREAKER_WINDOW: 10s
@@ -504,8 +507,9 @@ services:
       SIDECAR_JWKS_URL: "http://auth:8081/.well-known/jwks.json"
       SIDECAR_ISSUER: "http://auth:8081"
       SIDECAR_AUDIENCE: ticketmesh
-      # C16: a business's codes, members only (ADR 0013).
-      SIDECAR_POLICY: "GET /v1/business=role:business;POST /v1/business=role:business;PATCH /v1/business=role:business"
+      # C16: a business's codes, members only (ADR 0013). C17: a referral link
+      # opened, public (TicketStudio's BFF calls it from /r/{code}).
+      SIDECAR_POLICY: "GET /v1/business=role:business;POST /v1/business=role:business;PATCH /v1/business=role:business;POST /v1/referrals=public"
       SIDECAR_DRAIN_DELAY: 1s
     depends_on:
       # restart: recreated with promotions, as inventory's sidecar is (ADR 0012).

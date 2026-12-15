@@ -106,7 +106,7 @@ flowchart LR
     client -->|HTTPS| gw
     gw -->|/v1/events| sc
     gw -->|/v1/inventory| isc
-    gw -->|/v1/business/events/*/referrals| psc
+    gw -->|/v1/business/events/*/referrals<br/>/v1/referrals| psc
     gw -->|/v1/orders| osc
     gw -->|/v1/notifications · WebSocket| nsc
     gw -->|/v1/auth, /.well-known| auth
@@ -394,7 +394,7 @@ El gateway rechaza lo que no puede atender antes de que cueste algo más abajo. 
 
 ```mermaid
 flowchart LR
-    req([petición]) --> rl{rate limit<br/><sub>token bucket por IP<br/>escrituras estricto, lecturas holgado</sub>}
+    req([petición]) --> rl{rate limit<br/><sub>token bucket por IP<br/>escrituras estricto, lecturas holgado,<br/>visitas de referidos aparte</sub>}
     rl -->|sin presupuesto| r429[429 + Retry-After]
     rl -->|ok| dl[deadline<br/><sub>X-Request-Deadline = ahora + 10 s</sub>]
     dl --> cb{circuit breaker<br/><sub>por upstream</sub>}
@@ -490,7 +490,7 @@ Las validaciones de Terraform rechazan una región de pago, un disco que pase lo
 | [`identity`](identity/) · sidecar | Go | caché de JWKS | Política por ruta que niega por defecto, verificación de token y rol, headers de identidad confiables (incluido el negocio de quien llama) | listo |
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | API de MongoDB | Eventos y layout del mapa de asientos, la biblioteca de locales de cada negocio, paginación por cursor. Publicar escribe en un outbox transaccional, y un relay lo envía a NATS. | listo |
 | [`inventory`](inventory/) | Go | Postgres | Crea los asientos a partir de `catalog.event.published` (inbox, DLQ). API de disponibilidad. Holds de asientos: atómicos, idempotentes, con TTL y barrido. gRPC `Hold/Confirm/Release/Get` para servicios. | listo |
-| [`promotions`](promotions/) | Go | Postgres | Los códigos de referido de un negocio en sus eventos publicados (C16): únicos en toda la plataforma, con descuento fijo o porcentual y un tope opcional. Sabe de qué negocio es cada evento por `catalog.event.published`. | en curso (fase 15) |
+| [`promotions`](promotions/) | Go | Postgres | Los códigos de referido de un negocio en sus eventos publicados (C16): únicos en toda la plataforma, con descuento fijo o porcentual y un tope opcional. Un enlace abierto (C17, público) responde el evento del código y cuenta una visita por visitante y día. Sabe de qué negocio es cada evento y su slug por `catalog.event.published`. | en curso (fase 15) |
 | [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Colocación idempotente de órdenes (`Idempotency-Key`) sobre holds por gRPC, token de servicio, outbox → NATS. La saga de pagos: confirmar, liberar, reembolsar, expirar. Órdenes desde el hold del propio comprador (C5, fase 12). Las órdenes del comprador, de la más nueva a la más vieja, con un cursor keyset opaco (`GET /v1/orders`, C6). | listo |
 | [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Cobros y reembolsos a partir de eventos de órdenes, idempotentes por orden y por pago. Proveedor simulado elegido por token, con fallos transitorios. | listo |
 | [`notifier`](notifier/) | Node 22 · TypeScript · Fastify | API de MongoDB | El resultado de cada orden al comprador por WebSocket (ticket de un solo uso), API de historial, reparto entre réplicas por NATS core. | listo |
@@ -523,7 +523,7 @@ Las validaciones de Terraform rechazan una región de pago, un disco que pase lo
   - El dinero cobrado por asientos perdidos se reembolsa con `orders.refund.requested`.
   - El e2e cubre aprobado, rechazado, sin token y proveedor inestable ([ADR 0007](docs/adr/0007-payment-saga-by-events.md)).
 - **Aguantar la carga.**
-  - Rate limit por IP (presupuestos separados para escrituras y lecturas), un circuit breaker por upstream que deja de llamar a un servicio que falla, y un deadline que respetan el sidecar y orders.
+  - Rate limit por IP (presupuestos separados para escrituras, lecturas y visitas de referidos, que llegan todas desde el BFF de TicketStudio), un circuit breaker por upstream que deja de llamar a un servicio que falla, y un deadline que respetan el sidecar y orders.
   - k6 sobre los holds: 500 compradores sobre 100 asientos → exactamente 100 holds; 200 holds/s con p99 de 3,59 ms; 600 holds/s sostenidos ([ADR 0008](docs/adr/0008-notifier-and-gateway-resilience.md), [ADR 0005](docs/adr/0005-seat-holds-in-postgres.md)).
 - **Entrega al menos una vez, efectos una sola vez.**
   - Outbox transaccional en el productor.

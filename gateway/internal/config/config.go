@@ -33,9 +33,12 @@ type Config struct {
 	// as X-Request-Deadline. WebSocket upgrades are exempt.
 	RequestTimeout time.Duration
 
-	// Rate limits per client IP; a zero rate disables a class.
-	WriteRate, ReadRate   float64
-	WriteBurst, ReadBurst int
+	// Rate limits per client IP; a zero rate disables a class. Visits are
+	// referral links opened (C17), which reach the gateway from TicketStudio's
+	// BFF, one address for every visitor: their own class, so they never use
+	// up the BFF's budget for holds and orders (phase 15 slice b).
+	WriteRate, ReadRate, VisitRate    float64
+	WriteBurst, ReadBurst, VisitBurst int
 	// TrustedProxies are the load balancers whose X-Forwarded-For we believe.
 	TrustedProxies []netip.Prefix
 
@@ -74,6 +77,10 @@ func Load(getenv func(string) string) (Config, error) {
 	cfg.ReadRate, err = float(getenv, "GATEWAY_RATELIMIT_READ_RPS", 50)
 	errs = append(errs, err)
 	cfg.ReadBurst, err = integer(getenv, "GATEWAY_RATELIMIT_READ_BURST", 100)
+	errs = append(errs, err)
+	cfg.VisitRate, err = float(getenv, "GATEWAY_RATELIMIT_VISIT_RPS", 50)
+	errs = append(errs, err)
+	cfg.VisitBurst, err = integer(getenv, "GATEWAY_RATELIMIT_VISIT_BURST", 100)
 	errs = append(errs, err)
 	for _, raw := range strings.Split(getenv("GATEWAY_TRUSTED_PROXIES"), ",") {
 		if raw = strings.TrimSpace(raw); raw == "" {

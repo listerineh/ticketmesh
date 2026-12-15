@@ -128,12 +128,15 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	return applied, tx.Commit(ctx)
 }
 
-// RecordPublished remembers that businessID owns the published eventID.
-// A redelivery changes nothing: an event is published once, by one business.
-func (s *Store) RecordPublished(ctx context.Context, eventID, businessID string) error {
+// RecordPublished remembers that businessID owns the published eventID, and
+// its slug. The owner never changes once recorded: an event is published
+// once, by one business. The slug is filled in on a redelivery, so an event
+// recorded before slugs were kept gets one when its message is read again.
+func (s *Store) RecordPublished(ctx context.Context, eventID, businessID, slug string) error {
 	_, err := s.pool.Exec(ctx,
-		`INSERT INTO published_events (event_id, business_id) VALUES ($1, $2) ON CONFLICT (event_id) DO NOTHING`,
-		eventID, businessID)
+		`INSERT INTO published_events (event_id, business_id, slug) VALUES ($1, $2, $3)
+		 ON CONFLICT (event_id) DO UPDATE SET slug = EXCLUDED.slug`,
+		eventID, businessID, slug)
 	return err
 }
 
@@ -302,4 +305,51 @@ func (s *Store) List(ctx context.Context, businessID, eventID string, limit int,
 		return out[:limit], true, nil
 	}
 	return out, false, nil
+}
+
+// Visit is where a code leads (C17), and whether this visit counted.
+type Visit struct {
+	Code      string
+	Label     string
+	Active    bool
+	EventID   string
+	EventSlug string
+	Counted   bool
+}
+
+// Visit records a visit to code by visitorHash on now's UTC day, once per
+// code, visitor and day, and never for a code that is off. ErrNotFound for
+// an unknown code, or one whose event has no slug yet.
+func (s *Store) Visit(ctx context.Context, code, visitorHash string, now time.Time) (Visit, error) {
+	var v Visit
+	var slug *string
+	err := s.pool.QueryRow(ctx, `
+		SELECT r.code, r.label, r.active, r.event_id::text, p.slug
+		FROM referrals r JOIN published_events p USING (event_id)
+		WHERE r.code = $1`, code).Scan(&v.Code, &v.Label, &v.Active, &v.EventID, &slug)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && slug == nil) {
+		return Visit{}, ErrNotFound
+	}
+	if err != nil {
+		return Visit{}, err
+	}
+	v.EventSlug = *slug
+	if !v.Active {
+		return v, nil
+	}
+	tag, err := s.pool.Exec(ctx,
+		`INSERT INTO referral_visits (code, day, visitor_hash) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+		v.Code, now.UTC().Format(time.DateOnly), visitorHash)
+	if err != nil {
+		return Visit{}, err
+	}
+	v.Counted = tag.RowsAffected() == 1
+	return v, nil
+}
+
+// Visits counts a code's visits so far (slice d's results read this).
+func (s *Store) Visits(ctx context.Context, code string) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM referral_visits WHERE code = $1`, code).Scan(&n)
+	return n, err
 }

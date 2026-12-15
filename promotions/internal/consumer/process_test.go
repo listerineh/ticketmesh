@@ -11,14 +11,17 @@ import (
 
 type fakeStore struct {
 	got [][2]string
-	err error
+	// slugs holds the slug recorded with each event, in order.
+	slugs []string
+	err   error
 }
 
-func (f *fakeStore) RecordPublished(_ context.Context, eventID, businessID string) error {
+func (f *fakeStore) RecordPublished(_ context.Context, eventID, businessID, slug string) error {
 	if f.err != nil {
 		return f.err
 	}
 	f.got = append(f.got, [2]string{eventID, businessID})
+	f.slugs = append(f.slugs, slug)
 	return nil
 }
 
@@ -40,6 +43,9 @@ func TestRecordsTheOwnerOfAPublishedEvent(t *testing.T) {
 	want := [2]string{"7c9e6679-7425-40de-944b-e07fc1f90ae8", "c0000000-0000-4000-8000-000000000001"}
 	if len(s.got) != 1 || s.got[0] != want {
 		t.Fatalf("recorded %v, want %v", s.got, want)
+	}
+	if len(s.slugs) != 1 || s.slugs[0] == "" {
+		t.Fatalf("slugs = %v, want the example's", s.slugs)
 	}
 }
 

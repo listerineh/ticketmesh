@@ -25,3 +25,10 @@ Phase 15 adds referral codes with discounts (TicketStudio's F5, its `SPEC-referr
 - One more service, database and sidecar in Compose, CI, `make up` and `scripts/check-images.sh`. On GCP it maps as `inventory` does ([ADR 0009](0009-gcp-cloud-run-and-pubsub.md)).
 - Events published before `promotions` first starts reach it by replay from the stream's start.
 - A business's code list depends on the event feed: an event published a moment ago may answer 404 until its message arrives, usually within a second (the e2e measures seats visible about 1 s after publish).
+
+## Addendum, 2026-12-15: visits (C17, phase 15 slice b)
+
+- `POST /v1/referrals/{code}/visits` is public (its sidecar's policy says so) and answers where a code leads: its event's id and slug, so TicketStudio's BFF can redirect `/r/{code}` to the event's own address. `promotions` keeps each published event's slug beside its business, from the same `catalog.event.published` message.
+- A visit counts once per code, visitor and UTC day (a primary key on the three), and never for a code that is off. The visitor is a SHA-256 of the BFF's random visitor id: `promotions` never sees an IP.
+- The gateway gives visits their own rate-limit bucket. Every visit reaches it from the BFF, one address, which is not a trusted proxy, so a burst of links opened would otherwise spend the BFF's write budget for holds and orders. The BFF limits `/r` per visitor itself.
+- Events recorded before slugs were kept: the consumer's durable became `promotions-v2`, which reads `CATALOG` from its start and fills their slugs in from the messages the stream still holds (7 days); the former durable is deleted at start. A code of an older event answers 404 to a visit until its event is published again.

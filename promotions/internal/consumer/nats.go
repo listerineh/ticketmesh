@@ -23,7 +23,12 @@ import (
 const (
 	CatalogStream = "CATALOG" // owned by the catalog (producer)
 	DLQStream     = "DLQ"     // owned by consumers
-	Durable       = "promotions"
+	// Durable is v2 since phase 15 slice (b): a new durable reads CATALOG from
+	// its start (DeliverAll), so events recorded before slugs were kept get
+	// theirs from the messages the stream still holds (7 days).
+	Durable = "promotions-v2"
+	// formerDurable is v1's, deleted at start so it does not linger unread.
+	formerDurable = "promotions"
 	MaxDeliver    = 5
 )
 
@@ -67,6 +72,10 @@ func (r *Runner) Run(ctx context.Context) error {
 			return nil
 		case <-time.After(2 * time.Second):
 		}
+	}
+
+	if err := r.JS.DeleteConsumer(ctx, CatalogStream, formerDurable); err != nil && !errors.Is(err, jetstream.ErrConsumerNotFound) {
+		r.Logger.Warn("former consumer not deleted", "durable", formerDurable, "err", err)
 	}
 
 	cons, err := r.JS.CreateOrUpdateConsumer(ctx, CatalogStream, jetstream.ConsumerConfig{

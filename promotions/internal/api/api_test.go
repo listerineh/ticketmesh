@@ -30,6 +30,9 @@ type fakeStore struct {
 	items    []store.Referral
 	more     bool
 	err      error
+	// visit is what Visit answers; visited is the code and hash it was asked.
+	visit   store.Visit
+	visited [2]string
 }
 
 func (f *fakeStore) Ping(context.Context) error { return nil }
@@ -54,6 +57,11 @@ func (f *fakeStore) Update(_ context.Context, b, _, code string, p store.Patch, 
 func (f *fakeStore) List(_ context.Context, b, _ string, limit int, after *store.Cursor) ([]store.Referral, bool, error) {
 	f.business, f.limit, f.after = b, limit, after
 	return f.items, f.more, f.err
+}
+
+func (f *fakeStore) Visit(_ context.Context, code, hash string, _ time.Time) (store.Visit, error) {
+	f.visited = [2]string{code, hash}
+	return f.visit, f.err
 }
 
 func serve(t *testing.T, s *fakeStore, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
@@ -277,5 +285,49 @@ func TestCallerWithoutIdentityOrBusiness(t *testing.T) {
 	}
 	if rec := serve(t, &fakeStore{}, "GET", base, "", map[string]string{"X-User-Id": "u-1"}); rec.Code != http.StatusForbidden {
 		t.Fatalf("no business: %d", rec.Code)
+	}
+}
+
+func TestAVisitAnswersWhereTheCodeLeads(t *testing.T) {
+	hash := strings.Repeat("a", 64)
+	s := &fakeStore{visit: store.Visit{Code: "RADIO-K7Q", Label: "Radio Cuenca", Active: true, EventID: eventID, EventSlug: "sample-night", Counted: true}}
+	// Public: no identity headers.
+	rec := serve(t, s, "POST", "/v1/referrals/radio-k7q/visits", `{"visitorHash":"`+hash+`"}`, map[string]string{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if s.visited != [2]string{"RADIO-K7Q", hash} {
+		t.Fatalf("asked %v, want the code in upper case", s.visited)
+	}
+	want := map[string]any{"code": "RADIO-K7Q", "label": "Radio Cuenca", "active": true, "eventId": eventID, "eventSlug": "sample-night", "counted": true}
+	got := decode(t, rec)
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("%s = %v, want %v (%v)", k, got[k], v, got)
+		}
+	}
+}
+
+func TestAVisitErrors(t *testing.T) {
+	hash := `{"visitorHash":"` + strings.Repeat("a", 64) + `"}`
+	for _, c := range []struct {
+		name, path, body string
+		err              error
+		status           int
+		code             string
+	}{
+		{"unknown code", "/v1/referrals/NOPE-123/visits", hash, store.ErrNotFound, 404, "not_found"},
+		{"not a code", "/v1/referrals/a!/visits", hash, nil, 404, "not_found"},
+		{"an IP, not a hash", "/v1/referrals/RADIO-K7Q/visits", `{"visitorHash":"203.0.113.7"}`, nil, 400, "validation_failed"},
+		{"no hash", "/v1/referrals/RADIO-K7Q/visits", `{}`, nil, 400, "validation_failed"},
+		{"an extra field", "/v1/referrals/RADIO-K7Q/visits", `{"visitorHash":"` + strings.Repeat("a", 64) + `","ip":"x"}`, nil, 400, "validation_failed"},
+		{"the store fails", "/v1/referrals/RADIO-K7Q/visits", hash, errors.New("down"), 500, "internal"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rec := serve(t, &fakeStore{err: c.err}, "POST", c.path, c.body, map[string]string{})
+			if rec.Code != c.status || errCode(t, rec) != c.code {
+				t.Fatalf("status %d %s, want %d %s", rec.Code, rec.Body, c.status, c.code)
+			}
+		})
 	}
 }

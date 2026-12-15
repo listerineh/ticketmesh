@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -55,6 +56,9 @@ func ClientIP(trusted []netip.Prefix) func(*http.Request) string {
 	}
 }
 
+// visitRe is C17, a referral link opened: POST /v1/referrals/{code}/visits.
+var visitRe = regexp.MustCompile(`^/v1/referrals/[^/]+/visits$`)
+
 // isRead is the lenient class: safe methods that change nothing.
 func isRead(method string) bool {
 	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
@@ -63,8 +67,10 @@ func isRead(method string) bool {
 // RateLimit refuses requests over the client's budget with 429. Writes and
 // reads have separate buckets: a burst of page views must not use up the
 // budget for placing an order, and the strict one protects the expensive
-// paths (holds, orders, logins). Probes are never limited.
-func RateLimit(writes, reads *ratelimit.Limiter, clientIP func(*http.Request) string, onLimited func(class string)) Middleware {
+// paths (holds, orders, logins). Referral visits (C17) have a third bucket:
+// they come from TicketStudio's BFF, so a burst of links opened must not use
+// up its budget for orders. Probes are never limited.
+func RateLimit(writes, reads, visits *ratelimit.Limiter, clientIP func(*http.Request) string, onLimited func(class string)) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
@@ -72,8 +78,11 @@ func RateLimit(writes, reads *ratelimit.Limiter, clientIP func(*http.Request) st
 				return
 			}
 			l, class := writes, "write"
-			if isRead(r.Method) {
+			switch {
+			case isRead(r.Method):
 				l, class = reads, "read"
+			case r.Method == http.MethodPost && visitRe.MatchString(r.URL.Path):
+				l, class = visits, "visit"
 			}
 			if !l.Enabled() {
 				next.ServeHTTP(w, r)

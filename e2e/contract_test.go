@@ -63,6 +63,7 @@ var routes = []struct {
 	{"GET", regexp.MustCompile(`^/v1/business/events/[^/]+/referrals$`), "promotions.referral-page"},
 	{"POST", regexp.MustCompile(`^/v1/business/events/[^/]+/referrals$`), "promotions.referral"},
 	{"PATCH", regexp.MustCompile(`^/v1/business/events/[^/]+/referrals/[^/]+$`), "promotions.referral"},
+	{"POST", regexp.MustCompile(`^/v1/referrals/[^/]+/visits$`), "promotions.visit-result"},
 }
 
 var errorDetails = map[string]string{

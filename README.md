@@ -106,7 +106,7 @@ flowchart LR
     client -->|HTTPS| gw
     gw -->|/v1/events| sc
     gw -->|/v1/inventory| isc
-    gw -->|/v1/business/events/*/referrals| psc
+    gw -->|/v1/business/events/*/referrals<br/>/v1/referrals| psc
     gw -->|/v1/orders| osc
     gw -->|/v1/notifications · WebSocket| nsc
     gw -->|/v1/auth, /.well-known| auth
@@ -394,7 +394,7 @@ The gateway refuses what it cannot serve before it costs anything downstream. Th
 
 ```mermaid
 flowchart LR
-    req([request]) --> rl{rate limit<br/><sub>token bucket per IP<br/>writes strict, reads lenient</sub>}
+    req([request]) --> rl{rate limit<br/><sub>token bucket per IP<br/>writes strict, reads lenient,<br/>referral visits their own</sub>}
     rl -->|over budget| r429[429 + Retry-After]
     rl -->|ok| dl[deadline<br/><sub>X-Request-Deadline = now + 10 s</sub>]
     dl --> cb{circuit breaker<br/><sub>per upstream</sub>}
@@ -490,7 +490,7 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
 | [`identity`](identity/) · sidecar | Go | JWKS cache | Default-deny route policy, token and role checks, trusted identity headers (the caller's business included) | done |
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | MongoDB API | Events and seat-map layouts, each business's venue library, keyset pagination. Publish writes to a transactional outbox, and a relay sends it to NATS. | done |
 | [`inventory`](inventory/) | Go | Postgres | Materialises seats from `catalog.event.published` (inbox, DLQ). Availability API. Seat holds: atomic, idempotent, TTL, swept. gRPC `Hold/Confirm/Release/Get` for services. | done |
-| [`promotions`](promotions/) | Go | Postgres | A business's referral codes on its published events (C16): unique across the platform, a fixed or percentage discount, an optional cap. Learns each event's business from `catalog.event.published`. | in progress (phase 15) |
+| [`promotions`](promotions/) | Go | Postgres | A business's referral codes on its published events (C16): unique across the platform, a fixed or percentage discount, an optional cap. A link opened (C17, public) answers the code's event and counts one visit per visitor and day. Learns each event's business and slug from `catalog.event.published`. | in progress (phase 15) |
 | [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Idempotent order placement (`Idempotency-Key`) over gRPC seat holds, service token, outbox → NATS. The payment saga: confirm, release, refund, expiry. Orders from the buyer's own hold (C5, phase 12). The buyer's orders, newest first, by an opaque keyset cursor (`GET /v1/orders`, C6). | done |
 | [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Charges and refunds from order events, idempotent by order and payment id. Simulated provider chosen by token, with transient failures. | done |
 | [`notifier`](notifier/) | Node 22 · TypeScript · Fastify | MongoDB API | Order outcomes to the buyer over WebSocket (single-use ticket), history API, fan-out across replicas on core NATS. | done |
@@ -523,7 +523,7 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
   - Money taken for lost seats is refunded through `orders.refund.requested`.
   - E2E covers approved, declined, no token and a flaky provider ([ADR 0007](docs/adr/0007-payment-saga-by-events.md)).
 - **Holding up under load.**
-  - Per-IP rate limit (separate write and read budgets), a circuit breaker per upstream that stops calling a failing service, and a deadline that the sidecar and orders honour.
+  - Per-IP rate limit (separate budgets for writes, reads and referral visits, which all come from TicketStudio's BFF), a circuit breaker per upstream that stops calling a failing service, and a deadline that the sidecar and orders honour.
   - k6 on the hold path: 500 buyers on 100 seats → exactly 100 holds; 200 holds/s at p99 3.59 ms; 600 holds/s sustained ([ADR 0008](docs/adr/0008-notifier-and-gateway-resilience.md), [ADR 0005](docs/adr/0005-seat-holds-in-postgres.md)).
 - **At-least-once delivery, exactly-once effects.**
   - Transactional outbox in the producer.

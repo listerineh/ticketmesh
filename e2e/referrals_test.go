@@ -12,7 +12,8 @@ import (
 // referral codes for its published events through the gateway (C16). promotions learns who owns
 // an event from catalog.event.published, so the first code waits for that message; a draft, a
 // rival's event and an unknown one are all 404, a code is unique across the platform, and the
-// list pages the newest first.
+// list pages the newest first. Slice (b), task b2: a link opened (C17) answers where the code
+// leads, counts a visitor once a code and UTC day, and never counts a code that is off.
 func TestBusinessReferralCodes(t *testing.T) {
 	base := gatewayURL(t)
 	admin := login(t, base, adminCreds())
@@ -134,6 +135,61 @@ func TestBusinessReferralCodes(t *testing.T) {
 		}
 		if r, b := do(t, http.MethodPatch, referrals(published)+"/"+radio, map[string]any{}, bearer(owner)); r.StatusCode != http.StatusBadRequest || codeOf(b) != "validation_failed" {
 			t.Fatalf("an empty patch: %d %s", r.StatusCode, b)
+		}
+	})
+	t.Run("a link opened leads to the event and counts once a visitor and day (C17)", func(t *testing.T) {
+		r, b := do(t, http.MethodGet, base+"/v1/events/"+published, nil, nil)
+		var ev struct{ Slug string }
+		if r.StatusCode != http.StatusOK || json.Unmarshal(b, &ev) != nil || ev.Slug == "" {
+			t.Fatalf("the event: %d %s", r.StatusCode, b)
+		}
+		link := code("LINK")
+		if r, b := do(t, http.MethodPost, referrals(published), body(link), bearer(owner)); r.StatusCode != http.StatusCreated {
+			t.Fatalf("the code: %d %s", r.StatusCode, b)
+		}
+		type visit struct {
+			Code      string `json:"code"`
+			Active    bool   `json:"active"`
+			EventID   string `json:"eventId"`
+			EventSlug string `json:"eventSlug"`
+			Counted   bool   `json:"counted"`
+		}
+		ana, ben := map[string]any{"visitorHash": strings.Repeat("a", 64)}, map[string]any{"visitorHash": strings.Repeat("b", 64)}
+		raw, _ := json.Marshal(ana)
+		if err := validateContract("promotions.visit", raw); err != nil {
+			t.Fatal(err)
+		}
+		open := func(c string, who map[string]any) visit {
+			t.Helper()
+			// Public: TicketStudio's BFF calls it with no token.
+			r, b := do(t, http.MethodPost, base+"/v1/referrals/"+c+"/visits", who, nil)
+			var v visit
+			if r.StatusCode != http.StatusOK || json.Unmarshal(b, &v) != nil {
+				t.Fatalf("visit %s: %d %s", c, r.StatusCode, b)
+			}
+			return v
+		}
+		first := open(strings.ToLower(link), ana)
+		if first.Code != link || first.EventID != published || first.EventSlug != ev.Slug || !first.Active || !first.Counted {
+			t.Fatalf("first visit, the code typed in lower case: %+v", first)
+		}
+		if again := open(link, ana); again.Counted {
+			t.Fatalf("the same visitor again that day counted: %+v", again)
+		}
+		if other := open(link, ben); !other.Counted {
+			t.Fatalf("another visitor did not count: %+v", other)
+		}
+		if r, b := do(t, http.MethodPatch, referrals(published)+"/"+link, map[string]any{"active": false}, bearer(owner)); r.StatusCode != http.StatusOK {
+			t.Fatalf("turn off: %d %s", r.StatusCode, b)
+		}
+		if off := open(link, map[string]any{"visitorHash": strings.Repeat("c", 64)}); off.Active || off.Counted || off.EventSlug != ev.Slug {
+			t.Fatalf("a code that is off still leads to the event, uncounted: %+v", off)
+		}
+		if r, b := do(t, http.MethodPost, base+"/v1/referrals/NOPE-"+strings.ToUpper(suffix())+"/visits", ana, nil); r.StatusCode != http.StatusNotFound || codeOf(b) != "not_found" {
+			t.Fatalf("an unknown code: %d %s", r.StatusCode, b)
+		}
+		if r, b := do(t, http.MethodPost, base+"/v1/referrals/"+link+"/visits", map[string]any{"visitorHash": "203.0.113.7"}, nil); r.StatusCode != http.StatusBadRequest || codeOf(b) != "validation_failed" {
+			t.Fatalf("an IP for a visitor: %d %s", r.StatusCode, b)
 		}
 	})
 	t.Run("buyers and anonymous callers are refused", func(t *testing.T) {

@@ -40,6 +40,7 @@ func TestDecodesTheSharedExamples(t *testing.T) {
 		MessageID:  "5f1d2a8e-6c3b-4d7a-9e21-0b8c4f6a2d19",
 		EventID:    "7c9e6679-7425-40de-944b-e07fc1f90ae8",
 		BusinessID: "c0000000-0000-4000-8000-000000000001",
+		Slug:       "sample-band-live",
 	}
 	if v2 != want {
 		t.Fatalf("v2 = %+v, want %+v", v2, want)
@@ -86,5 +87,15 @@ func TestRefusesWhatItCannotTrust(t *testing.T) {
 	}
 	if _, err := DecodeEventPublished([]byte("{")); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("broken JSON: err = %v", err)
+	}
+}
+
+func TestASlugThatIsNotAnAddressIsRefused(t *testing.T) {
+	for _, slug := range []any{"Sample Night", "", "-night", nil} {
+		m := example(t, "catalog.event.published.v2.json")
+		m["data"].(map[string]any)["slug"] = slug
+		if _, err := DecodeEventPublished(encode(t, m)); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("slug %v: %v, want ErrInvalid", slug, err)
+		}
 	}
 }

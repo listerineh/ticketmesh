@@ -36,6 +36,7 @@ type Server struct {
 	client   *http.Client
 	writes   *ratelimit.Limiter
 	reads    *ratelimit.Limiter
+	visits   *ratelimit.Limiter
 	limited  metric.Int64Counter
 }
 
@@ -66,6 +67,7 @@ func New(cfg config.Config, logger *slog.Logger) *Server {
 		client:  &http.Client{Timeout: time.Second},
 		writes:  ratelimit.New(cfg.WriteRate, cfg.WriteBurst, maxKeys, nil),
 		reads:   ratelimit.New(cfg.ReadRate, cfg.ReadBurst, maxKeys, nil),
+		visits:  ratelimit.New(cfg.VisitRate, cfg.VisitBurst, maxKeys, nil),
 		limited: limited,
 	}
 }
@@ -90,7 +92,7 @@ func (s *Server) Handler() http.Handler {
 		middleware.TraceID(),
 		middleware.AccessLog(s.logger, local),
 		// Cheapest refusal first: an over-budget client costs no upstream work.
-		middleware.RateLimit(s.writes, s.reads, middleware.ClientIP(s.cfg.TrustedProxies), func(class string) {
+		middleware.RateLimit(s.writes, s.reads, s.visits, middleware.ClientIP(s.cfg.TrustedProxies), func(class string) {
 			s.limited.Add(context.Background(), 1, metric.WithAttributes(attribute.String("class", class)))
 		}),
 		middleware.Deadline(s.cfg.RequestTimeout, nil),

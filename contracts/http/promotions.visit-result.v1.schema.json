@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/http/promotions.visit-result.v1.schema.json",
+  "title": "promotions.visit-result v1",
+  "description": "Where a referral code leads: its event's id and slug, so the BFF can send the visitor to the event's own address, and its label. `code` is matched in upper case. `counted` is true when the visit counted: once per code, visitor and UTC day, never for a code that is off (`active` false), whose link still opens the event. An unknown code, or one whose event is no longer on sale, is 404. Contract: C17. Sent by ticketmesh: POST /v1/referrals/{code}/visits → 200. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "type": "object",
+  "properties": {
+    "code": {
+      "type": "string",
+      "pattern": "^[A-Z0-9-]{4,20}$"
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "active": {
+      "type": "boolean"
+    },
+    "eventId": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+    },
+    "eventSlug": {
+      "type": "string",
+      "minLength": 1
+    },
+    "counted": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "code",
+    "label",
+    "active",
+    "eventId",
+    "eventSlug",
+    "counted"
+  ]
+}

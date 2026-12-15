@@ -194,3 +194,19 @@ func readPatch(f fields) (store.Patch, []httpx.Detail) {
 	}
 	return p, c.details
 }
+
+var visitorRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// readVisit reads C17's body: the visitor's hash, a SHA-256 in hex, never an
+// IP (phase 15 slice b's decision 3).
+func readVisit(f fields) (string, []httpx.Detail) {
+	var c checker
+	c.unknown("", f, "visitorHash")
+	var hash string
+	if raw, ok := f["visitorHash"]; !ok {
+		c.fail("visitorHash", "required")
+	} else if json.Unmarshal(raw, &hash) != nil || !visitorRe.MatchString(hash) {
+		c.fail("visitorHash", "a SHA-256 in lower-case hex")
+	}
+	return hash, c.details
+}

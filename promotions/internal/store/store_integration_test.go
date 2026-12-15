@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,7 +25,7 @@ func testStore(t *testing.T) (*Store, *pgxpool.Pool) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS referrals, published_events, schema_migrations`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS referral_visits, referrals, published_events, schema_migrations`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Migrate(ctx, pool); err != nil {
@@ -38,6 +39,9 @@ const (
 	ev2  = "e0000000-0000-4000-8000-000000000002"
 	biz1 = "c0000000-0000-4000-8000-000000000001"
 	biz2 = "c0000000-0000-4000-8000-000000000002"
+	// slug1 and slug2 are ev1's and ev2's addresses.
+	slug1 = "sample-night"
+	slug2 = "sample-show"
 )
 
 var t0 = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
@@ -58,14 +62,14 @@ func TestMigrateTwiceAppliesNothingTheSecondTime(t *testing.T) {
 func TestCodesLiveOnlyOnTheirBusinesssPublishedEvents(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
-	if err := s.RecordPublished(ctx, ev1, biz1); err != nil {
+	if err := s.RecordPublished(ctx, ev1, biz1, slug1); err != nil {
 		t.Fatal(err)
 	}
 	// A redelivery, even one claiming another owner, changes nothing.
-	if err := s.RecordPublished(ctx, ev1, biz2); err != nil {
+	if err := s.RecordPublished(ctx, ev1, biz2, slug1); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordPublished(ctx, ev2, biz2); err != nil {
+	if err := s.RecordPublished(ctx, ev2, biz2, slug2); err != nil {
 		t.Fatal(err)
 	}
 
@@ -106,7 +110,7 @@ func TestCodesLiveOnlyOnTheirBusinesssPublishedEvents(t *testing.T) {
 func TestPatchFreezesOnlyAUsedCodesDiscount(t *testing.T) {
 	s, pool := testStore(t)
 	ctx := context.Background()
-	_ = s.RecordPublished(ctx, ev1, biz1)
+	_ = s.RecordPublished(ctx, ev1, biz1, slug1)
 	if _, err := s.Create(ctx, biz1, referral("RADIO-K7Q", ev1), t0); err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +150,7 @@ func TestPatchFreezesOnlyAUsedCodesDiscount(t *testing.T) {
 func TestListIsNewestFirstAndPagesWithoutGapsOrRepeats(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
-	_ = s.RecordPublished(ctx, ev1, biz1)
+	_ = s.RecordPublished(ctx, ev1, biz1, slug1)
 	// Two codes share a timestamp: the code breaks the tie.
 	for i, code := range []string{"AAAA", "BBBB", "CCCC", "DDDD", "EEEE"} {
 		at := t0.Add(time.Duration(i/2) * time.Minute)
@@ -182,5 +186,88 @@ func TestListIsNewestFirstAndPagesWithoutGapsOrRepeats(t *testing.T) {
 	empty, more, err := s.List(ctx, biz1, ev1, 2, &Cursor{CreatedAt: t0.Add(-time.Hour), Code: "ZZZZ"})
 	if err != nil || len(empty) != 0 || more {
 		t.Fatalf("past the end: %v %v %v", empty, more, err)
+	}
+}
+
+func TestAVisitLeadsToTheEventAndCountsOnceADay(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	_ = s.RecordPublished(ctx, ev1, biz1, slug1)
+	if _, err := s.Create(ctx, biz1, referral("RADIO-K7Q", ev1), t0); err != nil {
+		t.Fatal(err)
+	}
+	ana, ben := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	v, err := s.Visit(ctx, "RADIO-K7Q", ana, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Visit{Code: "RADIO-K7Q", Label: "Radio Cuenca", Active: true, EventID: ev1, EventSlug: slug1, Counted: true}
+	if v != want {
+		t.Fatalf("visit = %+v, want %+v", v, want)
+	}
+	for _, c := range []struct {
+		who     string
+		at      time.Time
+		counted bool
+	}{
+		{ana, t0.Add(time.Hour), false},     // same UTC day
+		{ben, t0.Add(time.Hour), true},      // another visitor
+		{ana, t0.Add(14 * time.Hour), true}, // the next UTC day
+	} {
+		v, err := s.Visit(ctx, "RADIO-K7Q", c.who, c.at)
+		if err != nil || v.Counted != c.counted {
+			t.Fatalf("visit by %s at %s: counted %v, %v; want %v", c.who[:1], c.at, v.Counted, err, c.counted)
+		}
+	}
+	if n, err := s.Visits(ctx, "RADIO-K7Q"); err != nil || n != 3 {
+		t.Fatalf("visits = %d, %v; want 3", n, err)
+	}
+}
+
+func TestAVisitToACodeThatIsOffLeadsOnButNeverCounts(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	_ = s.RecordPublished(ctx, ev1, biz1, slug1)
+	if _, err := s.Create(ctx, biz1, referral("RADIO-K7Q", ev1), t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Update(ctx, biz1, ev1, "RADIO-K7Q", Patch{Active: Opt[bool]{Set: true, Value: false}}, t0); err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.Visit(ctx, "RADIO-K7Q", strings.Repeat("a", 64), t0)
+	if err != nil || v.Active || v.Counted || v.EventSlug != slug1 {
+		t.Fatalf("visit = %+v, %v", v, err)
+	}
+	if n, _ := s.Visits(ctx, "RADIO-K7Q"); n != 0 {
+		t.Fatalf("visits = %d, want 0", n)
+	}
+}
+
+func TestAVisitToAnUnknownCodeOrAnEventWithoutASlugIsNotFound(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	if _, err := s.Visit(ctx, "NOPE-123", strings.Repeat("a", 64), t0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown code: %v, want ErrNotFound", err)
+	}
+	// An event recorded before slugs were kept: its codes lead nowhere yet.
+	if _, err := pool.Exec(ctx, `INSERT INTO published_events (event_id, business_id) VALUES ($1, $2)`, ev2, biz2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create(ctx, biz2, referral("OLD-EVENT", ev2), t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Visit(ctx, "OLD-EVENT", strings.Repeat("a", 64), t0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("no slug: %v, want ErrNotFound", err)
+	}
+	// Its message read again fills the slug in, and the owner stays.
+	if err := s.RecordPublished(ctx, ev2, biz1, slug2); err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.Visit(ctx, "OLD-EVENT", strings.Repeat("a", 64), t0)
+	if err != nil || v.EventSlug != slug2 {
+		t.Fatalf("after the redelivery: %+v, %v", v, err)
+	}
+	if _, _, err := s.List(ctx, biz2, ev2, 10, nil); err != nil {
+		t.Fatalf("the owner changed: %v", err)
 	}
 }

@@ -38,13 +38,14 @@ func TestClientIP(t *testing.T) {
 	}
 }
 
-func TestRateLimitSeparatesWritesFromReads(t *testing.T) {
+func TestRateLimitSeparatesWritesReadsAndVisits(t *testing.T) {
 	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 	writes := ratelimit.New(1, 2, 100, clock)
 	reads := ratelimit.New(1, 5, 100, clock)
+	visits := ratelimit.New(1, 3, 100, clock)
 	var limited []string
-	h := RequestID()(RateLimit(writes, reads, ClientIP(nil), func(c string) { limited = append(limited, c) })(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	h := RequestID()(RateLimit(writes, reads, visits, ClientIP(nil), func(c string) { limited = append(limited, c) })(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})))
 	do := func(method, path string) *httptest.ResponseRecorder {
@@ -77,12 +78,26 @@ func TestRateLimitSeparatesWritesFromReads(t *testing.T) {
 	if w := do(http.MethodGet, "/v1/events"); w.Code != http.StatusNoContent || w.Header().Get("RateLimit-Remaining") != "4" {
 		t.Fatalf("reads have their own bucket: %d %v", w.Code, w.Header())
 	}
+	// Referral visits (C17) have their own bucket: the writes are spent, yet
+	// three visits pass, and the fourth is limited as a visit.
+	for range 3 {
+		if w := do(http.MethodPost, "/v1/referrals/RADIO-K7Q/visits"); w.Code != http.StatusNoContent {
+			t.Fatalf("visit within budget: %d", w.Code)
+		}
+	}
+	if w := do(http.MethodPost, "/v1/referrals/RADIO-K7Q/visits"); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("fourth visit: %d", w.Code)
+	}
+	// Only that exact path is a visit: anything else under /v1/referrals is a write.
+	if w := do(http.MethodPost, "/v1/referrals/RADIO-K7Q/visits/x"); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("not a visit path, so a write past its budget: %d", w.Code)
+	}
 	for range 10 {
 		if w := do(http.MethodGet, "/healthz"); w.Code != http.StatusNoContent {
 			t.Fatalf("probes are never limited: %d", w.Code)
 		}
 	}
-	if len(limited) != 1 || limited[0] != "write" {
+	if len(limited) != 3 || limited[0] != "write" || limited[1] != "visit" || limited[2] != "write" {
 		t.Fatalf("limited callback: %v", limited)
 	}
 }

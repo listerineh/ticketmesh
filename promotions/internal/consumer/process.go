@@ -1,5 +1,5 @@
 // Package consumer records, from catalog.event.published, which business
-// owns each published event (ADR 0013). Copied in shape from inventory's.
+// owns each published event and its slug (ADR 0013). Copied in shape from inventory's.
 package consumer
 
 import (
@@ -27,7 +27,7 @@ func (o Outcome) String() string {
 
 // Recorder is what Process needs from the store.
 type Recorder interface {
-	RecordPublished(ctx context.Context, eventID, businessID string) error
+	RecordPublished(ctx context.Context, eventID, businessID, slug string) error
 }
 
 // Processor handles catalog.event.published. It knows nothing about NATS,
@@ -52,7 +52,7 @@ func (p Processor) Process(ctx context.Context, body []byte) Result {
 		// An event from before businesses: nobody can make codes for it.
 		return Result{Outcome: Ack, MessageID: ev.MessageID}
 	}
-	if err := p.Store.RecordPublished(ctx, ev.EventID, ev.BusinessID); err != nil {
+	if err := p.Store.RecordPublished(ctx, ev.EventID, ev.BusinessID, ev.Slug); err != nil {
 		return Result{Outcome: Retry, MessageID: ev.MessageID, Err: fmt.Errorf("record: %w", err)}
 	}
 	return Result{Outcome: Ack, MessageID: ev.MessageID}
