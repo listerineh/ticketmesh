@@ -120,7 +120,9 @@ func TestOrdersPricedWithAReferralCode(t *testing.T) {
 	}
 	quote := func(holdID, code string) quoteOut {
 		t.Helper()
-		r, b := do(t, http.MethodPost, base+"/v1/orders/quote", map[string]any{"holdId": holdID, "referralCode": code}, bearer(buyer))
+		body := map[string]any{"holdId": holdID, "referralCode": code}
+		mustKeep(t, "orders.quote-request", body) // what TicketStudio's BFF sends
+		r, b := do(t, http.MethodPost, base+"/v1/orders/quote", body, bearer(buyer))
 		var q quoteOut
 		if r.StatusCode != http.StatusOK || json.Unmarshal(b, &q) != nil {
 			t.Fatalf("quote: %d %s", r.StatusCode, b)
@@ -129,6 +131,7 @@ func TestOrdersPricedWithAReferralCode(t *testing.T) {
 	}
 	order := func(body map[string]any) (*http.Response, pricedOrder, []byte) {
 		t.Helper()
+		mustKeep(t, "orders.order-from-hold", body)
 		r, b := do(t, http.MethodPost, base+"/v1/orders", body, holdHeaders(buyer, "c18-order-"+suffix()))
 		var o pricedOrder
 		_ = json.Unmarshal(b, &o)
@@ -214,4 +217,17 @@ func TestOrdersPricedWithAReferralCode(t *testing.T) {
 			return ""
 		})
 	})
+}
+
+// mustKeep checks a request body this test sends against its contract
+// (C18's requests are contract files too, exported from TicketStudio).
+func mustKeep(t *testing.T, name string, body map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateContract(name, raw); err != nil {
+		t.Fatalf("request: %v", err)
+	}
 }

@@ -56,6 +56,7 @@ var routes = []struct {
 	{"GET", regexp.MustCompile(`^/v1/inventory/holds$`), "inventory.active-holds"},
 	{"GET", regexp.MustCompile(`^/v1/inventory/holds/[^/]+$`), "inventory.hold"},
 	{"POST", regexp.MustCompile(`^/v1/orders$`), "orders.order"},
+	{"POST", regexp.MustCompile(`^/v1/orders/quote$`), "orders.quote"},
 	{"GET", regexp.MustCompile(`^/v1/orders$`), "orders.order-page"},
 	{"GET", regexp.MustCompile(`^/v1/orders/[^/]+$`), "orders.order"},
 	{"GET", regexp.MustCompile(`^/v1/notifications$`), "notifications.list"},
@@ -71,6 +72,7 @@ var errorDetails = map[string]string{
 	"zone_unavailable":  "error.zone-unavailable",
 	"limit_exceeded":    "error.limit-exceeded",
 	"event_incomplete":  "error.event-incomplete",
+	"price_changed":     "error.price-changed",
 }
 
 var (
