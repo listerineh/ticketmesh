@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/http/promotions.referral-results.v1.schema.json",
+  "title": "promotions.referral-results v1",
+  "description": "Results per referral code of one of the caller's business's published events: every code, on and off, the newest first, with its visits (C17's, one per visitor and UTC day), its paid orders, their tickets and the discount they were given, and a total row. Not paged: an event holds at most 100 codes (the 101st create is 409 `too_many_codes`). Counted from `orders.order.paid`, each order once, so a payment shows a few seconds later. A draft or another business's event is 404. Business members only. Contract: C19. Sent by ticketmesh: GET /v1/business/events/{id}/referrals/results → 200. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "type": "object",
+  "properties": {
+    "eventId": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+    },
+    "currency": {
+      "type": "string",
+      "pattern": "^[A-Z]{3}$"
+    },
+    "items": {
+      "maxItems": 100,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "pattern": "^[A-Z0-9-]{4,20}$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "visits": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "paidOrders": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "tickets": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "discountCents": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "code",
+          "label",
+          "active",
+          "visits",
+          "paidOrders",
+          "tickets",
+          "discountCents"
+        ]
+      }
+    },
+    "total": {
+      "type": "object",
+      "properties": {
+        "visits": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "paidOrders": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "tickets": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "discountCents": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "visits",
+        "paidOrders",
+        "tickets",
+        "discountCents"
+      ]
+    }
+  },
+  "required": [
+    "eventId",
+    "currency",
+    "items",
+    "total"
+  ]
+}

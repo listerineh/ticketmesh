@@ -37,7 +37,8 @@ type pricedOrder struct {
 // A quote reserves nothing; an order freezes its price and reserves its
 // tickets against the code's cap; a code that does not apply is ignored; a
 // changed price is refused; a free order is paid with no payment; a declined
-// card gives the code's tickets back.
+// card gives the code's tickets back; and the results (C19) count each paid
+// order with its code once.
 func TestOrdersPricedWithAReferralCode(t *testing.T) {
 	base := gatewayURL(t)
 	admin := login(t, base, adminCreds())
@@ -216,6 +217,53 @@ func TestOrdersPricedWithAReferralCode(t *testing.T) {
 			}
 			return ""
 		})
+	})
+
+	// C19, slice d: promotions counts orders.order.paid, a few seconds behind.
+	t.Run("results count each paid order with its code, never a declined one", func(t *testing.T) {
+		type counts struct {
+			Visits        int `json:"visits"`
+			PaidOrders    int `json:"paidOrders"`
+			Tickets       int `json:"tickets"`
+			DiscountCents int `json:"discountCents"`
+		}
+		var res struct {
+			Currency string `json:"currency"`
+			Items    []struct {
+				Code   string `json:"code"`
+				Active bool   `json:"active"`
+				counts
+			} `json:"items"`
+			Total counts `json:"total"`
+		}
+		want := map[string]counts{
+			pct:    {PaidOrders: 1, Tickets: 2, DiscountCents: 2000},
+			free:   {PaidOrders: 1, Tickets: 1, DiscountCents: 5000},
+			off:    {},
+			capped: {},
+		}
+		eventually(t, 20*time.Second, func() string {
+			r, b := do(t, http.MethodGet, referrals+"/results", nil, bearer(owner))
+			if r.StatusCode != http.StatusOK || json.Unmarshal(b, &res) != nil {
+				return r.Status + " " + string(b)
+			}
+			if len(res.Items) != len(want) || res.Total != (counts{PaidOrders: 2, Tickets: 3, DiscountCents: 7000}) {
+				return string(b)
+			}
+			for _, it := range res.Items {
+				if w, ok := want[it.Code]; !ok || it.counts != w || it.Active != (it.Code != off) {
+					return string(b)
+				}
+			}
+			return ""
+		})
+		if res.Currency != "USD" || res.Items[0].Code != capped {
+			t.Fatalf("currency %q, newest %q; want USD and %s", res.Currency, res.Items[0].Code, capped)
+		}
+		rival, _ := newBusinessMember(t, base, admin)
+		if r, b := do(t, http.MethodGet, referrals+"/results", nil, bearer(rival)); r.StatusCode != http.StatusNotFound {
+			t.Fatalf("a rival's results: %d %s", r.StatusCode, b)
+		}
 	})
 }
 

@@ -36,6 +36,8 @@ type fakeStore struct {
 	// terms is what Quote and Redeem answer; asked is what they were asked.
 	terms store.Terms
 	asked termsAsked
+	// results is what Results answers.
+	results store.Results
 }
 
 type termsAsked struct {
@@ -86,6 +88,11 @@ func (f *fakeStore) Redeem(_ context.Context, orderID, code, event string, ticke
 func (f *fakeStore) Release(_ context.Context, orderID string) error {
 	f.asked = termsAsked{orderID: orderID}
 	return f.err
+}
+
+func (f *fakeStore) Results(_ context.Context, b, _ string) (store.Results, error) {
+	f.business = b
+	return f.results, f.err
 }
 
 func serve(t *testing.T, s *fakeStore, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
@@ -197,9 +204,10 @@ func TestCreateValidation(t *testing.T) {
 func TestCreateMapsStoreErrors(t *testing.T) {
 	body := `{"code":"RADIO-K7Q","label":"x","discount":null,"maxTickets":null}`
 	for err, want := range map[error][2]any{
-		store.ErrNotFound:  {http.StatusNotFound, "not_found"},
-		store.ErrCodeTaken: {http.StatusConflict, "code_taken"},
-		errors.New("boom"): {http.StatusInternalServerError, "internal"},
+		store.ErrNotFound:     {http.StatusNotFound, "not_found"},
+		store.ErrCodeTaken:    {http.StatusConflict, "code_taken"},
+		store.ErrTooManyCodes: {http.StatusConflict, "too_many_codes"},
+		errors.New("boom"):    {http.StatusInternalServerError, "internal"},
 	} {
 		rec := serve(t, &fakeStore{err: err}, "POST", base, body, nil)
 		if rec.Code != want[0] || errCode(t, rec) != want[1] {
@@ -437,5 +445,57 @@ func TestReleaseGivesAnOrdersReservationBack(t *testing.T) {
 	}
 	if rec := serve(t, &fakeStore{err: errors.New("down")}, "POST", "/internal/referrals/redemptions/"+orderID+"/release", "", map[string]string{}); rec.Code != 500 {
 		t.Fatalf("store down: %d", rec.Code)
+	}
+}
+
+func TestResultsAnswerEveryCodeAndTheTotal(t *testing.T) {
+	s := &fakeStore{results: store.Results{
+		EventID: eventID, Currency: "USD",
+		Items: []store.Result{
+			{Code: "RADIO-K7Q", Label: "Radio Cuenca", Active: true, Counts: store.Counts{Visits: 42, PaidOrders: 5, Tickets: 9, DiscountCents: 6300}},
+			{Code: "INSTAGRAM", Label: "Instagram", Counts: store.Counts{Visits: 7, PaidOrders: 1, Tickets: 2}},
+		},
+		Total: store.Counts{Visits: 49, PaidOrders: 6, Tickets: 11, DiscountCents: 6300},
+	}}
+	rec := serve(t, s, "GET", base+"/results", "", nil)
+	if rec.Code != http.StatusOK || s.business != business {
+		t.Fatalf("%d %s, business %q", rec.Code, rec.Body, s.business)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "private, no-store" {
+		t.Fatalf("cache-control %q", got)
+	}
+	want := `{"eventId":"` + eventID + `","currency":"USD","items":[` +
+		`{"code":"RADIO-K7Q","label":"Radio Cuenca","active":true,"visits":42,"paidOrders":5,"tickets":9,"discountCents":6300},` +
+		`{"code":"INSTAGRAM","label":"Instagram","active":false,"visits":7,"paidOrders":1,"tickets":2,"discountCents":0}],` +
+		`"total":{"visits":49,"paidOrders":6,"tickets":11,"discountCents":6300}}`
+	if got := strings.TrimSpace(rec.Body.String()); got != want {
+		t.Fatalf("body\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestResultsOfAnEventWithoutCodesAnswerAnEmptyList(t *testing.T) {
+	rec := serve(t, &fakeStore{results: store.Results{EventID: eventID, Currency: "USD", Items: []store.Result{}}}, "GET", base+"/results", "", nil)
+	if m := decode(t, rec); rec.Code != http.StatusOK || len(m["items"].([]any)) != 0 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestResultsErrors(t *testing.T) {
+	for _, c := range []struct {
+		path    string
+		err     error
+		headers map[string]string
+		status  int
+		code    string
+	}{
+		{base + "/results", store.ErrNotFound, nil, 404, "not_found"},
+		{"/v1/business/events/nope/referrals/results", nil, nil, 404, "not_found"},
+		{base + "/results", errors.New("boom"), nil, 500, "internal"},
+		{base + "/results", nil, map[string]string{"X-User-Id": "u-1"}, 403, "forbidden"},
+	} {
+		rec := serve(t, &fakeStore{err: c.err}, "GET", c.path, "", c.headers)
+		if rec.Code != c.status || errCode(t, rec) != c.code {
+			t.Errorf("%s %v: %d %s", c.path, c.err, rec.Code, rec.Body)
+		}
 	}
 }

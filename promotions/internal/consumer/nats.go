@@ -24,14 +24,17 @@ const (
 	CatalogStream = "CATALOG" // owned by the catalog (producer)
 	OrdersStream  = "ORDERS"  // owned by orders (producer)
 	DLQStream     = "DLQ"     // owned by consumers
-	// Durable is v2 since phase 15 slice (b): a new durable reads CATALOG from
-	// its start (DeliverAll), so events recorded before slugs were kept get
-	// theirs from the messages the stream still holds (7 days).
-	Durable = "promotions-v2"
-	// formerDurable is v1's, deleted at start so it does not linger unread.
-	formerDurable = "promotions"
-	// OrdersDurable reads the orders that end without being paid (slice c),
-	// from new messages only: no reservation exists before slice c.
+	// Durable is v3 since phase 15 slice (d): a new durable reads CATALOG from
+	// its start (DeliverAll), so events recorded before currencies (slice d)
+	// or slugs (slice b) were kept get them from the messages the stream
+	// still holds (7 days).
+	Durable = "promotions-v3"
+	// formerDurable is v2's, deleted at start so it does not linger unread.
+	formerDurable = "promotions-v2"
+	// OrdersDurable reads the orders that end without being paid (slice c)
+	// and, from slice d, the paid ones, from new messages only: the update
+	// keeps its place in the stream, so paid orders before slice d are not
+	// counted.
 	OrdersDurable = "promotions-orders"
 	MaxDeliver    = 5
 )
@@ -55,7 +58,7 @@ var CatalogSource = Source{
 // OrdersSource is the orders that release their reserved tickets.
 var OrdersSource = Source{
 	Stream: OrdersStream, Durable: OrdersDurable,
-	Subjects: []string{events.OrderCancelledSubject, events.OrderExpiredSubject}, Deliver: jetstream.DeliverNewPolicy,
+	Subjects: []string{events.OrderCancelledSubject, events.OrderExpiredSubject, events.OrderPaidSubject}, Deliver: jetstream.DeliverNewPolicy,
 }
 
 // Handler processes one message's bytes.

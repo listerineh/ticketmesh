@@ -30,7 +30,13 @@ var (
 	ErrCodeTaken = errors.New("store: code taken")
 	// ErrUsed: an order used the code, so its discount no longer changes.
 	ErrUsed = errors.New("store: referral used")
+	// ErrTooManyCodes: the event already holds MaxCodesPerEvent codes.
+	ErrTooManyCodes = errors.New("store: too many codes")
 )
+
+// MaxCodesPerEvent is the most codes an event holds (slice d, decision 3),
+// so the results (C19) are one page.
+const MaxCodesPerEvent = 100
 
 // Discount is a code's discount: a fixed amount off each ticket, or a
 // percentage of the order. Exactly one of the two values is set, by Kind.
@@ -128,15 +134,16 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	return applied, tx.Commit(ctx)
 }
 
-// RecordPublished remembers that businessID owns the published eventID, and
-// its slug. The owner never changes once recorded: an event is published
-// once, by one business. The slug is filled in on a redelivery, so an event
-// recorded before slugs were kept gets one when its message is read again.
-func (s *Store) RecordPublished(ctx context.Context, eventID, businessID, slug string) error {
+// RecordPublished remembers that businessID owns the published eventID, its
+// slug and its currency. The owner never changes once recorded: an event is
+// published once, by one business. The slug and the currency are filled in on
+// a redelivery, so an event recorded before they were kept gets them when its
+// message is read again.
+func (s *Store) RecordPublished(ctx context.Context, eventID, businessID, slug, currency string) error {
 	_, err := s.pool.Exec(ctx,
-		`INSERT INTO published_events (event_id, business_id, slug) VALUES ($1, $2, $3)
-		 ON CONFLICT (event_id) DO UPDATE SET slug = EXCLUDED.slug`,
-		eventID, businessID, slug)
+		`INSERT INTO published_events (event_id, business_id, slug, currency) VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (event_id) DO UPDATE SET slug = EXCLUDED.slug, currency = EXCLUDED.currency`,
+		eventID, businessID, slug, currency)
 	return err
 }
 
@@ -185,11 +192,34 @@ func discountColumns(d *Discount) (kind *string, amount, percent *int) {
 
 // Create adds an active code to one of the business's published events.
 // The event check comes first, so a taken code on an event that is not the
-// caller's is still ErrNotFound.
+// caller's is still ErrNotFound. The event's row is locked while its codes
+// are counted, so two creates racing for the last place cannot both pass
+// MaxCodesPerEvent.
 func (s *Store) Create(ctx context.Context, businessID string, r Referral, now time.Time) (Referral, error) {
 	now = now.UTC().Truncate(time.Microsecond)
 	kind, amount, percent := discountColumns(r.Discount)
-	row := s.pool.QueryRow(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Referral{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var locked string
+	err = tx.QueryRow(ctx, `SELECT event_id::text FROM published_events WHERE event_id = $1 AND business_id = $2 FOR UPDATE`,
+		r.EventID, businessID).Scan(&locked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Referral{}, ErrNotFound
+	}
+	if err != nil {
+		return Referral{}, err
+	}
+	var codes int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM referrals WHERE event_id = $1`, r.EventID).Scan(&codes); err != nil {
+		return Referral{}, err
+	}
+	if codes >= MaxCodesPerEvent {
+		return Referral{}, ErrTooManyCodes
+	}
+	row := tx.QueryRow(ctx, `
 		INSERT INTO referrals (code, event_id, label, discount_kind, discount_amount_cents, discount_percent,
 			max_tickets, active, used, created_at, updated_at)
 		SELECT $1, p.event_id, $3, $4, $5, $6, $7, true, false, $8, $8
@@ -206,7 +236,7 @@ func (s *Store) Create(ctx context.Context, businessID string, r Referral, now t
 	case err != nil:
 		return Referral{}, err
 	}
-	return created, nil
+	return created, tx.Commit(ctx)
 }
 
 // Update applies a patch to one of the event's codes. A different discount
@@ -482,4 +512,87 @@ func (s *Store) Redeemed(ctx context.Context, code string) (int, error) {
 	var n int
 	err := s.pool.QueryRow(ctx, `SELECT coalesce(sum(tickets), 0) FROM referral_redemptions WHERE code = $1`, code).Scan(&n)
 	return n, err
+}
+
+// CountPaid records a paid order that carried code (C19, decision 1): its
+// tickets and the discount it was given. Once per order: a redelivered
+// orders.order.paid changes nothing. A code promotions does not know (it
+// cannot happen: orders only takes codes promotions answered) is ErrNotFound.
+func (s *Store) CountPaid(ctx context.Context, orderID, code string, tickets int, discountCents int64, paidAt time.Time) error {
+	_, err := s.pool.Exec(ctx,
+		`INSERT INTO referral_orders (order_id, code, tickets, discount_cents, paid_at)
+		 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (order_id) DO NOTHING`,
+		orderID, code, tickets, discountCents, paidAt.UTC())
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+		return ErrNotFound
+	}
+	return err
+}
+
+// Counts are a code's results, or their total.
+type Counts struct {
+	Visits        int
+	PaidOrders    int
+	Tickets       int
+	DiscountCents int64
+}
+
+// Result is one code's results.
+type Result struct {
+	Code   string
+	Label  string
+	Active bool
+	Counts
+}
+
+// Results are an event's results per code (C19).
+type Results struct {
+	EventID  string
+	Currency string
+	Items    []Result
+	Total    Counts
+}
+
+// Results reads every code of one of the business's published events, on and
+// off, the newest first, with its visits, paid orders, tickets and discount,
+// and their total. ErrNotFound for another business's event, an event that is
+// not published, or one recorded before currencies were kept.
+func (s *Store) Results(ctx context.Context, businessID, eventID string) (Results, error) {
+	out := Results{EventID: eventID, Items: []Result{}}
+	var currency *string
+	err := s.pool.QueryRow(ctx,
+		`SELECT currency FROM published_events WHERE event_id = $1 AND business_id = $2`,
+		eventID, businessID).Scan(&currency)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && currency == nil) {
+		return Results{}, ErrNotFound
+	}
+	if err != nil {
+		return Results{}, err
+	}
+	out.Currency = *currency
+	rows, err := s.pool.Query(ctx, `
+		SELECT r.code, r.label, r.active,
+			(SELECT count(*) FROM referral_visits v WHERE v.code = r.code),
+			count(o.order_id), coalesce(sum(o.tickets), 0), coalesce(sum(o.discount_cents), 0)
+		FROM referrals r LEFT JOIN referral_orders o ON o.code = r.code
+		WHERE r.event_id = $1
+		GROUP BY r.code
+		ORDER BY r.created_at DESC, r.code DESC`, eventID)
+	if err != nil {
+		return Results{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var it Result
+		if err := rows.Scan(&it.Code, &it.Label, &it.Active, &it.Visits, &it.PaidOrders, &it.Tickets, &it.DiscountCents); err != nil {
+			return Results{}, err
+		}
+		out.Items = append(out.Items, it)
+		out.Total.Visits += it.Visits
+		out.Total.PaidOrders += it.PaidOrders
+		out.Total.Tickets += it.Tickets
+		out.Total.DiscountCents += it.DiscountCents
+	}
+	return out, rows.Err()
 }

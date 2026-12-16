@@ -63,6 +63,7 @@ var routes = []struct {
 	{"POST", regexp.MustCompile(`^/v1/notifications/ws-ticket$`), "notifications.ws-ticket"},
 	{"GET", regexp.MustCompile(`^/v1/business/events/[^/]+/referrals$`), "promotions.referral-page"},
 	{"POST", regexp.MustCompile(`^/v1/business/events/[^/]+/referrals$`), "promotions.referral"},
+	{"GET", regexp.MustCompile(`^/v1/business/events/[^/]+/referrals/results$`), "promotions.referral-results"},
 	{"PATCH", regexp.MustCompile(`^/v1/business/events/[^/]+/referrals/[^/]+$`), "promotions.referral"},
 	{"POST", regexp.MustCompile(`^/v1/referrals/[^/]+/visits$`), "promotions.visit-result"},
 }

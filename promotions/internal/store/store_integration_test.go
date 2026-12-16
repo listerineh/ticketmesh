@@ -27,7 +27,7 @@ func testStore(t *testing.T) (*Store, *pgxpool.Pool) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS referral_redemptions, referral_visits, referrals, published_events, schema_migrations`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS referral_orders, referral_redemptions, referral_visits, referrals, published_events, schema_migrations`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Migrate(ctx, pool); err != nil {
@@ -64,14 +64,14 @@ func TestMigrateTwiceAppliesNothingTheSecondTime(t *testing.T) {
 func TestCodesLiveOnlyOnTheirBusinesssPublishedEvents(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
-	if err := s.RecordPublished(ctx, ev1, biz1, slug1); err != nil {
+	if err := s.RecordPublished(ctx, ev1, biz1, slug1, "USD"); err != nil {
 		t.Fatal(err)
 	}
 	// A redelivery, even one claiming another owner, changes nothing.
-	if err := s.RecordPublished(ctx, ev1, biz2, slug1); err != nil {
+	if err := s.RecordPublished(ctx, ev1, biz2, slug1, "USD"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordPublished(ctx, ev2, biz2, slug2); err != nil {
+	if err := s.RecordPublished(ctx, ev2, biz2, slug2, "USD"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -112,7 +112,7 @@ func TestCodesLiveOnlyOnTheirBusinesssPublishedEvents(t *testing.T) {
 func TestPatchFreezesOnlyAUsedCodesDiscount(t *testing.T) {
 	s, pool := testStore(t)
 	ctx := context.Background()
-	_ = s.RecordPublished(ctx, ev1, biz1, slug1)
+	_ = s.RecordPublished(ctx, ev1, biz1, slug1, "USD")
 	if _, err := s.Create(ctx, biz1, referral("RADIO-K7Q", ev1), t0); err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func TestPatchFreezesOnlyAUsedCodesDiscount(t *testing.T) {
 func TestListIsNewestFirstAndPagesWithoutGapsOrRepeats(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
-	_ = s.RecordPublished(ctx, ev1, biz1, slug1)
+	_ = s.RecordPublished(ctx, ev1, biz1, slug1, "USD")
 	// Two codes share a timestamp: the code breaks the tie.
 	for i, code := range []string{"AAAA", "BBBB", "CCCC", "DDDD", "EEEE"} {
 		at := t0.Add(time.Duration(i/2) * time.Minute)
@@ -194,7 +194,7 @@ func TestListIsNewestFirstAndPagesWithoutGapsOrRepeats(t *testing.T) {
 func TestAVisitLeadsToTheEventAndCountsOnceADay(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
-	_ = s.RecordPublished(ctx, ev1, biz1, slug1)
+	_ = s.RecordPublished(ctx, ev1, biz1, slug1, "USD")
 	if _, err := s.Create(ctx, biz1, referral("RADIO-K7Q", ev1), t0); err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func TestAVisitLeadsToTheEventAndCountsOnceADay(t *testing.T) {
 func TestAVisitToACodeThatIsOffLeadsOnButNeverCounts(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
-	_ = s.RecordPublished(ctx, ev1, biz1, slug1)
+	_ = s.RecordPublished(ctx, ev1, biz1, slug1, "USD")
 	if _, err := s.Create(ctx, biz1, referral("RADIO-K7Q", ev1), t0); err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +262,7 @@ func TestAVisitToAnUnknownCodeOrAnEventWithoutASlugIsNotFound(t *testing.T) {
 		t.Fatalf("no slug: %v, want ErrNotFound", err)
 	}
 	// Its message read again fills the slug in, and the owner stays.
-	if err := s.RecordPublished(ctx, ev2, biz1, slug2); err != nil {
+	if err := s.RecordPublished(ctx, ev2, biz1, slug2, "USD"); err != nil {
 		t.Fatal(err)
 	}
 	v, err := s.Visit(ctx, "OLD-EVENT", strings.Repeat("a", 64), t0)
@@ -280,7 +280,7 @@ func order(n int) string { return fmt.Sprintf("f0000000-0000-4000-8000-%012d", n
 func capped(t *testing.T, s *Store, code string, max *int) {
 	t.Helper()
 	ctx := context.Background()
-	_ = s.RecordPublished(ctx, ev1, biz1, slug1)
+	_ = s.RecordPublished(ctx, ev1, biz1, slug1, "USD")
 	r := referral(code, ev1)
 	r.MaxTickets = max
 	if _, err := s.Create(ctx, biz1, r, t0); err != nil {
@@ -375,7 +375,7 @@ func TestACodeThatDoesNotApplyIsNotFound(t *testing.T) {
 func TestACodeWithoutDiscountReservesNothing(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
-	_ = s.RecordPublished(ctx, ev1, biz1, slug1)
+	_ = s.RecordPublished(ctx, ev1, biz1, slug1, "USD")
 	plain := Referral{Code: "INSTAGRAM", EventID: ev1, Label: "Instagram"}
 	if _, err := s.Create(ctx, biz1, plain, t0); err != nil {
 		t.Fatal(err)
@@ -415,5 +415,105 @@ func TestOrdersRacingForTheLastTicketsNeverPassTheCap(t *testing.T) {
 	wg.Wait()
 	if n, _ := s.Redeemed(ctx, "RADIO-K7Q"); won != 3 || n != 3 {
 		t.Fatalf("won %d, reserved %d, want 3 and 3", won, n)
+	}
+}
+
+func TestResultsCountEachPaidOrderOnceWithVisitsAndATotal(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	capped(t, s, "RADIO-K7Q", nil)
+	plain := referral("INSTAGRAM", ev1)
+	plain.Discount, plain.MaxTickets = nil, nil
+	if _, err := s.Create(ctx, biz1, plain, t0.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.Visit(ctx, "RADIO-K7Q", strings.Repeat("a", 64), t0)
+	_, _ = s.Visit(ctx, "RADIO-K7Q", strings.Repeat("b", 64), t0)
+	// order(1) is told twice, as a redelivered orders.order.paid would be.
+	for _, p := range []struct {
+		order, code       string
+		tickets, discount int
+	}{
+		{order(1), "RADIO-K7Q", 2, 2000},
+		{order(1), "RADIO-K7Q", 2, 2000},
+		{order(2), "RADIO-K7Q", 1, 1000},
+		{order(3), "INSTAGRAM", 3, 0},
+	} {
+		if err := s.CountPaid(ctx, p.order, p.code, p.tickets, int64(p.discount), t0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Update(ctx, biz1, ev1, "INSTAGRAM", Patch{Active: Opt[bool]{Set: true, Value: false}}, t0); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Results(ctx, biz1, ev1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Results{EventID: ev1, Currency: "USD", Items: []Result{
+		{Code: "INSTAGRAM", Label: "Radio Cuenca", Active: false, Counts: Counts{PaidOrders: 1, Tickets: 3}},
+		{Code: "RADIO-K7Q", Label: "Radio Cuenca", Active: true, Counts: Counts{Visits: 2, PaidOrders: 2, Tickets: 3, DiscountCents: 3000}},
+	}, Total: Counts{Visits: 2, PaidOrders: 3, Tickets: 6, DiscountCents: 3000}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("results\n%+v\nwant\n%+v", got, want)
+	}
+	var rows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM referral_orders`).Scan(&rows); err != nil || rows != 3 {
+		t.Fatalf("rows %d, %v; want 3", rows, err)
+	}
+	if err := s.CountPaid(ctx, order(4), "NOPE-123", 1, 0, t0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown code: %v", err)
+	}
+}
+
+func TestResultsAreNotFoundForAnotherBusinessOrAnEventWithoutACurrency(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	_ = s.RecordPublished(ctx, ev1, biz1, slug1, "USD")
+	if r, err := s.Results(ctx, biz1, ev1); err != nil || len(r.Items) != 0 || r.Currency != "USD" {
+		t.Fatalf("no codes yet: %+v %v", r, err)
+	}
+	if _, err := s.Results(ctx, biz2, ev1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("another business: %v", err)
+	}
+	// An event recorded before currencies were kept.
+	if _, err := pool.Exec(ctx, `INSERT INTO published_events (event_id, business_id) VALUES ($1, $2)`, ev2, biz1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Results(ctx, biz1, ev2); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("no currency: %v", err)
+	}
+}
+
+func TestAnEventHoldsAtMost100Codes(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	_ = s.RecordPublished(ctx, ev1, biz1, slug1, "USD")
+	var wg sync.WaitGroup
+	errs := make(chan error, MaxCodesPerEvent+5)
+	// 105 creates race for 100 places: the event's row lock lets 100 in.
+	for n := range MaxCodesPerEvent + 5 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := s.Create(ctx, biz1, referral(fmt.Sprintf("MANY-%03d", n), ev1), t0)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	made, refused := 0, 0
+	for err := range errs {
+		switch {
+		case err == nil:
+			made++
+		case errors.Is(err, ErrTooManyCodes):
+			refused++
+		default:
+			t.Fatal(err)
+		}
+	}
+	if made != MaxCodesPerEvent || refused != 5 {
+		t.Fatalf("made %d, refused %d", made, refused)
 	}
 }

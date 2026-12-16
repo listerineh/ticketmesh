@@ -1,0 +1,30 @@
+{
+  "eventId": "e0000000-0000-4000-8000-000000000001",
+  "currency": "USD",
+  "items": [
+    {
+      "code": "RADIO-K7Q",
+      "label": "Radio Cuenca",
+      "active": true,
+      "visits": 42,
+      "paidOrders": 5,
+      "tickets": 9,
+      "discountCents": 6300
+    },
+    {
+      "code": "INSTAGRAM",
+      "label": "Instagram",
+      "active": false,
+      "visits": 7,
+      "paidOrders": 1,
+      "tickets": 2,
+      "discountCents": 0
+    }
+  ],
+  "total": {
+    "visits": 49,
+    "paidOrders": 6,
+    "tickets": 11,
+    "discountCents": 6300
+  }
+}

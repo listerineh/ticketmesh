@@ -2,26 +2,32 @@ package consumer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/listerineh/ticketmesh/promotions/internal/store"
 )
 
 type fakeStore struct {
 	got [][2]string
 	// slugs holds the slug recorded with each event, in order.
-	slugs []string
-	err   error
+	slugs      []string
+	currencies []string
+	err        error
 }
 
-func (f *fakeStore) RecordPublished(_ context.Context, eventID, businessID, slug string) error {
+func (f *fakeStore) RecordPublished(_ context.Context, eventID, businessID, slug, currency string) error {
 	if f.err != nil {
 		return f.err
 	}
 	f.got = append(f.got, [2]string{eventID, businessID})
 	f.slugs = append(f.slugs, slug)
+	f.currencies = append(f.currencies, currency)
 	return nil
 }
 
@@ -47,6 +53,9 @@ func TestRecordsTheOwnerOfAPublishedEvent(t *testing.T) {
 	if len(s.slugs) != 1 || s.slugs[0] == "" {
 		t.Fatalf("slugs = %v, want the example's", s.slugs)
 	}
+	if len(s.currencies) != 1 || s.currencies[0] != "USD" {
+		t.Fatalf("currencies = %v, want the example's", s.currencies)
+	}
 }
 
 func TestAnEventWithoutABusinessIsAckedAndNotRecorded(t *testing.T) {
@@ -70,7 +79,29 @@ func TestAStoreFailureIsRetriedAndABadMessageIsPoison(t *testing.T) {
 
 type fakeReleaser struct {
 	released []string
-	err      error
+	// counted is each CountPaid call, by order id.
+	counted map[string]counted
+	err     error
+}
+
+type counted struct {
+	code     string
+	tickets  int
+	discount int64
+}
+
+func (f *fakeReleaser) CountPaid(_ context.Context, orderID, code string, tickets int, discount int64, at time.Time) error {
+	if f.err != nil {
+		return f.err
+	}
+	if at.IsZero() {
+		return errors.New("no time")
+	}
+	if f.counted == nil {
+		f.counted = map[string]counted{}
+	}
+	f.counted[orderID] = counted{code, tickets, discount}
+	return nil
 }
 
 func (f *fakeReleaser) Release(_ context.Context, orderID string) error {
@@ -96,8 +127,68 @@ func TestAReleaseFailureIsRetriedAndABadOrderMessageIsPoison(t *testing.T) {
 	if res := (OrderProcessor{Store: &fakeReleaser{err: errors.New("down")}}).Process(context.Background(), body); res.Outcome != Retry {
 		t.Fatalf("store down: %+v", res)
 	}
-	paid := []byte(strings.Replace(string(body), "order.cancelled.v1", "order.paid.v1", 1))
-	if res := (OrderProcessor{Store: &fakeReleaser{}}).Process(context.Background(), paid); res.Outcome != Poison {
-		t.Fatalf("paid: %+v", res)
+	placed := []byte(strings.Replace(string(body), "order.cancelled.v1", "order.placed.v1", 1))
+	if res := (OrderProcessor{Store: &fakeReleaser{}}).Process(context.Background(), placed); res.Outcome != Poison {
+		t.Fatalf("placed: %+v", res)
+	}
+}
+
+// paidWith is the paid example carrying referral (a JSON object), or the
+// example as it is when referral is empty.
+func paidWith(t *testing.T, referral string) []byte {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(example(t, "orders.order.paid.v1.json"), &m); err != nil {
+		t.Fatal(err)
+	}
+	if referral != "" {
+		var r any
+		if err := json.Unmarshal([]byte(referral), &r); err != nil {
+			t.Fatal(err)
+		}
+		m["data"].(map[string]any)["referral"] = r
+	}
+	b, _ := json.Marshal(m)
+	return b
+}
+
+func TestAPaidOrderWithACodeCountsOnce(t *testing.T) {
+	s := &fakeReleaser{}
+	body := paidWith(t, `{"code":"RADIO-K7Q","tickets":2,"discountCents":2000}`)
+	for range 2 {
+		if res := (OrderProcessor{Store: s}).Process(context.Background(), body); res.Outcome != Ack {
+			t.Fatalf("%+v", res)
+		}
+	}
+	want := counted{"RADIO-K7Q", 2, 2000}
+	if len(s.counted) != 1 || s.counted["9b2e4c6a-1d3f-4a5b-8c7d-0e1f2a3b4c5d"] != want || len(s.released) != 0 {
+		t.Fatalf("counted %v, released %v", s.counted, s.released)
+	}
+}
+
+func TestAPaidOrderWithoutACodeIsAckedAndNotCounted(t *testing.T) {
+	s := &fakeReleaser{}
+	if res := (OrderProcessor{Store: s}).Process(context.Background(), paidWith(t, "")); res.Outcome != Ack || len(s.counted) != 0 {
+		t.Fatalf("%+v, counted %v", res, s.counted)
+	}
+}
+
+func TestAPaidOrderFailureIsRetriedAndABadReferralOrUnknownCodeIsPoison(t *testing.T) {
+	good := `{"code":"RADIO-K7Q","tickets":2,"discountCents":0}`
+	if res := (OrderProcessor{Store: &fakeReleaser{err: errors.New("down")}}).Process(context.Background(), paidWith(t, good)); res.Outcome != Retry {
+		t.Fatalf("store down: %+v", res)
+	}
+	if res := (OrderProcessor{Store: &fakeReleaser{err: store.ErrNotFound}}).Process(context.Background(), paidWith(t, good)); res.Outcome != Poison {
+		t.Fatalf("unknown code: %+v", res)
+	}
+	for _, bad := range []string{
+		`{"code":"radio","tickets":2,"discountCents":0}`,
+		`{"code":"RADIO-K7Q","tickets":0,"discountCents":0}`,
+		`{"code":"RADIO-K7Q","tickets":21,"discountCents":0}`,
+		`{"code":"RADIO-K7Q","tickets":2,"discountCents":-1}`,
+	} {
+		if res := (OrderProcessor{Store: &fakeReleaser{}}).Process(context.Background(), paidWith(t, bad)); res.Outcome != Poison {
+			t.Errorf("%s: %+v", bad, res)
+		}
 	}
 }

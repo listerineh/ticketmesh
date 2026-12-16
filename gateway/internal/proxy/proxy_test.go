@@ -56,6 +56,7 @@ func TestAWildcardSegmentTakesOnlyItsPaths(t *testing.T) {
 	tests := []struct{ path, want string }{
 		{"/v1/business/events/e1/referrals", "promotions:1"},
 		{"/v1/business/events/e1/referrals/RADIO-K7Q", "promotions:1"},
+		{"/v1/business/events/e1/referrals/results", "promotions:1"},
 		{"/v1/business/events/e1", "catalog:1"},
 		{"/v1/business/events/e1/publish", "catalog:1"},
 		{"/v1/business/events//referrals", "catalog:1"}, // * needs a segment

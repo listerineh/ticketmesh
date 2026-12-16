@@ -41,6 +41,7 @@ func TestDecodesTheSharedExamples(t *testing.T) {
 		EventID:    "7c9e6679-7425-40de-944b-e07fc1f90ae8",
 		BusinessID: "c0000000-0000-4000-8000-000000000001",
 		Slug:       "sample-band-live",
+		Currency:   "USD",
 	}
 	if v2 != want {
 		t.Fatalf("v2 = %+v, want %+v", v2, want)
@@ -114,9 +115,36 @@ func TestDecodesTheOrdersThatEndUnpaid(t *testing.T) {
 	}
 }
 
+func TestDecodesAPaidOrderAndItsReferral(t *testing.T) {
+	m := example(t, "orders.order.paid.v1.json")
+	o, err := DecodeOrderEnded(encode(t, m))
+	if err != nil || !o.Paid || o.Referral != nil || o.PaidAt.IsZero() {
+		t.Fatalf("without a code: %+v %v", o, err)
+	}
+	m["data"].(map[string]any)["referral"] = map[string]any{"code": "RADIO-K7Q", "tickets": 2, "discountCents": 2000}
+	o, err = DecodeOrderEnded(encode(t, m))
+	if err != nil || o.Referral == nil || *o.Referral != (Referral{Code: "RADIO-K7Q", Tickets: 2, DiscountCents: 2000}) {
+		t.Fatalf("with a code: %+v %v", o, err)
+	}
+	m["data"].(map[string]any)["referral"] = map[string]any{"code": "RADIO-K7Q", "tickets": 0, "discountCents": 0}
+	if _, err := DecodeOrderEnded(encode(t, m)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("no tickets: %v", err)
+	}
+}
+
+func TestRefusesAPublishedEventWithoutACurrency(t *testing.T) {
+	for _, c := range []any{nil, "usd", "DOLLARS"} {
+		m := example(t, "catalog.event.published.v2.json")
+		m["data"].(map[string]any)["currency"] = c
+		if _, err := DecodeEventPublished(encode(t, m)); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("currency %v: %v, want ErrInvalid", c, err)
+		}
+	}
+}
+
 func TestRefusesAnOrderMessageItCannotTrust(t *testing.T) {
 	for name, change := range map[string]func(m map[string]any){
-		"a paid order":       func(m map[string]any) { m["type"] = "ticketmesh.orders.order.paid.v1" },
+		"a placed order":     func(m map[string]any) { m["type"] = "ticketmesh.orders.order.placed.v1" },
 		"another source":     func(m map[string]any) { m["source"] = "/payments" },
 		"subject not the id": func(m map[string]any) { m["subject"] = "7c9e6679-7425-40de-944b-e07fc1f90ae8" },
 		"an order id not a uuid": func(m map[string]any) {

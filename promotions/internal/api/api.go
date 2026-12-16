@@ -38,6 +38,7 @@ type Store interface {
 	Quote(ctx context.Context, code, eventID string, tickets int) (store.Terms, error)
 	Redeem(ctx context.Context, orderID, code, eventID string, tickets int, now time.Time) (store.Terms, error)
 	Release(ctx context.Context, orderID string) error
+	Results(ctx context.Context, businessID, eventID string) (store.Results, error)
 }
 
 // Config of the API.
@@ -72,6 +73,7 @@ func New(s Store, cfg Config) http.Handler {
 	mux.HandleFunc("GET /v1/business/events/{id}/referrals", a.list)
 	mux.HandleFunc("POST /v1/business/events/{id}/referrals", a.create)
 	mux.HandleFunc("PATCH /v1/business/events/{id}/referrals/{code}", a.update)
+	mux.HandleFunc("GET /v1/business/events/{id}/referrals/results", a.results)
 	mux.HandleFunc("POST /v1/referrals/{code}/visits", a.visit)
 	mux.HandleFunc("POST /internal/referrals/{code}/quote", a.terms(false))
 	mux.HandleFunc("POST /internal/referrals/{code}/redemptions", a.terms(true))
@@ -210,6 +212,9 @@ func (a *api) create(w http.ResponseWriter, r *http.Request) {
 		notFound(w, r, "event "+id+" not found")
 	case errors.Is(err, store.ErrCodeTaken):
 		httpx.WriteError(w, r, http.StatusConflict, "code_taken", "code "+in.Code+" is taken")
+	case errors.Is(err, store.ErrTooManyCodes):
+		httpx.WriteError(w, r, http.StatusConflict, "too_many_codes",
+			"event "+id+" already has "+strconv.Itoa(store.MaxCodesPerEvent)+" codes")
 	case err != nil:
 		a.internal(w, r, err)
 	default:
@@ -248,6 +253,59 @@ func (a *api) update(w http.ResponseWriter, r *http.Request) {
 	default:
 		httpx.WriteJSON(w, http.StatusOK, toJSON(updated))
 	}
+}
+
+// The wire shape of the results (contracts promotions.referral-results, C19).
+type countsJSON struct {
+	Visits        int   `json:"visits"`
+	PaidOrders    int   `json:"paidOrders"`
+	Tickets       int   `json:"tickets"`
+	DiscountCents int64 `json:"discountCents"`
+}
+
+type resultJSON struct {
+	Code   string `json:"code"`
+	Label  string `json:"label"`
+	Active bool   `json:"active"`
+	countsJSON
+}
+
+func countsToJSON(c store.Counts) countsJSON {
+	return countsJSON{Visits: c.Visits, PaidOrders: c.PaidOrders, Tickets: c.Tickets, DiscountCents: c.DiscountCents}
+}
+
+// results answers every code of the event with its counts (C19). The counts
+// change with each paid order, so no cache keeps them.
+func (a *api) results(w http.ResponseWriter, r *http.Request) {
+	business, ok := member(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	if !uuidRe.MatchString(id) {
+		notFound(w, r, "event "+id+" not found")
+		return
+	}
+	res, err := a.s.Results(r.Context(), business, id)
+	if errors.Is(err, store.ErrNotFound) {
+		notFound(w, r, "event "+id+" not found")
+		return
+	}
+	if err != nil {
+		a.internal(w, r, err)
+		return
+	}
+	out := struct {
+		EventID  string       `json:"eventId"`
+		Currency string       `json:"currency"`
+		Items    []resultJSON `json:"items"`
+		Total    countsJSON   `json:"total"`
+	}{EventID: res.EventID, Currency: res.Currency, Items: make([]resultJSON, 0, len(res.Items)), Total: countsToJSON(res.Total)}
+	for _, it := range res.Items {
+		out.Items = append(out.Items, resultJSON{Code: it.Code, Label: it.Label, Active: it.Active, countsJSON: countsToJSON(it.Counts)})
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	httpx.WriteJSON(w, http.StatusOK, out)
 }
 
 // body reads a JSON object of at most maxBody bytes.
