@@ -350,6 +350,9 @@ How the sidecar sits next to its service:
 stateDiagram-v2
     direction LR
     [*] --> awaiting_payment: POST /v1/orders<br/>hold over gRPC, outbox orders.order.placed
+    [*] --> pending: POST /v1/orders with a total of 0<br/>(a 100% referral code, C18)
+    pending --> paid: ConfirmHold at once,<br/>no payments call
+    pending --> expired: the hold had lapsed
     awaiting_payment --> paid: payments.payment.succeeded<br/>ConfirmHold
     awaiting_payment --> cancelled: payments.payment.failed<br/>ReleaseHold (kept if from the buyer's hold)
     awaiting_payment --> expired: hold lapsed (sweeper)
@@ -361,7 +364,7 @@ stateDiagram-v2
     refunded --> [*]
 ```
 
-Each final state emits `orders.order.<state>`, which the notifier pushes to the buyer.
+Each final state emits `orders.order.<state>`, which the notifier pushes to the buyer. A free order (phase 15, C18) never reaches `payments`: it is written `pending` with no `orders.order.placed`, its hold is confirmed in the same request, and it is published as `orders.order.paid` with no `paymentId` and its `referral` (code, discount, tickets), which `promotions` keeps. A replay of the request finishes a `pending` one the same way.
 
 ## Local and GCP
 
