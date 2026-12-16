@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ticketmesh.inventory.v1 import inventory_pb2
 
@@ -522,3 +523,14 @@ async def test_a_free_order_left_pending_is_finished_by_its_replay(sessions: asy
         o.status = OrderStatus.PENDING
     again = await svc.place_from_hold(with_code(hold, payment_token=None))
     assert again.order.status == OrderStatus.PAID and len(inv.confirmed) == 2
+
+
+async def test_only_a_free_order_is_paid_without_a_payment(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv = FakeInventory()
+    hold = inv.add_hold()
+    placed = await OrderService(sessions, inv).place_from_hold(from_hold(hold))
+    with pytest.raises(IntegrityError, match="orders_paid_has_payment"):
+        async with sessions.begin() as s:
+            o = await s.get(Order, placed.order.id)
+            assert o is not None
+            o.status = OrderStatus.PAID  # 100.00 paid with no payment

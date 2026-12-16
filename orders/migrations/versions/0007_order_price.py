@@ -22,9 +22,24 @@ def upgrade() -> None:
         "ADD COLUMN referral_code text CHECK (referral_code ~ '^[A-Z0-9-]{4,20}$'), "
         "ADD COLUMN referral_label text"
     )
+    # A free order (total 0) is paid with no payment: only it may be paid
+    # without a payment id. Money moved for every other paid, refunding or
+    # refunded order, so they still name their payment.
+    op.execute("ALTER TABLE orders DROP CONSTRAINT orders_paid_has_payment")
+    op.execute(
+        "ALTER TABLE orders ADD CONSTRAINT orders_paid_has_payment CHECK ("
+        "status NOT IN ('paid', 'refunding', 'refunded') OR payment_id IS NOT NULL "
+        "OR (status = 'paid' AND total_cents = 0))"
+    )
 
 
 def downgrade() -> None:
+    # Free orders would break the stricter rule: they are refused here.
+    op.execute("ALTER TABLE orders DROP CONSTRAINT orders_paid_has_payment")
+    op.execute(
+        "ALTER TABLE orders ADD CONSTRAINT orders_paid_has_payment "
+        "CHECK (status NOT IN ('paid', 'refunding', 'refunded') OR payment_id IS NOT NULL)"
+    )
     op.execute(
         "ALTER TABLE orders DROP COLUMN referral_label, DROP COLUMN referral_code, "
         "DROP COLUMN discount_cents, DROP COLUMN subtotal_cents"
