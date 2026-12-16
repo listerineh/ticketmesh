@@ -6,8 +6,9 @@
 //
 // Two internal routes serve orders (C18, phase 15 slice c): what a code gives
 // an order (…/quote, read-only) and the order's redemption (…/redemptions),
-// which reserves its tickets against the code's cap. The gateway routes
-// neither; the sidecar lets only service tokens in.
+// which reserves its tickets against the code's cap, and its release, when
+// the order is not placed after all. The gateway routes none of them; the
+// sidecar lets only service tokens in.
 package api
 
 import (
@@ -36,6 +37,7 @@ type Store interface {
 	Visit(ctx context.Context, code, visitorHash string, now time.Time) (store.Visit, error)
 	Quote(ctx context.Context, code, eventID string, tickets int) (store.Terms, error)
 	Redeem(ctx context.Context, orderID, code, eventID string, tickets int, now time.Time) (store.Terms, error)
+	Release(ctx context.Context, orderID string) error
 }
 
 // Config of the API.
@@ -73,6 +75,7 @@ func New(s Store, cfg Config) http.Handler {
 	mux.HandleFunc("POST /v1/referrals/{code}/visits", a.visit)
 	mux.HandleFunc("POST /internal/referrals/{code}/quote", a.terms(false))
 	mux.HandleFunc("POST /internal/referrals/{code}/redemptions", a.terms(true))
+	mux.HandleFunc("POST /internal/referrals/redemptions/{order}/release", a.release)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -416,4 +419,20 @@ func (a *api) terms(redeem bool) http.HandlerFunc {
 			Code: t.Code, Label: t.Label, Discount: discountToJSON(t.Discount), CapReached: t.CapReached,
 		})
 	}
+}
+
+// release serves POST /internal/referrals/redemptions/{order}/release: orders
+// gives back an order's reservation when it does not place the order after
+// all (a price that changed, a timeout). 204 whether or not there was one.
+func (a *api) release(w http.ResponseWriter, r *http.Request) {
+	order := r.PathValue("order")
+	if !uuidRe.MatchString(order) {
+		notFound(w, r, "order "+order+" not found")
+		return
+	}
+	if err := a.s.Release(r.Context(), order); err != nil {
+		a.internal(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

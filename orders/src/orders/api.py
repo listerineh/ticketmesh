@@ -23,14 +23,18 @@ from orders.errors import (
     InvalidCursorError,
     OrderInProgressError,
     OrderNotFoundError,
+    PaymentRequiredError,
+    PriceChangedError,
 )
 from orders.models import Order, OrderStatus
+from orders.pricing import Price
 from orders.service import REJECTED_NOT_ON_SALE, OrderService, Placed, PlaceOrder, PlaceOrderFromHold
 
 log = structlog.get_logger("orders.api")
 
 KEY_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
 SEAT_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+REFERRAL_CODE = r"^[A-Z0-9-]{4,20}$"
 
 
 class CamelModel(BaseModel):
@@ -39,23 +43,27 @@ class CamelModel(BaseModel):
 
 class PlaceOrderBody(CamelModel):
     """One of two shapes, never both: {eventId, seatIds, paymentToken?} holds
-    the seats itself; {holdId, paymentToken} pays the buyer's own hold (C5)."""
+    the seats itself; {holdId, paymentToken?, referralCode?,
+    expectedTotalCents?} pays the buyer's own hold (C5, C18). Without a token
+    the hold's order must be free (422 payment_required otherwise)."""
 
     event_id: uuid.UUID | None = None
     seat_ids: list[str] | None = Field(default=None, min_length=1, max_length=10)
     hold_id: uuid.UUID | None = None
     # A provider token from client-side tokenisation; never card data.
     payment_token: str | None = Field(default=None, pattern=r"^tok_[a-z0-9_]{1,32}$")
+    referral_code: str | None = Field(default=None, pattern=REFERRAL_CODE)
+    expected_total_cents: int | None = Field(default=None, ge=0, le=9007199254740991)
 
     @model_validator(mode="after")
     def _one_shape(self) -> "PlaceOrderBody":
         if self.hold_id is not None:
             if self.event_id is not None or self.seat_ids is not None:
                 raise ValueError("send holdId, or eventId and seatIds, not both")
-            if self.payment_token is None:
-                raise ValueError("an order from a hold needs a paymentToken")
         elif self.event_id is None or self.seat_ids is None:
             raise ValueError("send eventId and seatIds, or holdId")
+        elif self.referral_code is not None or self.expected_total_cents is not None:
+            raise ValueError("a referral code and an expected total go with holdId only")
         return self
 
     @field_validator("seat_ids")
@@ -69,6 +77,13 @@ class PlaceOrderBody(CamelModel):
             if not SEAT_RE.match(s):
                 raise ValueError(f"invalid seat id {s!r}")
         return v
+
+
+class QuoteBody(CamelModel):
+    """POST /v1/orders/quote (C18): what an order from this hold would cost."""
+
+    hold_id: uuid.UUID
+    referral_code: str | None = Field(default=None, pattern=REFERRAL_CODE)
 
 
 class ZoneOut(CamelModel):
@@ -109,7 +124,13 @@ def error(request: Request, status: int, code: str, message: str, **extra: Any) 
 
 
 def order_json(order: Order) -> dict[str, Any]:
-    return OrderOut.model_validate(order).model_dump(mode="json", by_alias=True)
+    out = OrderOut.model_validate(order).model_dump(mode="json", by_alias=True)
+    # The price frozen at placement (C18), on orders from a hold since slice c.
+    if order.subtotal_cents is not None:
+        out["subtotalCents"] = order.subtotal_cents
+        out["discountCents"] = order.discount_cents or 0
+        out["referral"] = {"code": order.referral_code, "label": order.referral_label} if order.referral_code else None
+    return out
 
 
 def caller(x_user_id: Annotated[str | None, Header()] = None) -> str:
@@ -149,7 +170,9 @@ def router(
                         buyer_id=buyer,
                         idempotency_key=idempotency_key,
                         hold_id=body.hold_id,
-                        payment_token=body.payment_token or "",  # required with holdId (_one_shape)
+                        payment_token=body.payment_token,
+                        referral_code=body.referral_code,
+                        expected_total_cents=body.expected_total_cents,
                     )
                 )
             else:
@@ -176,11 +199,32 @@ def router(
             return error(request, 409, "hold_expired" if exc.expired else "hold_not_active", str(exc))
         except OrderInProgressError:
             return error(request, 409, "order_in_progress", "another order is already paying this hold")
+        except PriceChangedError as exc:
+            assert isinstance(exc.price, Price)
+            return error(request, 409, "price_changed", "the price is not the one shown", **exc.price.as_json())
+        except PaymentRequiredError:
+            return error(request, 422, "payment_required", "an order with a total above 0 needs a paymentToken")
         return await answer(placed)
+
+    @r.post("/v1/orders/quote")
+    async def quote(request: Request, body: QuoteBody, buyer: Annotated[str, Depends(caller)]) -> Response:
+        """What an order from the buyer's own hold would cost with this code (C18)."""
+        try:
+            p = await get_service().quote(buyer, body.hold_id, body.referral_code)
+        except DependencyUnavailableError:
+            resp = error(request, 503, "temporarily_unavailable", "try again")
+            resp.headers["Retry-After"] = "1"
+            return resp
+        except HoldNotFoundError:
+            return error(request, 404, "hold_not_found", "hold not found")
+        except HoldNotActiveError as exc:
+            return error(request, 409, "hold_expired" if exc.expired else "hold_not_active", str(exc))
+        return JSONResponse(p.as_json())
 
     async def answer(placed: Placed) -> Response:
         order = placed.order
-        if after_write is not None and order.status == OrderStatus.AWAITING_PAYMENT:
+        # A free order is paid at once: its outcome waits in the outbox too.
+        if after_write is not None and order.status in (OrderStatus.AWAITING_PAYMENT, OrderStatus.PAID):
             try:
                 await after_write()
             except Exception:

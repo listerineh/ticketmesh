@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/http/orders.quote-request.v1.schema.json",
+  "title": "orders.quote-request v1",
+  "description": "What an order from the buyer's own hold would cost with this referral code. Reserves nothing; the hold's errors are the order's (404 `not_found`, 409 `hold_expired`, 409 `hold_not_active`). Contract: C18. Sent by ticketmesh: POST /v1/orders/quote (request body). Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "type": "object",
+  "properties": {
+    "holdId": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+    },
+    "referralCode": {
+      "type": "string",
+      "pattern": "^[A-Z0-9-]{4,20}$"
+    }
+  },
+  "required": [
+    "holdId"
+  ],
+  "additionalProperties": false
+}

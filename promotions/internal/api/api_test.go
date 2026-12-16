@@ -83,6 +83,11 @@ func (f *fakeStore) Redeem(_ context.Context, orderID, code, event string, ticke
 	return f.terms, f.err
 }
 
+func (f *fakeStore) Release(_ context.Context, orderID string) error {
+	f.asked = termsAsked{orderID: orderID}
+	return f.err
+}
+
 func serve(t *testing.T, s *fakeStore, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -418,5 +423,19 @@ func TestTermsErrors(t *testing.T) {
 				t.Fatalf("status %d %s, want %d %s", rec.Code, rec.Body, c.status, c.code)
 			}
 		})
+	}
+}
+
+func TestReleaseGivesAnOrdersReservationBack(t *testing.T) {
+	s := &fakeStore{}
+	rec := serve(t, s, "POST", "/internal/referrals/redemptions/"+orderID+"/release", "", map[string]string{})
+	if rec.Code != http.StatusNoContent || s.asked.orderID != orderID {
+		t.Fatalf("status %d, asked %+v", rec.Code, s.asked)
+	}
+	if rec := serve(t, &fakeStore{}, "POST", "/internal/referrals/redemptions/x/release", "", map[string]string{}); rec.Code != 404 {
+		t.Fatalf("not an order id: %d", rec.Code)
+	}
+	if rec := serve(t, &fakeStore{err: errors.New("down")}, "POST", "/internal/referrals/redemptions/"+orderID+"/release", "", map[string]string{}); rec.Code != 500 {
+		t.Fatalf("store down: %d", rec.Code)
 	}
 }

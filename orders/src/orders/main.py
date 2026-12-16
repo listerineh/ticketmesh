@@ -31,6 +31,7 @@ from orders.consumer import Runner
 from orders.deadline import DeadlineMiddleware
 from orders.inventory import GrpcInventory, open_channel
 from orders.outbox import JetStreamPublisher, Relay, ensure_stream
+from orders.promotions import HttpPromotions
 from orders.saga import ExpirySweeper, PaymentSaga
 from orders.service import OrderService
 from orders.telemetry import setup_logging, setup_tracing
@@ -73,7 +74,10 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
         tokens = ServiceTokenProvider(http, cfg.auth_token_url, cfg.client_id, cfg.client_secret.get_secret_value())
         channel = open_channel(cfg.inventory_grpc_target, tls=cfg.inventory_grpc_tls)
         inventory = GrpcInventory(channel, tokens, cfg.inventory_deadline_s)
-        st.service = OrderService(sessions, inventory)
+        promotions = (
+            HttpPromotions(http, tokens, cfg.promotions_url, cfg.promotions_deadline_s) if cfg.promotions_url else None
+        )
+        st.service = OrderService(sessions, inventory, promotions=promotions)
 
         # The payment saga: payments.payment.* -> paid / cancelled / refunding / refunded.
         st.saga = PaymentSaga(sessions, inventory)

@@ -143,9 +143,16 @@ def order_outcome(order: Order, now: datetime) -> tuple[str, dict[str, Any]]:
     }
     if order.zones:
         data["zones"] = list(order.zones)  # optional field, added in v1 compatibly
-    if kind in ("paid", "refunded"):
-        assert order.payment_id
+    if kind in ("paid", "refunded") and order.payment_id:
+        # A free order (total 0, C18) is paid with no payment, so no id.
         data["paymentId"] = str(order.payment_id)
+    if kind == "paid" and order.referral_code:
+        # The code that brought the order, discounted or not: slice d counts it.
+        data["referral"] = {
+            "code": order.referral_code,
+            "discountCents": order.discount_cents or 0,
+            "tickets": len(order.seat_ids) + sum(int(z["quantity"]) for z in order.zones or []),
+        }
     if kind == "cancelled":
         assert order.cancellation_reason
         data["reason"] = order.cancellation_reason

@@ -138,6 +138,7 @@ services:
       ORDERS_PORT: "8083"
       ORDERS_DATABASE_URL: "postgresql+asyncpg://orders:orders@orders-db:5432/orders"
       ORDERS_NATS_URL: "nats://nats:4222"
+      ORDERS_PROMOTIONS_URL: "http://promotions:4000"
       ORDERS_INVENTORY_GRPC_TARGET: "inventory:4001"
       ORDERS_AUTH_TOKEN_URL: "http://auth:8081/v1/auth/token"
       ORDERS_CLIENT_ID: orders

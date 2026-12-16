@@ -15,6 +15,12 @@ seats with a countdown and now pays. Then there is no gRPC side effect to
 recover: the hold is read (GetHold), and one transaction inserts the order
 already awaiting payment, with its outbox row. One open order per hold is a
 unique index, so twenty cards tapped at once make one order.
+
+From phase 15 slice c (C18) an order from a hold may carry a referral code:
+promotions says what it gives (pricing.py has the rules) and reserves its
+tickets against the code's cap. The order carries the total the buyer was
+shown; another price is refused with price_changed. A total of 0 needs no
+card: the hold is confirmed at once and the order is paid, with no payment.
 """
 
 import hashlib
@@ -37,11 +43,15 @@ from orders.errors import (
     IdempotencyKeyReusedError,
     OrderInProgressError,
     OrderNotFoundError,
+    PaymentRequiredError,
+    PriceChangedError,
     SeatsUnavailableError,
 )
-from orders.events import ORDER_PLACED_SUBJECT, order_placed
-from orders.inventory import Inventory
+from orders.events import ORDER_PLACED_SUBJECT, order_outcome, order_placed
+from orders.inventory import HoldView, Inventory
 from orders.models import Order, OrderStatus, OutboxMessage
+from orders.pricing import Price, price, tickets_in
+from orders.promotions import NoPromotions, Promotions
 
 
 @dataclass(frozen=True)
@@ -64,10 +74,19 @@ class PlaceOrderFromHold:
     buyer_id: str
     idempotency_key: str
     hold_id: uuid.UUID
-    payment_token: str
+    # None only for a free order (total 0); otherwise payment_required.
+    payment_token: str | None = None
+    # The code remembered for the hold's event; ignored when it does not apply.
+    referral_code: str | None = None
+    # The total the buyer was shown; None skips the check (older clients).
+    expected_total_cents: int | None = None
 
     def request_hash(self) -> str:
-        return hashlib.sha256(f"hold|{self.hold_id}|{self.payment_token}".encode()).hexdigest()
+        # The first form is the one before slice c, so its replays still match.
+        canonical = f"hold|{self.hold_id}|{self.payment_token or ''}"
+        if self.referral_code is not None or self.expected_total_cents is not None:
+            canonical += f"|{self.referral_code or ''}|{self.expected_total_cents}"
+        return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -106,10 +125,12 @@ class OrderService:
         sessions: async_sessionmaker[AsyncSession],
         inventory: Inventory,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        promotions: Promotions | None = None,
     ) -> None:
         self._sessions = sessions
         self._inventory = inventory
         self._clock = clock
+        self._promotions: Promotions = promotions or NoPromotions()
 
     async def place(self, req: PlaceOrder) -> Placed:
         order, inserted = await self._claim(req)
@@ -161,37 +182,87 @@ class OrderService:
         # inserted the order", so exactly one response is a 201 whoever wins.
         return Placed(await self._get(order.id), created=inserted)
 
+    async def _held(self, hold_id: uuid.UUID, buyer_id: str) -> HoldView:
+        hold = await self._inventory.get_hold(hold_id=hold_id, buyer_id=buyer_id)
+        if hold is None:
+            raise HoldNotFoundError(str(hold_id))
+        if hold.status != inventory_pb2.HOLD_STATUS_HELD:
+            raise HoldNotActiveError(expired=hold.status == inventory_pb2.HOLD_STATUS_EXPIRED)
+        return hold
+
+    async def quote(self, buyer_id: str, hold_id: uuid.UUID, referral_code: str | None) -> Price:
+        """What an order from this hold would cost now (C18), reserving nothing."""
+        hold = await self._held(hold_id, buyer_id)
+        terms = None
+        if referral_code:
+            terms = await self._promotions.quote(code=referral_code, event_id=hold.event_id, tickets=tickets_in(hold))
+        return price(hold, terms)
+
     async def place_from_hold(self, req: PlaceOrderFromHold) -> Placed:
-        """An order from the buyer's own hold (C5): it takes the hold's seats,
-        total and expiry and waits for the payment; it holds nothing itself."""
+        """An order from the buyer's own hold (C5): it takes the hold's seats
+        and expiry, its price with the referral code (C18), and waits for the
+        payment; it holds nothing itself. A free order is paid at once."""
         digest = req.request_hash()
         # A replay answers with its order whatever the hold has become since
         # (paid, lapsed), so it is looked up before the hold is read.
         existing = await self._by_key(req.buyer_id, req.idempotency_key)
         if existing is not None:
-            return Placed(_same_request(existing, digest), created=False)
+            order = _same_request(existing, digest)
+            if order.status == OrderStatus.PENDING and order.from_hold:
+                # A free order whose confirmation did not finish: finish it.
+                return Placed(await self._settle_free(order.id), created=False)
+            return Placed(order, created=False)
 
-        hold = await self._inventory.get_hold(hold_id=req.hold_id, buyer_id=req.buyer_id)
-        if hold is None:
-            raise HoldNotFoundError(str(req.hold_id))
-        if hold.status != inventory_pb2.HOLD_STATUS_HELD:
-            raise HoldNotActiveError(expired=hold.status == inventory_pb2.HOLD_STATUS_EXPIRED)
+        hold = await self._held(req.hold_id, req.buyer_id)
+        order_id = uuid.uuid4()
+        terms = None
+        if req.referral_code:
+            terms = await self._promotions.redeem(
+                order_id=order_id, code=req.referral_code, event_id=hold.event_id, tickets=tickets_in(hold)
+            )
+        p = price(hold, terms)
+        reserved = terms is not None and terms.discount is not None
+        try:
+            placed = await self._insert_from_hold(req, digest, hold, order_id, p)
+        except BaseException:
+            if reserved:
+                await self._promotions.release(order_id=order_id)
+            raise
+        if placed.order.id != order_id and reserved:
+            await self._promotions.release(order_id=order_id)  # the same key raced us and won
+        if placed.created and placed.order.status == OrderStatus.PENDING:
+            return Placed(await self._settle_free(order_id), created=True)
+        return placed
 
+    async def _insert_from_hold(
+        self, req: PlaceOrderFromHold, digest: str, hold: HoldView, order_id: uuid.UUID, p: Price
+    ) -> Placed:
+        if req.expected_total_cents is not None and req.expected_total_cents != p.total_cents:
+            raise PriceChangedError(p)
+        free = p.total_cents == 0
+        if not free and not req.payment_token:
+            raise PaymentRequiredError("an order with a total above 0 needs a paymentToken")
         try:
             async with self._sessions.begin() as s:
                 inserted = (
                     await s.execute(
                         insert(Order)
                         .values(
-                            id=uuid.uuid4(),
+                            id=order_id,
                             buyer_id=req.buyer_id,
                             idempotency_key=req.idempotency_key,
                             request_hash=digest,
                             event_id=hold.event_id,
                             seat_ids=hold.seat_ids,
-                            status=OrderStatus.AWAITING_PAYMENT,
+                            # A free order is confirmed next (_settle_free); a
+                            # crash in between is finished by the replay.
+                            status=OrderStatus.PENDING if free else OrderStatus.AWAITING_PAYMENT,
                             hold_id=hold.hold_id,
-                            total_cents=hold.total_cents,
+                            total_cents=p.total_cents,
+                            subtotal_cents=p.subtotal_cents,
+                            discount_cents=p.discount_cents,
+                            referral_code=p.referral.code if p.referral else None,
+                            referral_label=p.referral.label if p.referral else None,
                             currency=hold.currency,
                             hold_expires_at=hold.expires_at,
                             payment_token=req.payment_token,
@@ -203,15 +274,16 @@ class OrderService:
                     )
                 ).scalar_one_or_none()
                 if inserted is not None:
-                    envelope = order_placed(inserted, self._clock())
-                    s.add(
-                        OutboxMessage(
-                            id=uuid.UUID(envelope["id"]),
-                            subject=ORDER_PLACED_SUBJECT,
-                            payload=envelope,
-                            traceparent=_traceparent(),
+                    if not free:
+                        envelope = order_placed(inserted, self._clock())
+                        s.add(
+                            OutboxMessage(
+                                id=uuid.UUID(envelope["id"]),
+                                subject=ORDER_PLACED_SUBJECT,
+                                payload=envelope,
+                                traceparent=_traceparent(),
+                            )
                         )
-                    )
                     return Placed(inserted, created=True)
         except IntegrityError as exc:
             if "orders_one_open_order_per_hold" in str(exc.orig):
@@ -221,6 +293,29 @@ class OrderService:
         winner = await self._by_key(req.buyer_id, req.idempotency_key)
         assert winner is not None
         return Placed(_same_request(winner, digest), created=False)
+
+    async def _settle_free(self, order_id: uuid.UUID) -> Order:
+        """A free order skips payments (decision 6): inventory sells the seats
+        now, and the order is paid, with no payment id. If the hold lapsed in
+        between, the order expires, which gives the code's tickets back."""
+        async with self._sessions.begin() as s:
+            order = await s.get(Order, order_id, with_for_update=True)
+            assert order is not None and order.hold_id is not None
+            if order.status != OrderStatus.PENDING:
+                return order  # a concurrent replay finished it
+            if await self._inventory.confirm_hold(hold_id=order.hold_id, buyer_id=order.buyer_id):
+                order.status = OrderStatus.PAID
+            else:
+                order.status = OrderStatus.EXPIRED
+            subject, envelope = order_outcome(order, self._clock())
+            s.add(
+                OutboxMessage(
+                    id=uuid.UUID(envelope["id"]), subject=subject, payload=envelope, traceparent=_traceparent()
+                )
+            )
+            await s.flush()
+            await s.refresh(order)
+            return order
 
     async def _by_key(self, buyer_id: str, key: str) -> Order | None:
         async with self._sessions() as s:

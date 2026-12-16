@@ -15,7 +15,7 @@ Each view is also exported to [`docs/c4/`](c4/) as SVG and PNG, beside its Merma
 | Level 3: notifier | [mmd](c4/05-notifier-components.mmd) | [svg](c4/05-notifier-components.svg) | [png](c4/05-notifier-components.png) |
 | Dynamic: hold → paid | [mmd](c4/06-hold-to-paid.mmd) | [svg](c4/06-hold-to-paid.svg) | [png](c4/06-hold-to-paid.png) |
 
-The `.mmd` sources match this file as of 2026-12-14 (TicketStudio F4 slice a: catalog's lists by city and cities on sale). The calls-and-data view (`02-containers-calls-and-data`) was rendered again with Mermaid 11 on 2026-12-14 (owner); the other exports date from 2026-12-11 or 2026-12-09. The diagrams in this file are the source of truth, so an edit to one must also update its `.mmd` and be exported again (for example with `npx @mermaid-js/mermaid-cli -i docs/c4/<view>.mmd -o docs/c4/<view>.svg`, and `-s 3` for the PNG).
+The `.mmd` sources match this file as of 2026-12-16 (phase 15 c3: orders prices an order with a referral code). The orders components view (`04-orders-components`) changed then and waits for the owner to export it again. The calls-and-data view (`02-containers-calls-and-data`) was rendered again with Mermaid 11 on 2026-12-14 (owner); the other exports date from 2026-12-11 or 2026-12-09. The diagrams in this file are the source of truth, so an edit to one must also update its `.mmd` and be exported again (for example with `npx @mermaid-js/mermaid-cli -i docs/c4/<view>.mmd -o docs/c4/<view>.svg`, and `-s 3` for the PNG).
 
 In every view, a solid arrow is a call the caller waits for, and a dotted arrow is asynchronous or in the background: an event, a token fetch, a JWKS refresh. Each arrow names its protocol.
 
@@ -142,8 +142,9 @@ flowchart LR
 flowchart LR
     sc["<b>orders-sidecar</b><br/><sub>[Container]</sub>"]
     subgraph orders["orders [Container: Python 3.12, FastAPI]"]
-        api["<b>api</b><br/><sub>[Component]<br/>POST and GET /v1/orders,<br/>GET /v1/orders/{id}; trusts X-User-Id</sub>"]
-        service["<b>service</b><br/><sub>[Component]<br/>placement: claim the Idempotency-Key,<br/>hold over gRPC, write order and outbox</sub>"]
+        api["<b>api</b><br/><sub>[Component]<br/>POST and GET /v1/orders,<br/>GET /v1/orders/{id},<br/>POST /v1/orders/quote; trusts X-User-Id</sub>"]
+        service["<b>service</b><br/><sub>[Component]<br/>placement: claim the Idempotency-Key,<br/>hold over gRPC, write order and outbox;<br/>price with a referral code, free orders</sub>"]
+        promoc["<b>promotions client</b><br/><sub>[Component]<br/>quote, redeem, release;<br/>one call with a deadline</sub>"]
         saga["<b>saga</b><br/><sub>[Component]<br/>paid, cancelled, refunding, refunded;<br/>the expiry sweeper</sub>"]
         invc["<b>inventory client</b><br/><sub>[Component]<br/>Hold, Confirm, Release, Get;<br/>deadline-sized timeouts</sub>"]
         tokens["<b>tokens</b><br/><sub>[Component]<br/>client_credentials, refreshed early</sub>"]
@@ -153,6 +154,7 @@ flowchart LR
         models["<b>models</b><br/><sub>[Component]<br/>SQLAlchemy 2; schema by Alembic</sub>"]
     end
     invsc["<b>inventory-sidecar</b><br/><sub>[Container]</sub>"]
+    promosc["<b>promotions-sidecar</b><br/><sub>[Container]</sub>"]
     auth["<b>auth</b><br/><sub>[Container]</sub>"]
     db[("<b>orders-db</b><br/><sub>[Postgres]</sub>")]
     nats{{"<b>nats</b><br/><sub>[Container]</sub>"}}
@@ -164,6 +166,9 @@ flowchart LR
     saga --> invc
     invc -->|gRPC h2c| invsc
     invc --> tokens
+    service --> promoc
+    promoc -->|HTTP /internal/referrals| promosc
+    promoc --> tokens
     tokens -.->|HTTP| auth
     consumer --> saga
     push --> saga

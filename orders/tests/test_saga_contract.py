@@ -125,3 +125,31 @@ def test_an_outcome_of_places_only_validates() -> None:
     subject, env = order_outcome(order, datetime(2027, 1, 1, 12, 0, tzinfo=UTC))
     assert env["data"]["seatIds"] == [] and env["data"]["zones"] == zones
     assert [e.message for e in validator(subject).iter_errors(env)] == []
+
+
+def test_a_free_order_is_paid_with_no_payment_id() -> None:
+    order = finished(OrderStatus.PAID, total_cents=0, subtotal_cents=5000, discount_cents=5000)
+    order.referral_code, order.referral_label = "RADIO-K7Q", "Radio K"
+    subject, env = order_outcome(order, datetime(2027, 1, 1, 12, 0, tzinfo=UTC))
+    assert subject == "orders.order.paid" and "paymentId" not in env["data"]
+    assert env["data"]["referral"] == {"code": "RADIO-K7Q", "discountCents": 5000, "tickets": 2}
+    assert [e.message for e in validator(subject).iter_errors(env)] == []
+
+
+def test_the_code_rides_on_paid_even_when_its_cap_was_reached() -> None:
+    zones = [{"zoneId": "pista", "quantity": 3, "priceCents": 1500}]
+    order = finished(OrderStatus.PAID, payment_id=uuid.uuid4(), zones=zones, subtotal_cents=10000, discount_cents=0)
+    order.referral_code = "RADIO-K7Q"
+    _, env = order_outcome(order, datetime(2027, 1, 1, 12, 0, tzinfo=UTC))
+    assert env["data"]["referral"] == {"code": "RADIO-K7Q", "discountCents": 0, "tickets": 5}
+    assert validator("orders.order.paid").is_valid(env)
+    expired = finished(OrderStatus.EXPIRED, referral_code="RADIO-K7Q")
+    assert "referral" not in order_outcome(expired, datetime.now(UTC))[1]["data"]
+
+
+def test_paid_still_refuses_a_bad_referral() -> None:
+    order = finished(OrderStatus.PAID, payment_id=uuid.uuid4(), referral_code="RADIO-K7Q", discount_cents=0)
+    _, env = order_outcome(order, datetime.now(UTC))
+    for bad in ({"code": "radio", "discountCents": 0, "tickets": 1}, {"code": "RADIO-K7Q", "discountCents": 0}):
+        env["data"]["referral"] = bad
+        assert not validator("orders.order.paid").is_valid(env)

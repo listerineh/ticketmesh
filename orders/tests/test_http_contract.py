@@ -14,8 +14,17 @@ from fastapi import FastAPI
 from jsonschema import Draft202012Validator, FormatChecker
 
 from orders.api import install_error_handlers, router
-from orders.errors import HoldNotFoundError, IdempotencyKeyReusedError, OrderNotFoundError
+from orders.errors import (
+    HoldNotFoundError,
+    IdempotencyKeyReusedError,
+    OrderNotFoundError,
+    PaymentRequiredError,
+    PriceChangedError,
+)
+from orders.inventory import HeldZone, HoldView
 from orders.models import Order, OrderStatus
+from orders.pricing import Price, price
+from orders.promotions import Discount, Terms
 from orders.service import REJECTED_SEATS, OrderPage, Placed, PlaceOrder, PlaceOrderFromHold
 
 CONTRACTS = Path(__file__).resolve().parents[2] / "contracts" / "http"
@@ -60,12 +69,54 @@ ORDERS = [
     order(OrderStatus.PAID, payment_id=uuid.uuid4()),
     order(OrderStatus.CANCELLED, cancellation_reason="declined"),
     order(OrderStatus.REJECTED, rejection_reason=REJECTED_SEATS, unavailable_seats=["main-A-1"]),
+    # Priced with a referral code (C18): discounted, and free (paid with no payment).
+    order(
+        OrderStatus.AWAITING_PAYMENT,
+        subtotal_cents=6500,
+        discount_cents=1300,
+        total_cents=5200,
+        referral_code="RADIO-K7Q",
+        referral_label="Radio K",
+    ),
+    order(
+        OrderStatus.PAID,
+        subtotal_cents=6500,
+        discount_cents=6500,
+        total_cents=0,
+        referral_code="RADIO-K7Q",
+        referral_label="Radio K",
+    ),
+    order(OrderStatus.PAID, payment_id=uuid.uuid4(), subtotal_cents=6500, discount_cents=0),
+]
+
+HOLD = HoldView(
+    uuid.uuid4(),
+    EVENT,
+    ["main-A-1"],
+    6500,
+    "USD",
+    T0,
+    1,
+    zones=(HeldZone("pista", 2, 1500),),
+    seat_prices=(3500,),
+)
+QUOTES = [
+    price(HOLD, None),
+    price(HOLD, Terms("RADIO-K7Q", "Radio K", Discount("percent", percent=20))),
+    price(HOLD, Terms("RADIO-K7Q", "Radio K", None, cap_reached=True)),
+    price(HOLD, Terms("FREE-0001", "Free", Discount("fixed", amount_cents=10000))),
 ]
 
 
 class FakeService:
-    def __init__(self, result: Order | Exception) -> None:
+    def __init__(self, result: Order | Exception, quote: Price = QUOTES[0]) -> None:
         self.result = result
+        self.price = quote
+
+    async def quote(self, buyer_id: str, hold_id: uuid.UUID, referral_code: str | None) -> Price:
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.price
 
     def _answer(self) -> Placed:
         if isinstance(self.result, Exception):
@@ -122,3 +173,43 @@ async def test_errors_keep_the_contract() -> None:
             r = await c.request(method, path, json=body, headers=headers)
         assert r.status_code >= 400, r.text
         expect_contract("error", r.json())
+
+
+async def test_quotes_keep_the_contract() -> None:
+    body = {"holdId": str(HOLD.hold_id), "referralCode": "RADIO-K7Q"}
+    expect_contract("orders.quote-request", body)
+    for q in QUOTES:
+        async with client(FakeService(ORDERS[0], q)) as c:
+            r = await c.post("/v1/orders/quote", json=body, headers=BUYER)
+        assert r.status_code == 200, r.text
+        expect_contract("orders.quote", r.json())
+    assert QUOTES[3].total_cents == 0
+
+
+async def test_order_requests_with_a_code_keep_the_contract() -> None:
+    for body in (
+        {
+            "holdId": str(HOLD.hold_id),
+            "paymentToken": "tok_ok",
+            "referralCode": "RADIO-K7Q",
+            "expectedTotalCents": 5200,
+        },
+        {"holdId": str(HOLD.hold_id), "expectedTotalCents": 0},
+    ):
+        expect_contract("orders.order-from-hold", body)
+        async with client(FakeService(ORDERS[0])) as c:
+            assert (await c.post("/v1/orders", json=body, headers=BUYER)).status_code == 201
+
+
+async def test_price_errors_keep_the_contract() -> None:
+    body = {"holdId": str(HOLD.hold_id), "expectedTotalCents": 5200}
+    for q in QUOTES:
+        async with client(FakeService(PriceChangedError(q))) as c:
+            r = await c.post("/v1/orders", json=body, headers=BUYER)
+        assert r.status_code == 409
+        expect_contract("error", r.json())
+        expect_contract("error.price-changed", r.json()["error"]["details"])
+    async with client(FakeService(PaymentRequiredError("x"))) as c:
+        r = await c.post("/v1/orders", json={"holdId": str(HOLD.hold_id)}, headers=BUYER)
+    assert r.status_code == 422 and r.json()["error"]["code"] == "payment_required"
+    expect_contract("error", r.json())

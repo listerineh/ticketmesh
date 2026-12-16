@@ -45,3 +45,16 @@ class OrderInProgressError(OrdersError):
 
 class InvalidCursorError(OrdersError):
     """The list cursor is not one this service wrote."""
+
+
+class PriceChangedError(OrdersError):
+    """The order's price is not the total the buyer was shown (C18): the new
+    price travels with it, so checkout can show it to confirm."""
+
+    def __init__(self, price: object) -> None:
+        super().__init__("the price is not the one shown")
+        self.price = price
+
+
+class PaymentRequiredError(OrdersError):
+    """An order with a total above 0 came without a payment token (C18)."""

@@ -62,6 +62,8 @@ class HoldView:
     status: int
     # Places in standing zones (slice d); none for a hold of seats only.
     zones: tuple[HeldZone, ...] = ()
+    # Each seat's price, in seat_ids order: what a fixed discount comes off (C18).
+    seat_prices: tuple[int, ...] = ()
 
 
 class Inventory(Protocol):
@@ -70,6 +72,9 @@ class Inventory(Protocol):
     ) -> HeldSeats: ...
 
     async def get_hold(self, *, hold_id: uuid.UUID, buyer_id: str) -> HoldView | None: ...
+
+    # A free order confirms its hold at once, with no payment (C18).
+    async def confirm_hold(self, *, hold_id: uuid.UUID, buyer_id: str) -> bool: ...
 
 
 class HoldSettlement(Protocol):
@@ -182,6 +187,7 @@ class GrpcInventory:
             expires_at=hold.expires_at.ToDatetime(tzinfo=UTC),
             status=int(hold.status),
             zones=tuple(HeldZone(z.zone_id, z.quantity, z.price_cents) for z in hold.zones),
+            seat_prices=tuple(s.price_cents for s in hold.seats),
         )
 
     async def hold_status(self, *, hold_id: uuid.UUID, buyer_id: str) -> int:

@@ -19,11 +19,14 @@ from orders.errors import (
     HoldNotFoundError,
     IdempotencyKeyReusedError,
     OrderInProgressError,
+    PaymentRequiredError,
+    PriceChangedError,
     SeatsUnavailableError,
 )
 from orders.inventory import HeldSeats, HeldZone, HoldView
 from orders.models import Order, OrderStatus, OutboxMessage
 from orders.outbox import Relay
+from orders.promotions import Discount, Terms
 from orders.service import REJECTED_SEATS, OrderService, PlaceOrder, PlaceOrderFromHold
 
 URL = os.environ.get("ORDERS_TEST_DATABASE_URL")
@@ -43,6 +46,13 @@ class FakeInventory:
         self.called = asyncio.Event()
         # Holds the buyer placed earlier, by id: what GetHold answers (C5).
         self.existing: dict[uuid.UUID, tuple[str, HoldView]] = {}
+        # ConfirmHold answers (a free order, C18): False when the hold lapsed.
+        self.confirms = True
+        self.confirmed: list[uuid.UUID] = []
+
+    async def confirm_hold(self, *, hold_id: uuid.UUID, buyer_id: str) -> bool:
+        self.confirmed.append(hold_id)
+        return self.confirms
 
     async def hold_seats(
         self, *, event_id: uuid.UUID, buyer_id: str, seat_ids: list[str], idempotency_key: str
@@ -89,6 +99,7 @@ class FakeInventory:
             expires_at=datetime.now(UTC) + timedelta(minutes=8),
             status=status,
             zones=zones,
+            seat_prices=tuple(5000 for _ in seat_ids),
         )
         self.existing[hold.hold_id] = (buyer_id, hold)
         return hold
@@ -368,3 +379,146 @@ async def test_after_a_declined_card_another_card_may_pay_the_same_hold(
         o.status, o.cancellation_reason = OrderStatus.CANCELLED, "declined"
     second = await svc.place_from_hold(from_hold(hold, key="pay-second-1"))
     assert second.created and second.order.status == OrderStatus.AWAITING_PAYMENT
+
+
+# ── C18: an order's price with a referral code ──────────────────────────────────────────
+
+
+PCT20 = Discount("percent", percent=20)
+
+
+class FakePromotions:
+    """Behaves like promotions: one reservation per order, against a cap."""
+
+    def __init__(self, discount: Discount | None = PCT20, cap: int | None = None) -> None:
+        self.discount = discount
+        self.cap = cap
+        self.reserved: dict[uuid.UUID, int] = {}
+        self.released: list[uuid.UUID] = []
+
+    def _terms(self, code: str, tickets: int) -> Terms | None:
+        if code != "RADIO-K7Q":
+            return None
+        full = self.cap is not None and sum(self.reserved.values()) + tickets > self.cap
+        return Terms(code, "Radio K", None if full else self.discount, cap_reached=full)
+
+    async def quote(self, *, code: str, event_id: uuid.UUID, tickets: int) -> Terms | None:
+        return self._terms(code, tickets)
+
+    async def redeem(self, *, order_id: uuid.UUID, code: str, event_id: uuid.UUID, tickets: int) -> Terms | None:
+        terms = self._terms(code, tickets)
+        if terms is not None and terms.discount is not None:
+            self.reserved[order_id] = tickets
+        return terms
+
+    async def release(self, *, order_id: uuid.UUID) -> None:
+        self.released.append(order_id)
+        self.reserved.pop(order_id, None)
+
+
+def with_code(hold: HoldView, key: str = "pay-code-01", **kw: object) -> PlaceOrderFromHold:
+    args: dict[str, object] = {"payment_token": "tok_ok", "referral_code": "RADIO-K7Q", **kw}
+    return PlaceOrderFromHold("buyer-1", key, hold.hold_id, **args)  # type: ignore[arg-type]
+
+
+async def test_a_quote_reserves_nothing(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv, promo = FakeInventory(), FakePromotions()
+    hold = inv.add_hold()
+    p = await OrderService(sessions, inv, promotions=promo).quote("buyer-1", hold.hold_id, "RADIO-K7Q")
+    assert (p.subtotal_cents, p.discount_cents, p.total_cents) == (10000, 2000, 8000)
+    assert promo.reserved == {} and await count(sessions, Order) == 0
+    with pytest.raises(HoldNotFoundError):
+        await OrderService(sessions, inv, promotions=promo).quote("someone-else", hold.hold_id, None)
+
+
+async def test_an_order_with_a_code_freezes_its_price_and_reserves(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv, promo = FakeInventory(), FakePromotions()
+    hold = inv.add_hold()
+    placed = await OrderService(sessions, inv, promotions=promo).place_from_hold(
+        with_code(hold, expected_total_cents=8000)
+    )
+    o = placed.order
+    assert (o.subtotal_cents, o.discount_cents, o.total_cents) == (10000, 2000, 8000)
+    assert (o.referral_code, o.referral_label, o.status) == ("RADIO-K7Q", "Radio K", OrderStatus.AWAITING_PAYMENT)
+    assert promo.reserved == {o.id: 2}
+    async with sessions() as s:
+        msg = (await s.execute(select(OutboxMessage))).scalar_one()
+    assert msg.subject == "orders.order.placed" and msg.payload["data"]["totalCents"] == 8000
+
+
+async def test_a_code_that_does_not_apply_is_ignored(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv = FakeInventory()
+    hold = inv.add_hold()
+    placed = await OrderService(sessions, inv, promotions=FakePromotions()).place_from_hold(
+        with_code(hold, referral_code="NOPE-0000")
+    )
+    o = placed.order
+    assert (o.subtotal_cents, o.discount_cents, o.total_cents, o.referral_code) == (10000, 0, 10000, None)
+
+
+async def test_a_reached_cap_keeps_the_code_without_a_discount(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv, promo = FakeInventory(), FakePromotions(cap=1)
+    hold = inv.add_hold()
+    placed = await OrderService(sessions, inv, promotions=promo).place_from_hold(with_code(hold))
+    assert (placed.order.discount_cents, placed.order.referral_code) == (0, "RADIO-K7Q")
+    assert promo.reserved == {}
+
+
+async def test_another_price_is_refused_and_gives_the_reservation_back(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    inv, promo = FakeInventory(), FakePromotions()
+    hold = inv.add_hold()
+    with pytest.raises(PriceChangedError) as caught:
+        await OrderService(sessions, inv, promotions=promo).place_from_hold(with_code(hold, expected_total_cents=10000))
+    assert caught.value.price.as_json()["totalCents"] == 8000  # type: ignore[attr-defined]
+    assert promo.reserved == {} and len(promo.released) == 1 and await count(sessions, Order) == 0
+
+
+async def test_an_order_above_0_needs_a_token(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv, promo = FakeInventory(), FakePromotions()
+    hold = inv.add_hold()
+    with pytest.raises(PaymentRequiredError):
+        await OrderService(sessions, inv, promotions=promo).place_from_hold(with_code(hold, payment_token=None))
+    assert promo.reserved == {} and await count(sessions, Order) == 0
+
+
+async def test_a_free_order_is_paid_at_once_without_payments(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv, promo = FakeInventory(), FakePromotions(Discount("percent", percent=100))
+    hold = inv.add_hold()
+    svc = OrderService(sessions, inv, promotions=promo)
+    placed = await svc.place_from_hold(with_code(hold, payment_token=None, expected_total_cents=0))
+    o = placed.order
+    assert placed.created and (o.status, o.total_cents, o.payment_id) == (OrderStatus.PAID, 0, None)
+    assert inv.confirmed == [hold.hold_id]
+    async with sessions() as s:
+        msgs = list((await s.execute(select(OutboxMessage))).scalars())
+    assert [m.subject for m in msgs] == ["orders.order.paid"], "no placed event: payments has nothing to charge"
+    assert "paymentId" not in msgs[0].payload["data"]
+    assert msgs[0].payload["data"]["referral"] == {"code": "RADIO-K7Q", "discountCents": 10000, "tickets": 2}
+    again = await svc.place_from_hold(with_code(hold, payment_token=None, expected_total_cents=0))
+    assert not again.created and again.order.id == o.id and inv.confirmed == [hold.hold_id]
+
+
+async def test_a_free_order_on_a_lapsed_hold_expires(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv, promo = FakeInventory(), FakePromotions(Discount("fixed", amount_cents=5000))
+    inv.confirms = False
+    hold = inv.add_hold()
+    placed = await OrderService(sessions, inv, promotions=promo).place_from_hold(with_code(hold, payment_token=None))
+    assert placed.order.status == OrderStatus.EXPIRED
+    async with sessions() as s:
+        msg = (await s.execute(select(OutboxMessage))).scalar_one()
+    assert msg.subject == "orders.order.expired", "promotions gives the code's tickets back on it"
+
+
+async def test_a_free_order_left_pending_is_finished_by_its_replay(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv, promo = FakeInventory(), FakePromotions(Discount("percent", percent=100))
+    hold = inv.add_hold()
+    svc = OrderService(sessions, inv, promotions=promo)
+    placed = await svc.place_from_hold(with_code(hold, payment_token=None))
+    async with sessions.begin() as s:  # as if the process died before confirming
+        o = await s.get(Order, placed.order.id)
+        assert o is not None
+        o.status = OrderStatus.PENDING
+    again = await svc.place_from_hold(with_code(hold, payment_token=None))
+    assert again.order.status == OrderStatus.PAID and len(inv.confirmed) == 2

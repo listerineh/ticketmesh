@@ -68,6 +68,14 @@ class Order(Base):
     # Places in standing zones, copied from the hold: [{"zoneId", "quantity",
     # "priceCents"}]. An order of places only has no seats.
     zones: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, server_default=text("'[]'::jsonb"), default=list)
+    # The price frozen at placement (C18): the hold's subtotal and the referral
+    # code's discount; total_cents is what is paid. Null before slice c and
+    # on orders for seats, which take no code.
+    subtotal_cents: Mapped[int | None] = mapped_column(BigInteger)
+    discount_cents: Mapped[int | None] = mapped_column(BigInteger)
+    # The code that brought the order, discounted or not, and its label then.
+    referral_code: Mapped[str | None] = mapped_column(Text)
+    referral_label: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

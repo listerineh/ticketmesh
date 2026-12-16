@@ -2,7 +2,7 @@
 
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -16,8 +16,13 @@ from orders.errors import (
     IdempotencyKeyReusedError,
     OrderInProgressError,
     OrderNotFoundError,
+    PaymentRequiredError,
+    PriceChangedError,
 )
+from orders.inventory import HoldView
 from orders.models import Order, OrderStatus
+from orders.pricing import Price, price
+from orders.promotions import Discount, Terms
 from orders.service import REJECTED_NOT_ON_SALE, REJECTED_SEATS, Placed, PlaceOrder, PlaceOrderFromHold
 
 EVENT = uuid.UUID("7c9e6679-7425-40de-944b-e07fc1f90ae7")
@@ -47,21 +52,31 @@ def order(status: str = OrderStatus.AWAITING_PAYMENT, **kw: Any) -> Order:
 
 
 class FakeService:
-    def __init__(self, result: Placed | Exception) -> None:
+    def __init__(self, result: Placed | Price | Exception) -> None:
         self.result = result
         self.got: PlaceOrder | None = None
         self.got_hold: PlaceOrderFromHold | None = None
+        self.got_quote: tuple[str, uuid.UUID, str | None] | None = None
 
     async def place(self, req: PlaceOrder) -> Placed:
         self.got = req
         if isinstance(self.result, Exception):
             raise self.result
+        assert isinstance(self.result, Placed)
         return self.result
 
     async def place_from_hold(self, req: PlaceOrderFromHold) -> Placed:
         self.got_hold = req
         if isinstance(self.result, Exception):
             raise self.result
+        assert isinstance(self.result, Placed)
+        return self.result
+
+    async def quote(self, buyer_id: str, hold_id: uuid.UUID, referral_code: str | None) -> Price:
+        self.got_quote = (buyer_id, hold_id, referral_code)
+        if isinstance(self.result, Exception):
+            raise self.result
+        assert isinstance(self.result, Price)
         return self.result
 
     async def get_for_buyer(self, order_id: uuid.UUID, buyer_id: str) -> Order:
@@ -179,7 +194,7 @@ async def test_after_write_runs_only_when_an_order_awaits_payment() -> None:
         app = FastAPI()
         install_error_handlers(app)
         svc = FakeService(result)
-        app.include_router(router(lambda svc=svc: svc, after_write=after_write))  # type: ignore[arg-type, return-value]
+        app.include_router(router(cast(Any, lambda svc=svc: svc), after_write=after_write))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://orders") as c:
             r = await c.post("/v1/orders", json=BODY, headers=BUYER)
         assert r.status_code in (201, 409)
@@ -211,7 +226,10 @@ async def test_an_order_returns_its_places() -> None:
 @pytest.mark.parametrize(
     "body",
     [
-        {"holdId": str(HOLD)},  # from a hold, the card is what the order is for
+        {**BODY, "referralCode": "RADIO-K7Q"},  # a code goes with a hold only
+        {**BODY, "expectedTotalCents": 100},
+        {**FROM_HOLD, "referralCode": "radio-k7q"},
+        {**FROM_HOLD, "expectedTotalCents": -1},
         {**FROM_HOLD, "seatIds": ["main-A-1"]},  # one shape or the other, never both
         {**FROM_HOLD, "eventId": str(EVENT)},
         {"paymentToken": "tok_ok"},  # neither
@@ -239,3 +257,126 @@ async def test_hold_errors(exc: Exception, status: int, code: str) -> None:
     async with client(FakeService(exc)) as c:
         r = await c.post("/v1/orders", json=FROM_HOLD, headers=BUYER)
     assert r.status_code == status and r.json()["error"]["code"] == code
+
+
+# ── C18: an order's price with a referral code ──────────────────────────────────────────
+
+
+RADIO = Terms("RADIO-K7Q", "Radio K", Discount("percent", percent=20))
+
+
+def a_price(code: Terms | None = RADIO) -> Price:
+    h = HoldView(
+        HOLD,
+        EVENT,
+        ["main-A-1", "main-A-2"],
+        5000,
+        "USD",
+        datetime(2027, 1, 1, tzinfo=UTC),
+        1,
+        seat_prices=(2500, 2500),
+    )
+    return price(h, code)
+
+
+async def test_a_quote_answers_the_price_with_the_code() -> None:
+    svc = FakeService(a_price())
+    async with client(svc) as c:
+        r = await c.post("/v1/orders/quote", json={"holdId": str(HOLD), "referralCode": "RADIO-K7Q"}, headers=BUYER)
+    assert r.status_code == 200, r.text
+    assert r.json() == {
+        "holdId": str(HOLD),
+        "subtotalCents": 5000,
+        "discountCents": 1000,
+        "totalCents": 4000,
+        "currency": "USD",
+        "referral": {"code": "RADIO-K7Q", "label": "Radio K", "capReached": False},
+    }
+    assert svc.got_quote == ("buyer-1", HOLD, "RADIO-K7Q")
+
+
+@pytest.mark.parametrize(
+    ("exc", "status", "code"),
+    [
+        (HoldNotFoundError("x"), 404, "hold_not_found"),
+        (HoldNotActiveError(expired=True), 409, "hold_expired"),
+        (DependencyUnavailableError("x"), 503, "temporarily_unavailable"),
+    ],
+)
+async def test_quote_errors(exc: Exception, status: int, code: str) -> None:
+    async with client(FakeService(exc)) as c:
+        r = await c.post("/v1/orders/quote", json={"holdId": str(HOLD)}, headers=BUYER)
+    assert r.status_code == status and r.json()["error"]["code"] == code
+
+
+@pytest.mark.parametrize(
+    "body", [{}, {"holdId": "x"}, {"holdId": str(HOLD), "referralCode": "a"}, {"holdId": str(HOLD), "x": 1}]
+)
+async def test_a_quote_request_is_validated(body: dict[str, Any]) -> None:
+    async with client(FakeService(a_price())) as c:
+        r = await c.post("/v1/orders/quote", json=body, headers=BUYER)
+    assert r.status_code == 400 and r.json()["error"]["code"] == "validation_failed"
+
+
+async def test_the_code_and_expected_total_reach_the_service() -> None:
+    o = order(
+        hold_id=HOLD, subtotal_cents=5000, discount_cents=1000, referral_code="RADIO-K7Q", referral_label="Radio K"
+    )
+    o.total_cents = 4000
+    svc = FakeService(Placed(o, created=True))
+    body = {**FROM_HOLD, "referralCode": "RADIO-K7Q", "expectedTotalCents": 4000}
+    async with client(svc) as c:
+        r = await c.post("/v1/orders", json=body, headers=BUYER)
+    assert r.status_code == 201, r.text
+    assert svc.got_hold == PlaceOrderFromHold("buyer-1", "checkout-0001", HOLD, "tok_ok", "RADIO-K7Q", 4000)
+    out = r.json()
+    assert (out["subtotalCents"], out["discountCents"], out["totalCents"]) == (5000, 1000, 4000)
+    assert out["referral"] == {"code": "RADIO-K7Q", "label": "Radio K"}
+
+
+async def test_an_order_before_slice_c_has_no_price_fields() -> None:
+    async with client(FakeService(Placed(order(), created=True))) as c:
+        r = await c.post("/v1/orders", json=BODY, headers=BUYER)
+    assert not {"subtotalCents", "discountCents", "referral"} & r.json().keys()
+
+
+async def test_a_free_order_needs_no_token_and_has_no_payment() -> None:
+    o = order(OrderStatus.PAID, hold_id=HOLD, total_cents=0, currency="USD", subtotal_cents=5000, discount_cents=5000)
+    svc = FakeService(Placed(o, created=True))
+    async with client(svc) as c:
+        r = await c.post("/v1/orders", json={"holdId": str(HOLD), "expectedTotalCents": 0}, headers=BUYER)
+    assert r.status_code == 201, r.text
+    assert r.json()["status"] == "paid" and r.json()["paymentId"] is None and r.json()["referral"] is None
+    assert svc.got_hold is not None and svc.got_hold.payment_token is None
+
+
+async def test_a_changed_price_is_409_with_the_new_quote() -> None:
+    new = a_price(None)
+    async with client(FakeService(PriceChangedError(new))) as c:
+        r = await c.post("/v1/orders", json={**FROM_HOLD, "expectedTotalCents": 4000}, headers=BUYER)
+    assert r.status_code == 409
+    err = r.json()["error"]
+    assert err["code"] == "price_changed" and err["details"] == new.as_json()
+
+
+async def test_an_order_above_0_without_a_token_is_422() -> None:
+    async with client(FakeService(PaymentRequiredError("x"))) as c:
+        r = await c.post("/v1/orders", json={"holdId": str(HOLD)}, headers=BUYER)
+    assert r.status_code == 422 and r.json()["error"]["code"] == "payment_required"
+
+
+async def test_after_write_runs_for_a_free_order_too() -> None:
+    calls = 0
+
+    async def after_write() -> None:
+        nonlocal calls
+        calls += 1
+
+    app = FastAPI()
+    install_error_handlers(app)
+    o = order(OrderStatus.PAID, hold_id=HOLD, total_cents=0, currency="USD")
+    svc = FakeService(Placed(o, created=True))
+    app.include_router(router(lambda: svc, after_write=after_write))  # type: ignore[arg-type, return-value]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://orders") as c:
+        await c.post("/v1/orders", json={"holdId": str(HOLD)}, headers=BUYER)
+    assert calls == 1
