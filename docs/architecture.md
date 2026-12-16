@@ -15,7 +15,7 @@ Each view is also exported to [`docs/c4/`](c4/) as SVG and PNG, beside its Merma
 | Level 3: notifier | [mmd](c4/05-notifier-components.mmd) | [svg](c4/05-notifier-components.svg) | [png](c4/05-notifier-components.png) |
 | Dynamic: hold → paid | [mmd](c4/06-hold-to-paid.mmd) | [svg](c4/06-hold-to-paid.svg) | [png](c4/06-hold-to-paid.png) |
 
-The `.mmd` sources match this file as of 2026-12-16 (phase 15 c3: orders prices an order with a referral code). The orders components view (`04-orders-components`) changed then and waits for the owner to export it again. The calls-and-data view (`02-containers-calls-and-data`) was rendered again with Mermaid 11 on 2026-12-14 (owner); the other exports date from 2026-12-11 or 2026-12-09. The diagrams in this file are the source of truth, so an edit to one must also update its `.mmd` and be exported again (for example with `npx @mermaid-js/mermaid-cli -i docs/c4/<view>.mmd -o docs/c4/<view>.svg`, and `-s 3` for the PNG).
+The `.mmd` sources match this file as of 2026-12-16 (phase 15 c3: orders prices an order with a referral code; checkpoint (d): `promotions` drawn in both container views, which it had been missing since slice a). The orders components view (`04-orders-components`) and both container views (`02`, `03`) changed then and wait for the owner to export them again. The calls-and-data view (`02-containers-calls-and-data`) was rendered again with Mermaid 11 on 2026-12-14 (owner); the other exports date from 2026-12-11 or 2026-12-09. The diagrams in this file are the source of truth, so an edit to one must also update its `.mmd` and be exported again (for example with `npx @mermaid-js/mermaid-cli -i docs/c4/<view>.mmd -o docs/c4/<view>.svg`, and `-s 3` for the PNG).
 
 In every view, a solid arrow is a call the caller waits for, and a dotted arrow is asynchronous or in the background: an event, a token fetch, a JWKS refresh. Each arrow names its protocol.
 
@@ -71,6 +71,9 @@ flowchart TB
         subgraph pn["notifier pod"]
             notsc["<b>notifier-sidecar</b><br/><sub>[Container: Go]</sub>"] --> notif["<b>notifier</b><br/><sub>[Container: Node, Fastify]<br/>notifications, sockets</sub>"]
         end
+        subgraph pp["promotions pod"]
+            promosc["<b>promotions-sidecar</b><br/><sub>[Container: Go]</sub>"] --> promo["<b>promotions</b><br/><sub>[Container: Go]<br/>referral codes, visits,<br/>redemptions, results per code</sub>"]
+        end
         auth["<b>auth</b><br/><sub>[Container: Go]<br/>users, businesses, RS256 tokens,<br/>refresh tokens, JWKS</sub>"]
         keygen["<b>auth-keygen</b><br/><sub>[Container: Go, one-shot]<br/>first signing key</sub>"]
         pay["<b>payments</b><br/><sub>[Container: Python]<br/>charges, refunds;<br/>events only, no HTTP API</sub>"]
@@ -78,6 +81,7 @@ flowchart TB
         invdb[("<b>inventory-db</b><br/><sub>[Postgres]</sub>")]
         orddb[("<b>orders-db</b><br/><sub>[Postgres]</sub>")]
         paydb[("<b>payments-db</b><br/><sub>[Postgres]</sub>")]
+        promodb[("<b>promotions-db</b><br/><sub>[Postgres]</sub>")]
         mongo[("<b>mongo</b><br/><sub>[MongoDB 8]</sub>")]
         subgraph obs["telemetry"]
             otel["<b>otel-collector</b><br/><sub>[Container]</sub>"] --> jaeger["<b>jaeger</b><br/><sub>[traces]</sub>"]
@@ -89,14 +93,16 @@ flowchart TB
     studio -->|HTTPS, JSON, bearer token| gw
     browser -->|WebSocket| gw
     gw -->|HTTP| auth
-    gw -->|HTTP, WebSocket| catsc & invsc & ordsc & notsc
+    gw -->|HTTP, WebSocket| catsc & invsc & ordsc & notsc & promosc
     ord -->|gRPC h2c, service token| invsc
+    ord -->|HTTP, service token:<br/>quote, redeem, release| promosc
     ord -.->|HTTP, client_credentials| auth
     keygen -.->|key volume| auth
     auth -->|SQL| authdb
     inv -->|SQL| invdb
     ord -->|SQL| orddb
     pay -->|SQL| paydb
+    promo -->|SQL| promodb
     cat & notif -->|MongoDB wire| mongo
 ```
 
@@ -111,16 +117,18 @@ flowchart LR
     ord["<b>orders</b>"]
     pay["<b>payments</b>"]
     notif["<b>notifier</b>"]
+    promo["<b>promotions</b>"]
     nats{{"<b>nats</b><br/><sub>[Container: NATS JetStream]<br/>streams CATALOG, ORDERS,<br/>PAYMENTS, DLQ</sub>"}}
 
     cat -.->|outbox: catalog.event.published| nats
     ord -.->|outbox: orders.order.*,<br/>orders.refund.requested| nats
     pay -.->|outbox: payments.payment.*| nats
     inv -.->|core: inventory.availability.changed| nats
-    nats -.->|catalog.event.published| inv
+    nats -.->|catalog.event.published| inv & promo
     nats -.->|payments.payment.*| ord
     nats -.->|orders.order.placed,<br/>orders.refund.requested| pay
     nats -.->|orders.order.paid, cancelled,<br/>expired, refunded;<br/>core: inventory.availability.changed| notif
+    nats -.->|orders.order.paid, cancelled,<br/>expired| promo
 ```
 
 **On GCP** (`infra/terraform/`, [ADR 0009](adr/0009-gcp-cloud-run-and-pubsub.md)) the same containers are deployed as follows. Nothing is applied yet (phase 10).
@@ -272,7 +280,7 @@ sequenceDiagram
 | `sidecar` | Go (same module as auth, `identity/`) | none (JWKS cache) | Runs next to each service. Default-deny route policy, token checks, trusted identity headers, deadline check, HTTP and gRPC (see [The sidecar](#the-sidecar)) |
 | `catalog` | Node 22 + TypeScript (Fastify) | MongoDB API | Venues, events, seat maps (document-shaped, variable layout). Publish writes `catalog.event.published` to an outbox. Public reads show published events only, from 3 hours before now (C12); `GET /v1/events?city=` lists one city by its stored key (accents removed, lower case, spaces collapsed; index `status_city_startsAt`) and `GET /v1/events/cities` counts the cities on sale (C13), each centred on the mean of its events' pins when any has one. An event's venue may carry its pin (`venue.coordinates`, C15), set on a draft and locked once published; catalog also stores it as GeoJSON (`location`, never shown) for the `location_2dsphere` index, which `GET /v1/events/near` (C14) reads with `$geoNear` (published events with a pin within a radius, nearest first, with their distance in metres, pages of 20 by offset over the 100 nearest); a 200 on any public read carries `Cache-Control: public, max-age=0, s-maxage=60, stale-while-revalidate=300` and an `ETag`, and `If-None-Match` gets 304 (B14); `GET /v1/business/events` lists the caller's business's events in every status, newest first (C11). A draft may be partial (details first); `PATCH /v1/events/{id}` fills it in at the `version` it was read at, and publish refuses (422 `event_incomplete`) until the venue, layout, prices and limit are there. A published event still takes a patch of its name, date and description; anything else is 409 `event_not_draft` |
 | `inventory` | Go | Postgres (seats and holds; no Redis, ADR 0005) | Materialises seats from `catalog.event.published`. Seat state machine `available → held → sold`: atomic, idempotent holds with a TTL, swept. Buyer HTTP API, plus gRPC `Hold/Confirm/Release/Get` for services |
-| `promotions` | Go | Postgres (published events and their business; referral codes, visits and redemptions) | A business's referral codes on its published events (C16, [ADR 0013](adr/0013-promotions-service.md)), unique across the platform. Learns each event's business and slug from `catalog.event.published` (a tolerant reader of `eventId`, `businessId` and `slug`), so a write never calls catalog. Reached at `/v1/business/events/*/referrals`: the gateway's one wildcard route, taking those paths from catalog's `/v1/business`; and at `/v1/referrals/{code}/visits` (C17), public in its sidecar, with its own gateway rate-limit bucket because every visit comes from TicketStudio's BFF. Visits are kept per code, visitor hash and UTC day, never an IP. From slice c it also answers `orders` on two internal routes, which the gateway does not route and its sidecar opens to service tokens only: what a code gives an order (`/internal/referrals/{code}/quote`) and the order's redemption (`…/redemptions`), which reserves its tickets against the code's cap, once per order and under a row lock; a second durable on `ORDERS` gives them back when the order is cancelled or expires. |
+| `promotions` | Go | Postgres (published events with their business, slug and currency; referral codes, visits, redemptions and paid orders with a code) | A business's referral codes on its published events (C16, [ADR 0013](adr/0013-promotions-service.md)), unique across the platform. Learns each event's business and slug from `catalog.event.published` (a tolerant reader of `eventId`, `businessId` and `slug`), so a write never calls catalog. Reached at `/v1/business/events/*/referrals`: the gateway's one wildcard route, taking those paths from catalog's `/v1/business`; and at `/v1/referrals/{code}/visits` (C17), public in its sidecar, with its own gateway rate-limit bucket because every visit comes from TicketStudio's BFF. Visits are kept per code, visitor hash and UTC day, never an IP. From slice c it also answers `orders` on two internal routes, which the gateway does not route and its sidecar opens to service tokens only: what a code gives an order (`/internal/referrals/{code}/quote`) and the order's redemption (`…/redemptions`), which reserves its tickets against the code's cap, once per order and under a row lock; a second durable on `ORDERS` gives them back when the order is cancelled or expires. From slice d that durable also reads `orders.order.paid`: an order with a code is counted once (its tickets and discount, keyed by order id), and `GET /v1/business/events/{id}/referrals/results` (C19) answers every code of the event with its visits, paid orders, tickets and discount, and a total row, never cached. An event holds at most 100 codes: the 101st create is 409 `too_many_codes`, counted under the event's row lock. |
 | `orders` | Python 3.12, FastAPI, SQLAlchemy 2, Alembic | Postgres | Orders with `Idempotency-Key`, holding seats over gRPC with a service token. Owns the order state machine of the payment saga (choreography, ADR 0007): confirm, release, refund request, expiry |
 | `payments` | Python 3.12, FastAPI (health only locally) | Postgres | Charges on `orders.order.placed`, refunds on `orders.refund.requested`. Simulated provider chosen by the client's `paymentToken`. Idempotent per `order_id` and per payment |
 | `notifier` | Node 22 + TypeScript (Fastify) | MongoDB API | Consumes `orders.order.{paid,cancelled,expired,refunded}` and stores each notification once (its `_id` is the event id). Fans out on core NATS to every replica and pushes over WebSocket after a single-use ticket handshake (ADR 0008). Also sends inventory's availability changes to each event's public channel (C3) |

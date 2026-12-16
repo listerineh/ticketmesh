@@ -15,7 +15,7 @@ A distributed ticketing backend for **flash sales**: thousands of buyers compete
 
 It is a learning and portfolio project, built from scratch one thin vertical slice at a time. The gateway, the auth service and sidecar, events and sagas, and the observability pipeline are all built here, without frameworks that hide how they work. Every phase runs end to end in Docker Compose and ships with tests against real dependencies.
 
-> **Status:** phases 0–9, 11, 12 and 14 are done. The stack has:
+> **Status:** phases 0–9, 11, 12, 14 and 15 are done. The stack has:
 > - a gateway with rate limiting, circuit breakers and deadlines;
 > - the catalog, auth, and observability;
 > - roles and business accounts: an admin creates a business, its members alone publish and list its events (drafts stay private to the business), and sessions renew with rotating refresh tokens (phase 11);
@@ -23,9 +23,10 @@ It is a learning and portfolio project, built from scratch one thin vertical sli
 > - seat holds with a tested no-oversell guarantee;
 > - idempotent orders over gRPC with service identity, and a payment saga with compensations;
 > - live notifications over WebSocket, load-tested with k6;
+> - referral codes with discounts: visits per link, orders priced with the code (free ones included), results per code (phase 15);
 > - Terraform for GCP, tested on mock providers but not yet applied.
 >
-> In progress since 2026-12-14: phase 15, referrals and discounts, with TicketStudio's F5. Its slice (a) is done (2026-12-15): a new `promotions` service (Go on PostgreSQL, behind its own identity sidecar, [ADR 0013](docs/adr/0013-promotions-service.md)) keeps each business's referral codes (C16), unique across the platform, with an optional fixed or percentage discount and a ticket cap. It learns which business owns an event from `catalog.event.published`, which now names the business, and the gateway reaches it through its first wildcard route (`/v1/business/events/*/referrals`). `make e2e` passed with it in the stack (52.1 s; the first code accepted 5 ms after the event was published), and TicketStudio's e2e passed against this stack (157 passed; [verified facts](docs/verified-facts.md)). Slice (b) is done too (2026-12-15): a referral link opened (C17) is a public route, `POST /v1/referrals/{code}/visits`, that answers the code's event and slug and counts one visit per code, visitor and UTC day, never for a code that is off; the visitor is a SHA-256 of TicketStudio's random visitor id, never an IP. `promotions` keeps each event's slug from the same `catalog.event.published` message, and the gateway gives visits a rate-limit bucket of their own, since they all come from TicketStudio's BFF. `make e2e` passed (51.8 s), and TicketStudio's e2e passed against this stack (162 passed). Slice (c), the discount at checkout (C18), is done (2026-12-16): `promotions` reserves an order's tickets against a code's cap (c2, its integration tests and `make e2e` passed), and `orders` prices an order with the code, refuses a total the buyer was not shown, and pays a free order with no payment (c3, its integration tests and `make e2e` passed). TicketStudio's checkout shows the quote's discount line, offers "Get tickets" for a total of 0, and shows a changed price to confirm; its e2e passed against this stack (165 passed). Next: slice (d), results per code (C19).
+> Done 2026-12-16: phase 15, referrals and discounts, with TicketStudio's F5. A new `promotions` service (Go on PostgreSQL, behind its own identity sidecar, [ADR 0013](docs/adr/0013-promotions-service.md)) keeps each business's referral codes (C16): unique across the platform, at most 100 per event, each with an optional fixed or percentage discount and a ticket cap. It learns each event's business, slug and currency from `catalog.event.published`, so it never calls catalog. A link opened (C17) is a public route that answers the code's event and counts one visit per code, visitor and UTC day; the visitor is a SHA-256 of TicketStudio's random visitor id, never an IP. `orders` prices an order with a code (C18): it asks `promotions` for the discount, refuses a total the buyer was not shown, reserves the tickets against the cap (given back when the order is cancelled or expires) and pays a free order with no payment. `promotions` counts each paid order with a code once, from `orders.order.paid`, and answers the results per code (C19): visits, paid orders, tickets and discount given, with a total. At the last slice `make e2e` passed in 55.6 s with the results checked through the gateway, and TicketStudio's e2e passed against this stack (168 passed; [verified facts](docs/verified-facts.md)).
 >
 > Done 2026-12-14: phase 14, discovery, with TicketStudio's F4. `GET /v1/events` lists one city's upcoming events by a normalized city key and leaves out events that started more than 3 hours ago, and `GET /v1/events/cities` counts the cities on sale, with the centre of their events' pins. A venue and an event's venue take optional `coordinates` (C15), set on a draft and locked once published, also stored as GeoJSON. `GET /v1/events/near` (C14) lists the published events within a radius of a point, nearest first with their distance in metres, from a `2dsphere` index with `$geoNear`. The public reads (C12–C14 and the public event) carry `Cache-Control: public, max-age=0, s-maxage=60, stale-while-revalidate=300` and an `ETag`, and answer `If-None-Match` with 304. `make load-discovery` reads them at 200 a second with a p95 under 6 ms, 4.6 ms for the near read. TicketStudio built the city lists, the venue pin, near me and sharing on them (each event's own preview image is drawn in TicketStudio's BFF from the public event), and its e2e passed against this stack at each slice ([verified-facts](docs/verified-facts.md)). Next: phase 15, referrals and discounts, with TicketStudio's F5.
 >
@@ -78,7 +79,7 @@ flowchart LR
         promo[promotions<br/><sub>Go · 127.0.0.1:8085</sub>]
         psc -->|loopback| promo
     end
-    promodb[(Postgres<br/><sub>published events, referral codes</sub>)]
+    promodb[(Postgres<br/><sub>published events, referral codes,<br/>visits, redemptions, paid orders</sub>)]
     promo --- promodb
 
     pay[payments<br/><sub>Python · FastAPI · health only</sub>]
@@ -114,8 +115,10 @@ flowchart LR
     ord -.->|client_credentials| auth
 
     ord ==>|gRPC over h2c · service token| isc
+    ord ==>|/internal/referrals · service token| psc
     cat ==>|outbox relay| nats
     nats ==>|catalog.event.published| inv & promo
+    nats ==>|orders.order.paid · cancelled · expired| promo
     inv -.->|inventory.availability.changed · core NATS| nats
     nats -.->|inventory.availability.changed| notif
     ord ==>|outbox relay| nats
@@ -490,7 +493,7 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
 | [`identity`](identity/) · sidecar | Go | JWKS cache | Default-deny route policy, token and role checks, trusted identity headers (the caller's business included) | done |
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | MongoDB API | Events and seat-map layouts, each business's venue library, keyset pagination. Publish writes to a transactional outbox, and a relay sends it to NATS. | done |
 | [`inventory`](inventory/) | Go | Postgres | Materialises seats from `catalog.event.published` (inbox, DLQ). Availability API. Seat holds: atomic, idempotent, TTL, swept. gRPC `Hold/Confirm/Release/Get` for services. | done |
-| [`promotions`](promotions/) | Go | Postgres | A business's referral codes on its published events (C16): unique across the platform, a fixed or percentage discount, an optional cap. A link opened (C17, public) answers the code's event and counts one visit per visitor and day. Learns each event's business and slug from `catalog.event.published`. A redemption reserves an order's tickets against the cap, all or nothing, and an order cancelled or expired gives them back (C18). | in progress (phase 15) |
+| [`promotions`](promotions/) | Go | Postgres | A business's referral codes on its published events (C16): unique across the platform, a fixed or percentage discount, an optional cap. A link opened (C17, public) answers the code's event and counts one visit per visitor and day. Learns each event's business and slug from `catalog.event.published`. A redemption reserves an order's tickets against the cap, all or nothing, and an order cancelled or expired gives them back (C18). Counts each paid order with a code once and answers the results per code, at most 100 codes an event (C19). | done |
 | [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Idempotent order placement (`Idempotency-Key`) over gRPC seat holds, service token, outbox → NATS. The payment saga: confirm, release, refund, expiry. Orders from the buyer's own hold (C5, phase 12). The buyer's orders, newest first, by an opaque keyset cursor (`GET /v1/orders`, C6). An order priced with a referral code: a quote, a frozen price, free orders paid with no payment (C18, phase 15, in progress). | done |
 | [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Charges and refunds from order events, idempotent by order and payment id. Simulated provider chosen by token, with transient failures. | done |
 | [`notifier`](notifier/) | Node 22 · TypeScript · Fastify | MongoDB API | Order outcomes to the buyer over WebSocket (single-use ticket), history API, fan-out across replicas on core NATS. | done |
@@ -628,7 +631,7 @@ gateway/      Go edge proxy
 identity/     Go auth service + sidecar (one module, two binaries)
 catalog/      Node/TS events service + outbox relay
 inventory/    Go seat inventory: NATS consumer with inbox, holds over HTTP and gRPC
-promotions/   Go referral codes (C16): NATS consumer of published events, codes over HTTP
+promotions/   Go referral codes, visits, redemptions and results (C16–C19): NATS consumer of published events and orders
 orders/       Python orders service (FastAPI, uv): idempotent placement, payment saga, outbox
 payments/     Python payments service (uv): simulated provider, inbox, outbox
 notifier/     Node/TS notifications: JetStream consumer, WebSocket with single-use tickets
@@ -659,7 +662,7 @@ docs/         spec, architecture, plan, ADRs, verified facts
 | 12 | Venues and mixed inventory: a reusable venue library, seated blocks and standing zones, purchase limits chosen per event (up to N per order, or one per account; enforced at the hold), live seat changes | ✅ done (TicketStudio's Checkpoint F3, 2026-12-11): layout v2, event by slug, seat availability, the buyer's active holds, orders from a hold, standing places in holds and orders, purchase limits at the hold, the buyer's order list, live seat changes on a public channel per event, each business's venue library with versioned saves, event drafts filled in step by step (`PATCH` at a version, publish refuses an incomplete one with 422), a published event's name, date and description editable at its version |
 | 13 | Event lifecycle and admin controls: unpublish to draft, cancel with refunds, audit log | 🗓 planned |
 | 14 | Discovery: by city and by distance, public event data cached at the edge | ✅ done (TicketStudio's F4, 2026-12-14): lists by city and the cities on sale, a pin on venues and events (C15), near a point (C14), edge cache headers with ETag on the public reads; p95 under 6 ms at 200 reads/s |
-| 15 | Referrals and discounts, fixed or percentage, free tickets included (new `promotions` service) | 🚧 in progress: slices (a) and (b) done 2026-12-15, the event names its business and the `promotions` service serves its codes (C16) and the link's visits (C17) behind the gateway; next, slice (c), the discount at checkout |
+| 15 | Referrals and discounts, fixed or percentage, free tickets included (new `promotions` service) | ✅ done (TicketStudio's F5, 2026-12-16): codes per event (C16), the link's visits (C17), the discount priced by `orders` with free orders (C18), results per code (C19); [ADR 0013](docs/adr/0013-promotions-service.md) |
 | 16 | Reporting: sales, occupancy, referrals, platform revenue (new `reporting` service) | 🗓 planned |
 | 17 | A real payment gateway (hosted checkout, signed webhooks, 3-D Secure) behind a provider port | 🗓 planned |
 | 18 | Data model and analytics: data contracts, a dimensional model, DuckDB / BigQuery, PII rules | 🗓 planned |
