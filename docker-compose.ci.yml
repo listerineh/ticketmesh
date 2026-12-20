@@ -17,11 +17,13 @@ services:
       context: ./orders
       cache_from: ["type=gha,scope=orders"]
       cache_to: ["type=gha,scope=orders,mode=max,ignore-error=true"]
+      args: { SECURITY_UPDATES: "${SECURITY_UPDATES:-none}" }
   payments:
     build:
       context: ./payments
       cache_from: ["type=gha,scope=payments"]
       cache_to: ["type=gha,scope=payments,mode=max,ignore-error=true"]
+      args: { SECURITY_UPDATES: "${SECURITY_UPDATES:-none}" }
   notifier:
     build:
       context: ./notifier

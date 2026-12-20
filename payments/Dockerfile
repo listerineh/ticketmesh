@@ -33,7 +33,12 @@ RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-edi
 # the trimmed filesystem is copied into an empty image as one layer (ADR 0012, item 8). The
 # stage is the same in orders and payments, so both images share that layer.
 FROM python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS runtime
-RUN apt-get update \
+# The day's security updates (ADR 0012, item 11): CI passes today's date, so a cached layer
+# never keeps Debian's fixes out for more than a day. A changed ARG is a cache miss for the
+# RUN that uses it; locally it stays "none" and Compose builds without a shared cache.
+ARG SECURITY_UPDATES=none
+RUN echo "security updates: ${SECURITY_UPDATES}" \
+ && apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get upgrade --yes --no-install-recommends \
  && python -m pip uninstall --yes --quiet pip \
  && rm -rf /usr/local/lib/python3.12/ensurepip /var/lib/apt/lists/* /var/cache/apt/* /root/.cache \

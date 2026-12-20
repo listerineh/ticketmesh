@@ -304,7 +304,10 @@ jobs:
               if (process.env[name]) core.exportVariable(name, process.env[name]);
             }
       - name: build the images (layer cache per service)
-        run: docker compose -f docker-compose.yml -f docker-compose.ci.yml build --builder "${{ steps.buildx.outputs.name }}"
+        run: |
+          # Today's date rebuilds the Python images' apt-get upgrade once a day (ADR 0012, item 11).
+          export SECURITY_UPDATES="$(date -u +%F)"
+          docker compose -f docker-compose.yml -f docker-compose.ci.yml build --builder "${{ steps.buildx.outputs.name }}"
       - name: start the stack
         run: docker compose up -d --wait --wait-timeout 180
       - name: e2e through the gateway
