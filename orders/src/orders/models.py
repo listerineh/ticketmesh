@@ -78,7 +78,8 @@ class Order(Base):
     referral_label: Mapped[str | None] = mapped_column(Text)
     # The event as it was at placement, from catalog (b5a): {name, startsAt,
     # venue: {name, city}}. Null when catalog did not answer, and before b5a.
-    event: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # none_as_null: no snapshot is SQL NULL, not the JSON value null (the CHECK wants an object).
+    event: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
