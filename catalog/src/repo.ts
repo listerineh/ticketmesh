@@ -19,6 +19,10 @@ import {
   owns,
   type Caller,
   InvalidCursorError,
+  NotPublishedError,
+  type Actor,
+  type AuditEntry,
+  type AuditQuery,
   NotFoundError,
   capacityOf,
   type City,
@@ -33,7 +37,7 @@ import {
   cityKey,
   windowStart,
 } from './domain.js';
-import { EVENT_PUBLISHED_SUBJECT, buildPublishedEnvelope } from './events.js';
+import { EVENT_PUBLISHED_SUBJECT, EVENT_UNPUBLISHED_SUBJECT, buildPublishedEnvelope, buildUnpublishedEnvelope } from './events.js';
 import { type OutboxDoc, newOutboxDoc } from './outbox.js';
 
 export interface Page {
@@ -83,7 +87,22 @@ export interface EventsRepo {
   adminList(q: AdminListQuery): Promise<{ items: AdminEvent[]; nextCursor: string | null }>;
   /** One event with its business, any status (C21); null when unknown. */
   adminGet(id: string): Promise<AdminEvent | null>;
+  /**
+   * published -> draft by an admin (C22): the status with the version bumped, the audit row (C24)
+   * and the outbox message `catalog.event.unpublished`, in one transaction. NotFoundError when
+   * unknown, NotPublishedError when not published.
+   */
+  unpublish(id: string, actor: Actor, reason: string, traceparent?: string): Promise<AdminEvent>;
+  /** C24: the audit log, newest first (ties by id), by event or business, by its own cursor. */
+  auditList(q: AuditQuery): Promise<{ items: AuditEntry[]; nextCursor: string | null }>;
 }
+
+/** A C24 row as stored: `_id` and a Date for `at`. */
+type AuditDoc = Omit<AuditEntry, 'id' | 'at'> & { _id: string; at: Date };
+
+const auditFromDoc = ({ _id, at, ...rest }: AuditDoc): AuditEntry => ({ id: _id, at: at.toISOString(), ...rest });
+const auditCursor = (e: AuditEntry) => encodeCreatedCursor({ createdAt: e.at, id: e.id });
+const NOT_PUBLISHED = (status: string) => new NotPublishedError(`event is ${status}, not published`);
 
 // Keyset cursor over (startsAt, id): stable under concurrent inserts and
 // O(limit) per page, unlike skip/offset.
@@ -248,6 +267,7 @@ const atVersion = (v: number): Filter<EventDoc> =>
 export class MongoEventsRepo implements EventsRepo {
   private readonly events: Collection<EventDoc>;
   private readonly outbox: Collection<OutboxDoc>;
+  private readonly audit: Collection<AuditDoc>;
 
   constructor(
     private readonly db: Db,
@@ -255,6 +275,7 @@ export class MongoEventsRepo implements EventsRepo {
   ) {
     this.events = db.collection<EventDoc>('events');
     this.outbox = db.collection<OutboxDoc>('outbox');
+    this.audit = db.collection<AuditDoc>('audit');
   }
 
   async ensureIndexes(): Promise<void> {
@@ -268,6 +289,12 @@ export class MongoEventsRepo implements EventsRepo {
       { key: { status: 1, cityKey: 1, startsAt: 1, _id: 1 }, name: 'status_city_startsAt' },
       // C14: events without a pin have no `location` and stay out of the index (2dsphere v2+).
       { key: { location: '2dsphere' }, name: 'location_2dsphere' },
+    ]);
+    // C24: newest first, and newest first for one event or one business.
+    await this.audit.createIndexes([
+      { key: { at: -1, _id: -1 }, name: 'at' },
+      { key: { 'target.id': 1, at: -1, _id: -1 }, name: 'target_at' },
+      { key: { 'target.businessId': 1, at: -1, _id: -1 }, name: 'business_at' },
     ]);
   }
 
@@ -445,6 +472,62 @@ export class MongoEventsRepo implements EventsRepo {
     return doc ? adminFromDoc(doc) : null;
   }
 
+  async unpublish(id: string, actor: Actor, reason: string, traceparent?: string): Promise<AdminEvent> {
+    const session = this.client.startSession();
+    try {
+      let result: AdminEvent | undefined;
+      // As publish: a write conflict with a concurrent unpublish retries the callback, which then
+      // reads the event as a draft and throws NotPublishedError.
+      await session.withTransaction(async () => {
+        const doc = await this.events.findOne({ _id: id, businessId: { $exists: true } }, { session });
+        if (!doc) throw NOT_FOUND(id);
+        if (doc.status !== 'published') throw NOT_PUBLISHED(doc.status);
+        const now = new Date();
+        const version = doc.version ?? 1;
+        const updated = await this.events.findOneAndUpdate(
+          { _id: id, status: 'published', ...atVersion(version) },
+          { $set: { status: 'draft', version: version + 1, updatedAt: now } },
+          { session, returnDocument: 'after' },
+        );
+        if (!updated) throw new ConflictError('event changed while unpublishing; read it again');
+        const ev = adminFromDoc(updated);
+        await this.audit.insertOne(
+          {
+            _id: randomUUID(),
+            at: now,
+            actor,
+            action: 'event.unpublished',
+            target: { kind: 'event', id, name: ev.name, businessId: ev.businessId },
+            reason,
+          },
+          { session },
+        );
+        const envelope = buildUnpublishedEnvelope(ev, ev.businessId, now);
+        await this.outbox.insertOne(newOutboxDoc(EVENT_UNPUBLISHED_SUBJECT, envelope.id, envelope, traceparent, now), { session });
+        result = ev;
+      });
+      if (!result) throw new Error('unpublish transaction committed without a result');
+      return result;
+    } finally {
+      await session.endSession();
+    }
+  }
+
+  async auditList(q: AuditQuery): Promise<{ items: AuditEntry[]; nextCursor: string | null }> {
+    const filter: Filter<AuditDoc> = {};
+    if (q.event) filter['target.id'] = q.event;
+    if (q.business) filter['target.businessId'] = q.business;
+    if (q.cursor) {
+      const c = decodeCreatedCursor(q.cursor);
+      const at = new Date(c.c);
+      filter.$or = [{ at: { $lt: at } }, { at, _id: { $lt: c.i } }];
+    }
+    const docs = await this.audit.find(filter).sort({ at: -1, _id: -1 }).limit(q.limit + 1).toArray();
+    const items = docs.slice(0, q.limit).map(auditFromDoc);
+    const last = items.at(-1);
+    return { items, nextCursor: docs.length > q.limit && last ? auditCursor(last) : null };
+  }
+
   async publish(id: string, caller: Caller, traceparent?: string): Promise<CatalogEvent> {
     const session = this.client.startSession();
     try {
@@ -581,6 +664,39 @@ export class MemoryEventsRepo implements EventsRepo {
   async adminGet(id: string): Promise<AdminEvent | null> {
     const ev = this.byId.get(id);
     return ev?.businessId ? { ...shown(ev), businessId: ev.businessId } : null;
+  }
+
+  /** The audit log, oldest first as written; for assertions too. */
+  readonly audit: AuditEntry[] = [];
+
+  async unpublish(id: string, actor: Actor, reason: string, traceparent?: string, now = new Date()): Promise<AdminEvent> {
+    const ev = this.byId.get(id);
+    if (!ev?.businessId) throw NOT_FOUND(id);
+    if (ev.status !== 'published') throw NOT_PUBLISHED(ev.status);
+    const stored: StoredEvent = { ...ev, status: 'draft', version: ev.version + 1, updatedAt: now.toISOString() };
+    this.byId.set(id, stored);
+    const result = { ...shown(stored), businessId: ev.businessId };
+    this.audit.push({
+      id: randomUUID(),
+      at: now.toISOString(),
+      actor,
+      action: 'event.unpublished',
+      target: { kind: 'event', id, name: result.name, businessId: ev.businessId },
+      reason,
+    });
+    this.outbox.push({ subject: EVENT_UNPUBLISHED_SUBJECT, payload: buildUnpublishedEnvelope(result, ev.businessId, now), traceparent });
+    return result;
+  }
+
+  async auditList(q: AuditQuery): Promise<{ items: AuditEntry[]; nextCursor: string | null }> {
+    const after = q.cursor ? decodeCreatedCursor(q.cursor) : null;
+    const sorted = this.audit
+      .filter((e) => (!q.event || e.target.id === q.event) && (!q.business || e.target.businessId === q.business))
+      .sort((a, b) => b.at.localeCompare(a.at) || b.id.localeCompare(a.id))
+      .filter((e) => !after || e.at < after.c || (e.at === after.c && e.id < after.i));
+    const items = sorted.slice(0, q.limit);
+    const last = items.at(-1);
+    return { items, nextCursor: sorted.length > q.limit && last ? auditCursor(last) : null };
   }
 
   async getMine(id: string, caller: Caller): Promise<CatalogEvent | null> {

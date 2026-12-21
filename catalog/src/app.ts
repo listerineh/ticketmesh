@@ -4,6 +4,7 @@ import { context, propagation } from '@opentelemetry/api';
 import { ZodError } from 'zod';
 import {
   AdminListQuery,
+  AuditQuery,
   BusinessListQuery,
   type Caller,
   ConflictError,
@@ -16,6 +17,8 @@ import {
   ListQuery,
   NotDraftError,
   NotFoundError,
+  NotPublishedError,
+  UnpublishInput,
   VersionConflictError,
 } from './domain.js';
 import { registerTick } from './pubsub.js';
@@ -112,6 +115,7 @@ export function buildApp(deps: AppDeps): App {
     if (err instanceof ConflictError) return sendError(reply, req, 409, 'conflict', err.message);
     if (err instanceof VersionConflictError) return sendError(reply, req, 409, 'version_conflict', err.message);
     if (err instanceof NotDraftError) return sendError(reply, req, 409, 'event_not_draft', err.message);
+    if (err instanceof NotPublishedError) return sendError(reply, req, 409, 'event_not_published', err.message);
     if (err instanceof IncompleteError) return sendError(reply, req, 422, 'event_incomplete', err.message, { missing: err.missing });
     if (err instanceof NotFoundError) return sendError(reply, req, 404, 'not_found', err.message);
     if (err instanceof ForbiddenError) return sendError(reply, req, 403, 'forbidden', err.message);
@@ -209,6 +213,34 @@ export function buildApp(deps: AppDeps): App {
     if (!adminCaller(req, reply)) return reply;
     const ev = await deps.repo.adminGet(req.params.id);
     return ev ?? sendError(reply, req, 404, 'not_found', `event ${req.params.id} not found`);
+  });
+
+  // C22: an admin takes a published event off sale (`POST /v1/admin=role:admin` at the sidecar).
+  // The audit row names the admin by the token's `sub` and `email` (X-User-Id, X-User-Email).
+  app.post<{ Params: { id: string } }>('/v1/admin/events/:id/unpublish', async (req, reply) => {
+    const caller = adminCaller(req, reply);
+    if (!caller) return reply;
+    const email = req.headers['x-user-email'];
+    if (typeof email !== 'string' || email === '') {
+      return sendError(reply, req, 403, 'insufficient_role', 'the audit log names the admin by email; the token has none');
+    }
+    const { reason } = UnpublishInput.parse(req.body ?? {});
+    const carrier: Record<string, string> = {};
+    propagation.inject(context.active(), carrier);
+    const ev = await deps.repo.unpublish(req.params.id, { id: caller.userId, email }, reason, carrier.traceparent);
+    try {
+      await deps.onPublished?.();
+    } catch (err) {
+      // The unpublish is committed; the outbox row waits for the next tick.
+      req.log.error({ err }, 'outbox drain after unpublish failed');
+    }
+    return ev;
+  });
+
+  // C24: the audit log, newest first.
+  app.get('/v1/admin/audit', async (req, reply) => {
+    if (!adminCaller(req, reply)) return reply;
+    return deps.repo.auditList(AuditQuery.parse(req.query));
   });
 
   // C10: the business's venue library. Same door as C11: role business at the sidecar, the

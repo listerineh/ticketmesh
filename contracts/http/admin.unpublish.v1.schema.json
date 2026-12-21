@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/http/admin.unpublish.v1.schema.json",
+  "title": "admin.unpublish v1",
+  "description": "Takes a published event off sale: it goes back to `draft` (its version up by one), an audit row (C24) and the message `catalog.event.unpublished` are written in the same transaction, and inventory refuses new holds and releases the open ones; sold seats stay sold. Answers 200 with admin.event. `reason` is 1 to 500 characters after trimming (otherwise 400 `validation_failed`). An event that is not published is 409 `event_not_published`; an unknown id is 404. Admins only (403 `insufficient_role`). Contract: C22. Sent by ticketmesh: POST /v1/admin/events/{id}/unpublish (request body). Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "type": "object",
+  "properties": {
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500
+    }
+  },
+  "required": [
+    "reason"
+  ]
+}

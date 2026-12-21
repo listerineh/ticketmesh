@@ -125,6 +125,22 @@ describe.skipIf(!url)('MongoEventsRepo (integration)', () => {
     expect(JSON.stringify(plan)).toContain('business_startsAt');
   });
 
+  it('unpublishes in one transaction: draft, audit row and outbox message together (C22, C24)', async () => {
+    const biz = randomUUID();
+    const owner = { userId: 'org-1', businessId: biz };
+    const ev = await repo.create(eventInput({ slug: `off-${biz.slice(0, 8)}` }), owner);
+    await repo.publish(ev.id, owner);
+    const actor = { id: randomUUID(), email: 'admin@sample.test' };
+    const done = await repo.unpublish(ev.id, actor, 'The venue cancelled.');
+    expect(done).toMatchObject({ status: 'draft', version: 3, businessId: biz });
+    await expect(repo.unpublish(ev.id, actor, 'again')).rejects.toThrow('not published');
+    const audit = await repo.auditList({ event: ev.id, limit: 10 });
+    expect(audit.items).toEqual([expect.objectContaining({ actor, reason: 'The venue cancelled.', target: expect.objectContaining({ id: ev.id, businessId: biz }) })]);
+    expect(await db.collection('outbox').countDocuments({ subject: 'catalog.event.unpublished', 'payload.subject': ev.id })).toBe(1);
+    const plan = await db.collection('audit').find({ 'target.businessId': biz }).sort({ at: -1, _id: -1 }).explain();
+    expect(JSON.stringify(plan)).toContain('business_at');
+  });
+
   it('the public list never has a draft', async () => {
     const draft = await repo.create(eventInput({ slug: `hidden-${randomUUID().slice(0, 8)}` }), member);
     const seen: string[] = [];

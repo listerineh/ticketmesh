@@ -327,6 +327,37 @@ export const AdminListQuery = z
   .strict();
 export type AdminListQuery = z.infer<typeof AdminListQuery>;
 
+/** C22's body: why the event comes off sale, 1 to 500 characters once trimmed. */
+export const UnpublishInput = z.object({ reason: z.string().trim().min(1).max(500) }).strict();
+export type UnpublishInput = z.infer<typeof UnpublishInput>;
+
+/** Who did it, from the identity headers the sidecar sets from the token (`sub`, `email`). */
+export interface Actor {
+  id: string;
+  email: string;
+}
+
+/** A C24 row. Append-only: written in the transaction of the action it records. */
+export interface AuditEntry {
+  id: string;
+  at: string;
+  actor: Actor;
+  action: 'event.unpublished';
+  target: { kind: 'event'; id: string; name: string; businessId: string };
+  reason: string;
+}
+
+/** C24's query: by event or business (a blank is no filter), newest first, by cursor. */
+export const AuditQuery = z
+  .object({
+    event: z.preprocess(blankIsAbsent, z.string().uuid().optional()),
+    business: z.preprocess(blankIsAbsent, z.string().uuid().optional()),
+    limit: z.coerce.number().int().min(1).max(100).default(50),
+    cursor: z.string().max(200).optional(),
+  })
+  .strict();
+export type AuditQuery = z.infer<typeof AuditQuery>;
+
 /** C21's row: the event as C11 shows it, plus the business that owns it. */
 export type AdminEvent = CatalogEvent & { businessId: string };
 
@@ -393,3 +424,5 @@ export class IncompleteError extends Error {
 export class NotFoundError extends Error {}
 export class ForbiddenError extends Error {}
 export class InvalidCursorError extends Error {}
+/** 409 `event_not_published`: only a published event comes off sale (C22). */
+export class NotPublishedError extends Error {}

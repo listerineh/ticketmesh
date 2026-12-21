@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/events/catalog.event.unpublished.v1.schema.json",
+  "title": "catalog.event.unpublished v1",
+  "description": "Emitted once when an admin takes a published event off sale (C22): written to catalog's outbox in the transaction that sends the event back to draft and appends its audit row. Consumer: inventory (refuses new holds for the event, releases its open holds, keeps sold seats; a later catalog.event.published reopens the same seats). Consumers order a publish and an unpublish of one event by `time`. CloudEvents 1.0, structured JSON mode; trace context travels in transport headers.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "specversion",
+    "id",
+    "type",
+    "source",
+    "time",
+    "subject",
+    "datacontenttype",
+    "data"
+  ],
+  "properties": {
+    "specversion": {
+      "const": "1.0"
+    },
+    "id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "type": {
+      "const": "ticketmesh.catalog.event.unpublished.v1"
+    },
+    "source": {
+      "const": "/catalog"
+    },
+    "time": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "subject": {
+      "type": "string",
+      "format": "uuid",
+      "description": "The event id."
+    },
+    "datacontenttype": {
+      "const": "application/json"
+    },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "eventId",
+        "businessId",
+        "version"
+      ],
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "businessId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 2,
+          "description": "The event's version after the unpublish (it is now a draft again)."
+        }
+      }
+    }
+  }
+}

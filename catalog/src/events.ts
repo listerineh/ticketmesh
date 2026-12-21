@@ -113,3 +113,30 @@ export function buildPublishedEnvelope(
     data: { ...common, seatMap: { blocks }, ...(ev.limits ? { limits: ev.limits } : {}) },
   };
 }
+
+export const EVENT_UNPUBLISHED_SUBJECT = 'catalog.event.unpublished';
+export const EVENT_UNPUBLISHED_TYPE = 'ticketmesh.catalog.event.unpublished.v1';
+
+/** contracts/events/catalog.event.unpublished.v1.schema.json: an admin took the event off sale (C22). */
+export type EventUnpublishedEnvelope = Envelope<
+  typeof EVENT_UNPUBLISHED_TYPE,
+  { eventId: string; businessId: string; version: number }
+>;
+
+export function buildUnpublishedEnvelope(
+  ev: Pick<CatalogEvent, 'id' | 'version'>,
+  businessId: string,
+  now: Date,
+  id: string = randomUUID(),
+): EventUnpublishedEnvelope {
+  return {
+    specversion: '1.0',
+    id,
+    type: EVENT_UNPUBLISHED_TYPE,
+    source: '/catalog',
+    time: now.toISOString(),
+    subject: ev.id,
+    datacontenttype: 'application/json',
+    data: { eventId: ev.id, businessId, version: ev.version },
+  };
+}
