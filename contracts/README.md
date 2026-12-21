@@ -7,6 +7,7 @@ The source of truth for messages between services. Producers and consumers each 
 | Subject | Schema | Producer | Consumers |
 |---|---|---|---|
 | `catalog.event.published` | [`events/catalog.event.published.v1.schema.json`](events/catalog.event.published.v1.schema.json), [v2](events/catalog.event.published.v2.schema.json) (both with an optional `businessId` since phase 15) | catalog | inventory; promotions from phase 15 (task a2b) |
+| `catalog.event.unpublished` | [`events/catalog.event.unpublished.v1.schema.json`](events/catalog.event.unpublished.v1.schema.json) | catalog (C22, phase 13 slice (b) task b3) | inventory |
 | `orders.order.placed` | [`events/orders.order.placed.v1.schema.json`](events/orders.order.placed.v1.schema.json) | orders | payments |
 | `orders.order.paid` | [`events/orders.order.paid.v1.schema.json`](events/orders.order.paid.v1.schema.json) | orders | notifier; promotions from phase 15 slice d (counts each order with a code once toward its results, C19); since phase 15 it carries an optional `referral` (code, discount, tickets), and `paymentId` is absent on a free order |
 | `orders.order.cancelled` | [`events/orders.order.cancelled.v1.schema.json`](events/orders.order.cancelled.v1.schema.json) | orders | notifier, promotions (gives a code's reserved tickets back) |
@@ -28,6 +29,8 @@ The source of truth for messages between services. Producers and consumers each 
 | C8 | [`admin.business`](http/admin.business.v1.schema.json) | auth (phase 11, task a2) | e2e |
 | C20 | [`admin.business-page`](http/admin.business-page.v1.schema.json) | auth (every business, newest first; phase 13 with TicketStudio F6, task a2; `ids=` for the businesses of one page of events, slice (b) task b2) | e2e |
 | C21 | [`admin.event-page`](http/admin.event-page.v1.schema.json), [`admin.event`](http/admin.event.v1.schema.json) | catalog (every event for admins, by date, latest first, filtered by status, business and name; one by id; phase 13, slice (b) task b2) | `catalog/test/admin-list.test.ts`, e2e |
+| C22 | [`admin.unpublish`](http/admin.unpublish.v1.schema.json) (request body; the answer is `admin.event`) | catalog (an admin takes a published event off sale: draft again, audit row and `catalog.event.unpublished` in one transaction; phase 13, slice (b) task b3) | `catalog/test/unpublish.test.ts`, e2e |
+| C24 | [`admin.audit-page`](http/admin.audit-page.v1.schema.json) | catalog (the audit log, newest first, by event or business; task b3) | `catalog/test/unpublish.test.ts`, e2e |
 | C1, C7 | [`catalog.event`](http/catalog.event.v1.schema.json), [`catalog.event-page`](http/catalog.event-page.v1.schema.json) | catalog | `catalog/test/http-contract.test.ts`, e2e |
 | C12, C13 | [`catalog.event-page`](http/catalog.event-page.v1.schema.json) by `city` and `from`, [`catalog.city-list`](http/catalog.city-list.v1.schema.json) | catalog (lists by city, phase 14 with TicketStudio F4 slice a) | `catalog/test/http-contract.test.ts`, e2e |
 | C14 | [`catalog.event-near-page`](http/catalog.event-near-page.v1.schema.json) | catalog (events near a point, phase 14 with TicketStudio F4 slice c): schema and mock 2026-12-14 (c1), catalog 2026-12-14 (c2) | `catalog/test/http-contract.test.ts`, e2e |
