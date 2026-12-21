@@ -26,6 +26,7 @@ The source of truth for messages between services. Producers and consumers each 
 |---|---|---|---|
 | platform, C9 | [`auth.registered`](http/auth.registered.v1.schema.json), [`auth.token`](http/auth.token.v1.schema.json) | auth (the refresh token from phase 11, task a3; a lost answer, ADR 0011) | e2e |
 | C8 | [`admin.business`](http/admin.business.v1.schema.json) | auth (phase 11, task a2) | e2e |
+| C20 | [`admin.business-page`](http/admin.business-page.v1.schema.json) | auth (every business, newest first; phase 13 with TicketStudio F6, task a2) | e2e |
 | C1, C7 | [`catalog.event`](http/catalog.event.v1.schema.json), [`catalog.event-page`](http/catalog.event-page.v1.schema.json) | catalog | `catalog/test/http-contract.test.ts`, e2e |
 | C12, C13 | [`catalog.event-page`](http/catalog.event-page.v1.schema.json) by `city` and `from`, [`catalog.city-list`](http/catalog.city-list.v1.schema.json) | catalog (lists by city, phase 14 with TicketStudio F4 slice a) | `catalog/test/http-contract.test.ts`, e2e |
 | C14 | [`catalog.event-near-page`](http/catalog.event-near-page.v1.schema.json) | catalog (events near a point, phase 14 with TicketStudio F4 slice c): schema and mock 2026-12-14 (c1), catalog 2026-12-14 (c2) | `catalog/test/http-contract.test.ts`, e2e |
