@@ -24,7 +24,7 @@ jobs:
       - name: no breaking changes against the target branch
         if: github.event_name == 'pull_request'
         run: buf breaking --against ".git#branch=origin/${{ github.base_ref }}"
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with: { node-version: 22 }
       - name: the HTTP contract checker's rules
         run: node --test contracts/tools/http-compat.test.mjs
@@ -120,7 +120,7 @@ jobs:
             sleep 1
           done
           echo "replica set did not become primary" && exit 1
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with: { node-version: 22, cache: npm, cache-dependency-path: catalog/package-lock.json }
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
@@ -207,7 +207,7 @@ jobs:
       ORDERS_TEST_DATABASE_URL: postgresql+asyncpg://orders:orders@localhost:5432/orders_test
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
         with: { version: 0.13.1, enable-cache: true, cache-dependency-glob: orders/uv.lock }
       - name: install exactly what is locked
         run: uv sync --frozen
@@ -244,7 +244,7 @@ jobs:
       PAYMENTS_TEST_DATABASE_URL: postgresql+asyncpg://payments:payments@localhost:5432/payments_test
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
         with: { version: 0.13.1, enable-cache: true, cache-dependency-glob: payments/uv.lock }
       - name: install exactly what is locked
         run: uv sync --frozen
@@ -274,7 +274,7 @@ jobs:
       MONGO_TEST_URL: mongodb://127.0.0.1:27017/?retryWrites=false&directConnection=true
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with: { node-version: 22, cache: npm, cache-dependency-path: notifier/package-lock.json }
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
