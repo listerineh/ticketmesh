@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from orders import db, pubsub
 from orders.api import install_error_handlers, router
+from orders.catalog import HttpCatalog
 from orders.config import Settings, settings
 from orders.consumer import Runner
 from orders.deadline import DeadlineMiddleware
@@ -77,7 +78,8 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
         promotions = (
             HttpPromotions(http, tokens, cfg.promotions_url, cfg.promotions_deadline_s) if cfg.promotions_url else None
         )
-        st.service = OrderService(sessions, inventory, promotions=promotions)
+        catalog = HttpCatalog(http, cfg.catalog_url, cfg.catalog_deadline_s) if cfg.catalog_url else None
+        st.service = OrderService(sessions, inventory, promotions=promotions, catalog=catalog)
 
         # The payment saga: payments.payment.* -> paid / cancelled / refunding / refunded.
         st.saga = PaymentSaga(sessions, inventory)

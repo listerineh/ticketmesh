@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ticketmesh.inventory.v1 import inventory_pb2
 
+from orders.catalog import EventSnapshot
 from orders.errors import (
     DependencyUnavailableError,
     HoldNotActiveError,
@@ -294,6 +295,43 @@ async def test_an_order_from_a_hold_takes_it_without_holding_again(sessions: asy
     async with sessions() as s:
         msg = (await s.execute(select(OutboxMessage))).scalar_one()
     assert msg.subject == "orders.order.placed" and msg.payload["data"]["holdId"] == str(hold.hold_id)
+
+
+class FakeCatalog:
+    def __init__(self, snap: EventSnapshot | None) -> None:
+        self.snap = snap
+        self.asked: list[uuid.UUID] = []
+
+    async def snapshot(self, event_id: uuid.UUID) -> EventSnapshot | None:
+        self.asked.append(event_id)
+        return self.snap
+
+
+SNAP = EventSnapshot("Sample band live", datetime(2027, 3, 6, 20, 30, tzinfo=UTC), "Teatro Sucre", "Quito")
+SNAP_JSON = {
+    "name": "Sample band live",
+    "startsAt": "2027-03-06T20:30:00Z",
+    "venue": {"name": "Teatro Sucre", "city": "Quito"},
+}
+
+
+async def test_an_order_keeps_its_event_as_it_was(sessions: async_sessionmaker[AsyncSession]) -> None:
+    """b5a: both ways of placing an order store catalog's snapshot, so an event
+    unpublished later is still named; without an answer the order is placed anyway."""
+    inv = FakeInventory()
+    cat = FakeCatalog(SNAP)
+    svc = OrderService(sessions, inv, catalog=cat)
+    from_a_hold = (await svc.place_from_hold(from_hold(inv.add_hold()))).order
+    for_seats = (await svc.place(req("seats-0001"))).order
+    assert cat.asked == [EVENT, EVENT]
+    async with sessions() as s:
+        stored = [(await s.get(Order, o.id)) for o in (from_a_hold, for_seats)]
+    assert [o.event for o in stored if o] == [SNAP_JSON, SNAP_JSON]
+
+    silent = OrderService(sessions, inv, catalog=FakeCatalog(None))
+    placed = await silent.place_from_hold(from_hold(inv.add_hold(), key="pay-0002"))
+    assert placed.created and placed.order.status == OrderStatus.AWAITING_PAYMENT
+    assert placed.order.event is None
 
 
 async def test_an_order_of_places_only_copies_them(sessions: async_sessionmaker[AsyncSession]) -> None:

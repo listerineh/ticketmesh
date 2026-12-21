@@ -130,6 +130,9 @@ def order_json(order: Order) -> dict[str, Any]:
         out["subtotalCents"] = order.subtotal_cents
         out["discountCents"] = order.discount_cents or 0
         out["referral"] = {"code": order.referral_code, "label": order.referral_label} if order.referral_code else None
+    # The event as it was at placement (b5a); null when catalog did not answer,
+    # and on orders placed before b5a.
+    out["event"] = order.event
     return out
 
 

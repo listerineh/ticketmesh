@@ -28,6 +28,37 @@ func TestAdminUnpublishesAnEvent(t *testing.T) {
 	}
 	_ = json.Unmarshal(b, &hold)
 
+	// A paid order before the unpublish (b5a): it keeps naming its event.
+	_, pub := do(t, http.MethodGet, base+"/v1/events/"+ev, nil, nil)
+	var public struct {
+		Name     string `json:"name"`
+		StartsAt string `json:"startsAt"`
+		Venue    struct{ Name, City string }
+	}
+	_ = json.Unmarshal(pub, &public)
+	payer := newBuyer(t, base)
+	resp, b = do(t, http.MethodPost, base+"/v1/inventory/holds", map[string]any{"eventId": ev, "seatIds": []string{"platea-B-2"}}, holdHeaders(payer, "unpub-paid-"+suffix()))
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("hold to pay: %d %s", resp.StatusCode, b)
+	}
+	var paidHold struct {
+		HoldID string `json:"holdId"`
+	}
+	_ = json.Unmarshal(b, &paidHold)
+	r0, paid, code := payHold(t, base, payer, "unpub-pay-"+suffix(), paidHold.HoldID, "tok_ok")
+	if r0.StatusCode != http.StatusCreated {
+		t.Fatalf("order: %d %s", r0.StatusCode, code)
+	}
+	eventually(t, 15*time.Second, func() string {
+		_, b := do(t, http.MethodGet, base+"/v1/orders/"+paid.OrderID, nil, bearer(payer))
+		var o struct{ Status string }
+		_ = json.Unmarshal(b, &o)
+		if o.Status != "paid" {
+			return "order " + o.Status
+		}
+		return ""
+	})
+
 	ws, status := dialWS(t, base, "/v1/notifications/events/"+ev+"/ws")
 	if status != http.StatusSwitchingProtocols {
 		t.Fatalf("event channel: %d", status)
@@ -72,6 +103,36 @@ func TestAdminUnpublishesAnEvent(t *testing.T) {
 		_ = json.Unmarshal(b, &h)
 		if r.StatusCode != http.StatusOK || h.Status != "released" {
 			t.Fatalf("the buyer's hold: %d %s", r.StatusCode, b)
+		}
+	})
+	t.Run("a paid order still names its event, as it was when placed", func(t *testing.T) {
+		r, b := do(t, http.MethodGet, base+"/v1/orders/"+paid.OrderID, nil, bearer(payer))
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("the order: %d %s", r.StatusCode, b)
+		}
+		if err := validateContract("orders.order", b); err != nil {
+			t.Fatalf("the order breaks C6: %v", err)
+		}
+		var o struct {
+			Status string
+			Event  *struct {
+				Name     string `json:"name"`
+				StartsAt string `json:"startsAt"`
+				Venue    struct{ Name, City string }
+			}
+		}
+		_ = json.Unmarshal(b, &o)
+		if o.Status != "paid" || o.Event == nil {
+			t.Fatalf("the paid order: %s", b)
+		}
+		got, want := *o.Event, public
+		if got.Name != want.Name || got.Venue != want.Venue {
+			t.Fatalf("the order's event %+v, the public one was %+v", got, want)
+		}
+		if g, err1 := time.Parse(time.RFC3339, got.StartsAt); err1 != nil {
+			t.Fatalf("startsAt %q: %v", got.StartsAt, err1)
+		} else if w, _ := time.Parse(time.RFC3339, want.StartsAt); !g.Equal(w) {
+			t.Fatalf("startsAt %s, the public one was %s", got.StartsAt, want.StartsAt)
 		}
 	})
 	t.Run("new holds are 404 and the public page is gone", func(t *testing.T) {

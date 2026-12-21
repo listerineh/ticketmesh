@@ -87,6 +87,12 @@ ORDERS = [
         referral_label="Radio K",
     ),
     order(OrderStatus.PAID, payment_id=uuid.uuid4(), subtotal_cents=6500, discount_cents=0),
+    # With its event as it was at placement (b5a).
+    order(
+        OrderStatus.PAID,
+        payment_id=uuid.uuid4(),
+        event={"name": "Sample band", "startsAt": "2027-03-06T20:30:00Z", "venue": {"name": "Hall", "city": "Cuenca"}},
+    ),
 ]
 
 HOLD = HoldView(

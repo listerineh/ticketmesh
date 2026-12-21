@@ -21,13 +21,20 @@ promotions says what it gives (pricing.py has the rules) and reserves its
 tickets against the code's cap. The order carries the total the buyer was
 shown; another price is refused with price_changed. A total of 0 needs no
 card: the hold is confirmed at once and the order is paid, with no payment.
+
+From phase 13 task b5a an order keeps a snapshot of its event (catalog.py),
+read at placement alongside the referral code, so an event unpublished later
+is still named on its orders. A catalog that does not answer never blocks a
+sale: the order is placed without one.
 """
 
+import asyncio
 import hashlib
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 from opentelemetry import propagate
 from sqlalchemy import select, tuple_, update
@@ -36,6 +43,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ticketmesh.inventory.v1 import inventory_pb2
 
+from orders.catalog import Catalog, NoCatalog
 from orders.errors import (
     EventNotFoundError,
     HoldNotActiveError,
@@ -126,11 +134,17 @@ class OrderService:
         inventory: Inventory,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         promotions: Promotions | None = None,
+        catalog: Catalog | None = None,
     ) -> None:
         self._sessions = sessions
         self._inventory = inventory
         self._clock = clock
         self._promotions: Promotions = promotions or NoPromotions()
+        self._catalog: Catalog = catalog or NoCatalog()
+
+    async def _event(self, event_id: uuid.UUID) -> dict[str, Any] | None:
+        snap = await self._catalog.snapshot(event_id)
+        return snap.as_json() if snap else None
 
     async def place(self, req: PlaceOrder) -> Placed:
         order, inserted = await self._claim(req)
@@ -149,6 +163,7 @@ class OrderService:
             return Placed(await self._reject(order.id, REJECTED_NOT_ON_SALE, None), created=inserted)
         # DependencyUnavailableError and anything else propagate: the order
         # stays pending and a retry with the same key resumes from here.
+        event = await self._event(req.event_id)
 
         async with self._sessions.begin() as s:
             result = await s.execute(
@@ -160,6 +175,7 @@ class OrderService:
                     total_cents=held.total_cents,
                     currency=held.currency,
                     hold_expires_at=held.expires_at,
+                    event=event,
                 )
                 .returning(Order)
             )
@@ -215,15 +231,19 @@ class OrderService:
 
         hold = await self._held(req.hold_id, req.buyer_id)
         order_id = uuid.uuid4()
-        terms = None
-        if req.referral_code:
-            terms = await self._promotions.redeem(
+        redeem = (
+            self._promotions.redeem(
                 order_id=order_id, code=req.referral_code, event_id=hold.event_id, tickets=tickets_in(hold)
             )
+            if req.referral_code
+            else _none()
+        )
+        # Both answer within their deadlines and never raise: one wait, not two.
+        terms, event = await asyncio.gather(redeem, self._event(hold.event_id))
         p = price(hold, terms)
         reserved = terms is not None and terms.discount is not None
         try:
-            placed = await self._insert_from_hold(req, digest, hold, order_id, p)
+            placed = await self._insert_from_hold(req, digest, hold, order_id, p, event)
         except BaseException:
             if reserved:
                 await self._promotions.release(order_id=order_id)
@@ -235,7 +255,13 @@ class OrderService:
         return placed
 
     async def _insert_from_hold(
-        self, req: PlaceOrderFromHold, digest: str, hold: HoldView, order_id: uuid.UUID, p: Price
+        self,
+        req: PlaceOrderFromHold,
+        digest: str,
+        hold: HoldView,
+        order_id: uuid.UUID,
+        p: Price,
+        event: dict[str, Any] | None,
     ) -> Placed:
         if req.expected_total_cents is not None and req.expected_total_cents != p.total_cents:
             raise PriceChangedError(p)
@@ -268,6 +294,7 @@ class OrderService:
                             payment_token=req.payment_token,
                             from_hold=True,
                             zones=[z.as_json() for z in hold.zones],
+                            event=event,
                         )
                         .on_conflict_do_nothing(constraint="orders_buyer_idempotency_key")
                         .returning(Order)
@@ -397,6 +424,10 @@ class OrderService:
         items = rows[:limit]
         more = len(rows) > limit
         return OrderPage(items, (items[-1].created_at, items[-1].id) if more else None)
+
+
+async def _none() -> None:
+    return None
 
 
 def _same_request(order: Order, digest: str) -> Order:

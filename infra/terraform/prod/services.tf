@@ -185,6 +185,7 @@ module "orders" {
     ORDERS_INVENTORY_GRPC_TARGET = "${local.host.inventory}:443"
     ORDERS_INVENTORY_GRPC_TLS    = "true"
     ORDERS_AUTH_TOKEN_URL        = "${local.url.auth}/v1/auth/token"
+    ORDERS_CATALOG_URL           = local.url.catalog # the event an order names (b5a)
     ORDERS_CLIENT_ID             = "orders"
     ORDERS_DRAIN_DELAY_S         = "1"
   })

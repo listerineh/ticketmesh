@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     promotions_url: str | None = None
     promotions_deadline_s: float = Field(default=1.0, gt=0)
 
+    # catalog, through its sidecar, for the event an order names (b5a). Unset:
+    # orders keep no snapshot. The deadline bounds what it adds to an order.
+    catalog_url: str | None = None
+    catalog_deadline_s: float = Field(default=1.0, gt=0)
+
     # OAuth 2.0 client_credentials against the auth service.
     auth_token_url: str = "http://auth:8081/v1/auth/token"  # noqa: S105 - a URL, not a secret
     client_id: str = "orders"

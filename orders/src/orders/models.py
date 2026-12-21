@@ -76,6 +76,9 @@ class Order(Base):
     # The code that brought the order, discounted or not, and its label then.
     referral_code: Mapped[str | None] = mapped_column(Text)
     referral_label: Mapped[str | None] = mapped_column(Text)
+    # The event as it was at placement, from catalog (b5a): {name, startsAt,
+    # venue: {name, city}}. Null when catalog did not answer, and before b5a.
+    event: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
