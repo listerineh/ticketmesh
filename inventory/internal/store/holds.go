@@ -377,13 +377,18 @@ func (s *Store) placeHold(ctx context.Context, r HoldRequest, now time.Time) (h 
 // so a hold that read "on sale" at its start and commits after the close
 // is refused here, and one that committed before is released by the second
 // step: no hold outlives an unpublish.
+//
+// The lock is FOR NO KEY UPDATE, the one CloseEvent's UPDATE takes, never
+// FOR UPDATE: every hold's INSERT takes FOR KEY SHARE on the event row (the
+// holds.event_id foreign key), and FOR UPDATE would wait for the holds that
+// wait for this one's seats, a deadlock (make e2e caught it, 2026-12-21).
 func (s *Store) commitOnSale(ctx context.Context, tx pgx.Tx, c *changes, eventID string) error {
 	numbered, err := c.number(ctx, tx)
 	if err != nil {
 		return err
 	}
 	var onSale bool
-	if err := tx.QueryRow(ctx, `SELECT on_sale FROM event_inventory WHERE event_id = $1 FOR UPDATE`, eventID).Scan(&onSale); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT on_sale FROM event_inventory WHERE event_id = $1 FOR NO KEY UPDATE`, eventID).Scan(&onSale); err != nil {
 		return err
 	}
 	if !onSale {
