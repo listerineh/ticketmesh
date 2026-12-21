@@ -26,6 +26,8 @@ Es un proyecto de aprendizaje y portfolio, construido desde cero en slices verti
 > - códigos de referido con descuento: visitas por enlace, órdenes con el precio del código (también gratis), resultados por código (fase 15);
 > - Terraform para GCP, probado con providers mock pero todavía sin aplicar.
 >
+> 2026-12-21: la pasada de desktop de TicketStudio terminó; su slice (c) (las páginas del Studio: los eventos, los venues y los códigos de referido como tablas, la página de un evento y los códigos junto a un formulario) tampoco necesitó cambios aquí. El contrato no cambió, `make e2e` pasó, y el e2e de TicketStudio pasó contra este stack, 180 tests, con tocar → reservar en p95 36 ms y Pagar → "Pagada" en p95 812 ms ([datos verificados de TicketStudio](https://github.com/listerineh/ticketstudio/blob/main/docs/verified-facts.md)).
+>
 > 2026-12-20: la pasada de desktop de TicketStudio, slice (b) (las páginas de la boletería diseñadas para desktop: la página del evento y el selector de asientos junto a sus datos, el checkout y la orden junto a su total, Mis entradas como tabla), tampoco necesitó cambios aquí: el contrato no cambió y el e2e de TicketStudio pasó contra este stack, 180 tests, con tocar → reservar en p95 36 ms y Pagar → "Pagada" en p95 567 ms.
 >
 > 2026-12-18: la pasada de desktop de TicketStudio, slice (a) (una grilla, el shell, el Studio como app con sidebar, movimiento), no necesitó cambios aquí: el contrato HTTP es el mismo, byte a byte en los dos repos, y el e2e de TicketStudio pasó contra este stack, 178 tests con todos los tiempos dentro del presupuesto ([datos verificados de TicketStudio](https://github.com/listerineh/ticketstudio/blob/main/docs/verified-facts.md)).

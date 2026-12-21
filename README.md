@@ -26,6 +26,8 @@ It is a learning and portfolio project, built from scratch one thin vertical sli
 > - referral codes with discounts: visits per link, orders priced with the code (free ones included), results per code (phase 15);
 > - Terraform for GCP, tested on mock providers but not yet applied.
 >
+> 2026-12-21: TicketStudio's desktop pass is done; its slice (c) (the Studio's pages: the events, venues and referral codes as tables, an event's page and the codes beside a form) needed no change here either. The contract is unchanged, `make e2e` passed, and TicketStudio's e2e passed against this stack, 180 tests, with tap → hold at p95 36 ms and Pay → "Paid" at p95 812 ms ([TicketStudio's verified facts](https://github.com/listerineh/ticketstudio/blob/main/docs/verified-facts.md)).
+>
 > 2026-12-20: TicketStudio's desktop pass, slice (b) (the box office's pages laid out for desktop: the event page and the seat picker beside their facts, checkout and the order beside their total, My tickets as a table), needed no change here either: the contract is unchanged and TicketStudio's e2e passed against this stack, 180 tests, with tap → hold at p95 36 ms and Pay → "Paid" at p95 567 ms.
 >
 > 2026-12-18: TicketStudio's desktop pass, slice (a) (a page grid, the shell, the Studio as an app with a sidebar, motion), needed no change here: the HTTP contract is the same, byte for byte in both repos, and TicketStudio's e2e passed against this stack, 178 tests with every timing within budget ([TicketStudio's verified facts](https://github.com/listerineh/ticketstudio/blob/main/docs/verified-facts.md)).
