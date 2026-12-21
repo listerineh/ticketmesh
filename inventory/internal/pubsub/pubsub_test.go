@@ -67,7 +67,7 @@ func TestPushMapsOutcomes(t *testing.T) {
 		status  int
 	}{{consumer.Ack, 204}, {consumer.Retry, 503}, {consumer.Poison, 422}} {
 		var got []byte
-		h := PushHandler(subject, func(_ context.Context, body []byte) consumer.Result {
+		h := PushHandler([]string{subject}, func(_ context.Context, body []byte) consumer.Result {
 			got = body
 			return consumer.Result{Outcome: c.outcome, MessageID: "m"}
 		}, slog.New(slog.DiscardHandler))
@@ -82,7 +82,7 @@ func TestPushMapsOutcomes(t *testing.T) {
 
 func TestPushRefusesStrangersAndStrangeMessages(t *testing.T) {
 	called := false
-	h := PushHandler(subject, func(context.Context, []byte) consumer.Result { called = true; return consumer.Result{} }, slog.New(slog.DiscardHandler))
+	h := PushHandler([]string{subject}, func(context.Context, []byte) consumer.Result { called = true; return consumer.Result{} }, slog.New(slog.DiscardHandler))
 	if s := push(t, h, envelope(t, subject, []byte(`{}`), 1), ""); s != 401 {
 		t.Fatalf("no caller: %d", s)
 	}
@@ -119,5 +119,16 @@ func TestTick(t *testing.T) {
 	failing.ServeHTTP(w, r)
 	if w.Code != 503 {
 		t.Fatalf("a failed tick: %d", w.Code)
+	}
+}
+
+func TestPushTakesEverySubjectInventoryConsumes(t *testing.T) {
+	h := PushHandler(consumer.Subjects, func(context.Context, []byte) consumer.Result {
+		return consumer.Result{Outcome: consumer.Ack}
+	}, slog.New(slog.DiscardHandler))
+	for _, subj := range []string{"catalog.event.published", "catalog.event.unpublished"} {
+		if s := push(t, h, envelope(t, subj, []byte(`{}`), 1), google); s != 204 {
+			t.Fatalf("%s: status %d", subj, s)
+		}
 	}
 }

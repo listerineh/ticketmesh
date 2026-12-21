@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/listerineh/ticketmesh/inventory/internal/events"
 	"github.com/listerineh/ticketmesh/inventory/internal/seats"
@@ -30,13 +31,20 @@ func (o Outcome) String() string {
 // Materializer is what Process needs from the store.
 type Materializer interface {
 	Materialize(ctx context.Context, consumer, messageID string, ev store.Event) (duplicate bool, err error)
+	CloseEvent(ctx context.Context, eventID string, at time.Time) error
+	ReleaseEventHolds(ctx context.Context, consumer, messageID, eventID string, now time.Time) (duplicate bool, released int, err error)
 }
 
-// Processor handles catalog.event.published. It knows nothing about NATS,
-// so every branch is testable with plain bytes.
+// Subjects are the catalog subjects inventory consumes.
+var Subjects = []string{events.EventPublishedSubject, events.EventUnpublishedSubject}
+
+// Processor handles catalog.event.published and catalog.event.unpublished.
+// It knows nothing about NATS or Pub/Sub, so every branch is testable with
+// plain bytes.
 type Processor struct {
 	Store    Materializer
-	Consumer string // inbox namespace, e.g. "inventory"
+	Consumer string           // inbox namespace, e.g. "inventory"
+	Now      func() time.Time // nil: time.Now
 }
 
 // Result is what happened to one message.
@@ -47,7 +55,40 @@ type Result struct {
 	Err       error
 }
 
+// Process routes a message by its CloudEvents type.
 func (p Processor) Process(ctx context.Context, body []byte) Result {
+	typ, err := events.TypeOf(body)
+	if err != nil {
+		return Result{Outcome: Poison, Err: err}
+	}
+	if typ == events.EventUnpublishedType {
+		return p.unpublished(ctx, body)
+	}
+	return p.published(ctx, body)
+}
+
+// unpublished closes the event, then releases its open holds (store.CloseEvent).
+func (p Processor) unpublished(ctx context.Context, body []byte) Result {
+	ev, err := events.DecodeEventUnpublished(body)
+	if err != nil {
+		return Result{Outcome: Poison, MessageID: ev.ID, Err: err}
+	}
+	if err := p.Store.CloseEvent(ctx, ev.Data.EventID, ev.Time); err != nil {
+		// Unknown event included: its publish is still on the way, so wait for it.
+		return Result{Outcome: Retry, MessageID: ev.ID, Err: fmt.Errorf("close event: %w", err)}
+	}
+	now := time.Now
+	if p.Now != nil {
+		now = p.Now
+	}
+	dup, _, err := p.Store.ReleaseEventHolds(ctx, p.Consumer, ev.ID, ev.Data.EventID, now())
+	if err != nil {
+		return Result{Outcome: Retry, MessageID: ev.ID, Err: fmt.Errorf("release holds: %w", err)}
+	}
+	return Result{Outcome: Ack, MessageID: ev.ID, Duplicate: dup}
+}
+
+func (p Processor) published(ctx context.Context, body []byte) Result {
 	ev, err := events.DecodeEventPublished(body)
 	if err != nil {
 		return Result{Outcome: Poison, MessageID: ev.ID, Err: err}
@@ -60,6 +101,7 @@ func (p Processor) Process(ctx context.Context, body []byte) Result {
 		Seats:    seats.Expand(ev.Data.SeatMap),
 		Zones:    seats.Zones(ev.Data.SeatMap),
 		Limits:   limits(ev.Data.Limits),
+		At:       ev.Time,
 	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) {

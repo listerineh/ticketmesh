@@ -92,6 +92,9 @@ type Event struct {
 	Seats    []seats.Seat
 	Zones    []seats.Zone
 	Limits   *Limits // nil: no limit beyond the hold's cap of 10
+	// At is the catalog's time of the publish (the message's time). A
+	// republish reopens an event closed by an older unpublish; zero: unknown.
+	At time.Time
 }
 
 // Limits is an event's purchase limit: one of the two is set.
@@ -128,9 +131,11 @@ func (s *Store) Materialize(ctx context.Context, consumer, messageID string, ev 
 		onePerAccount = l.OnePerAccount != nil && *l.OnePerAccount
 	}
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO event_inventory (event_id, capacity, currency, starts_at, max_per_order, one_per_account)
-		 VALUES ($1, $2, $3, $4, $5, $6)
-		 ON CONFLICT (event_id) DO NOTHING`, ev.ID, ev.Capacity, ev.Currency, ev.StartsAt, maxPerOrder, onePerAccount); err != nil {
+		`INSERT INTO event_inventory (event_id, capacity, currency, starts_at, max_per_order, one_per_account, state_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7)
+		 ON CONFLICT (event_id) DO UPDATE SET on_sale = true, state_at = EXCLUDED.state_at
+		 WHERE event_inventory.state_at IS NULL OR event_inventory.state_at < EXCLUDED.state_at`,
+		ev.ID, ev.Capacity, ev.Currency, ev.StartsAt, maxPerOrder, onePerAccount, nullTime(ev.At)); err != nil {
 		return false, fmt.Errorf("event_inventory: %w", err)
 	}
 
@@ -142,7 +147,9 @@ func (s *Store) Materialize(ctx context.Context, consumer, messageID string, ev 
 		numbers[i], prices[i] = int32(st.Number), int32(st.PriceCents)
 	}
 	// One statement for every seat. ON CONFLICT keeps it idempotent even if
-	// the same event ever arrived under a different message id.
+	// the same event ever arrived under a different message id, and a
+	// republish (after an unpublish, C22) keeps every sold and held seat as
+	// it is: only seats it has never seen are added.
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO seats (event_id, seat_id, section_id, row_label, seat_number, price_cents)
 		 SELECT $1, * FROM unnest($2::text[], $3::text[], $4::text[], $5::int[], $6::int[])
@@ -291,4 +298,11 @@ func (s *Store) Availability(ctx context.Context, eventID string, now time.Time)
 	}
 	out.Version = h.Sum32()
 	return out, zrows.Err()
+}
+
+func nullTime(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	return &t
 }

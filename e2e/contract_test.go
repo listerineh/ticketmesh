@@ -39,6 +39,8 @@ var routes = []struct {
 	{"GET", regexp.MustCompile(`^/v1/admin/businesses$`), "admin.business-page"},
 	{"GET", regexp.MustCompile(`^/v1/admin/events$`), "admin.event-page"},
 	{"GET", regexp.MustCompile(`^/v1/admin/events/[^/]+$`), "admin.event"},
+	{"POST", regexp.MustCompile(`^/v1/admin/events/[^/]+/unpublish$`), "admin.event"},
+	{"GET", regexp.MustCompile(`^/v1/admin/audit$`), "admin.audit-page"},
 	{"GET", regexp.MustCompile(`^/v1/events$`), "catalog.event-page"},
 	{"GET", regexp.MustCompile(`^/v1/events/cities$`), "catalog.city-list"},
 	{"GET", regexp.MustCompile(`^/v1/events/near$`), "catalog.event-near-page"},

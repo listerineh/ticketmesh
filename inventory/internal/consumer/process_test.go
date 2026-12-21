@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/listerineh/ticketmesh/inventory/internal/store"
 )
@@ -15,6 +16,30 @@ type fakeStore struct {
 	seen map[string]bool
 	err  error
 	last store.Event
+	// unpublish
+	closeErr   error
+	closed     []string
+	releasedAt time.Time
+}
+
+func (f *fakeStore) CloseEvent(_ context.Context, eventID string, _ time.Time) error {
+	if f.closeErr != nil {
+		return f.closeErr
+	}
+	f.closed = append(f.closed, eventID)
+	return nil
+}
+
+func (f *fakeStore) ReleaseEventHolds(_ context.Context, _, id, _ string, now time.Time) (bool, int, error) {
+	if f.err != nil {
+		return false, 0, f.err
+	}
+	f.releasedAt = now
+	if f.seen[id] {
+		return true, 0, nil
+	}
+	f.seen[id] = true
+	return false, 1, nil
 }
 
 func (f *fakeStore) Materialize(_ context.Context, _ string, id string, ev store.Event) (bool, error) {
@@ -98,5 +123,46 @@ func TestProcessCarriesLimits(t *testing.T) {
 	}
 	if p.Process(context.Background(), example(t)); fs.last.Limits != nil {
 		t.Fatalf("v1 has no limits: %+v", fs.last.Limits)
+	}
+}
+
+func unpublishedExample(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "contracts", "events", "examples", "catalog.event.unpublished.v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestProcessUnpublished(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 21, 15, 0, 1, 0, time.UTC)
+	fs := &fakeStore{seen: map[string]bool{}}
+	p := Processor{Store: fs, Consumer: "inventory", Now: func() time.Time { return now }}
+
+	first := p.Process(ctx, unpublishedExample(t))
+	if first.Outcome != Ack || first.Duplicate {
+		t.Fatalf("first: %+v", first)
+	}
+	if len(fs.closed) != 1 || fs.closed[0] != "e0000000-0000-4000-8000-000000000001" || !fs.releasedAt.Equal(now) {
+		t.Fatalf("closed %v, released at %v", fs.closed, fs.releasedAt)
+	}
+	// A redelivery closes again (a no-op in the store) and acks as a duplicate.
+	if again := p.Process(ctx, unpublishedExample(t)); again.Outcome != Ack || !again.Duplicate {
+		t.Fatalf("redelivery: %+v", again)
+	}
+
+	// The publish has not arrived yet: retry, never dead-letter at once.
+	early := Processor{Store: &fakeStore{seen: map[string]bool{}, closeErr: store.ErrUnknownEvent}, Consumer: "inventory"}
+	if res := early.Process(ctx, unpublishedExample(t)); res.Outcome != Retry || !errors.Is(res.Err, store.ErrUnknownEvent) {
+		t.Fatalf("unknown event: %+v", res)
+	}
+	bad := strings.Replace(string(unpublishedExample(t)), `"version": 3`, `"version": 1`, 1)
+	if res := p.Process(ctx, []byte(bad)); res.Outcome != Poison {
+		t.Fatalf("invalid unpublish must be poison: %+v", res)
+	}
+	if res := p.Process(ctx, []byte("not json")); res.Outcome != Poison {
+		t.Fatalf("not JSON must be poison: %+v", res)
 	}
 }

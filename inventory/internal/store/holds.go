@@ -239,10 +239,11 @@ func (s *Store) placeHold(ctx context.Context, r HoldRequest, now time.Time) (h 
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var maxPerOrder *int
-	var onePerAccount bool
-	err = tx.QueryRow(ctx, `SELECT max_per_order, one_per_account FROM event_inventory WHERE event_id = $1`, r.EventID).
-		Scan(&maxPerOrder, &onePerAccount)
-	if errors.Is(err, pgx.ErrNoRows) {
+	var onePerAccount, onSale bool
+	err = tx.QueryRow(ctx, `SELECT max_per_order, one_per_account, on_sale FROM event_inventory WHERE event_id = $1`, r.EventID).
+		Scan(&maxPerOrder, &onePerAccount, &onSale)
+	// An event taken off sale (C22) answers as one without inventory: 404, as C2 does.
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !onSale) {
 		return Hold{}, false, ErrNotFound
 	}
 	if err != nil {
@@ -367,7 +368,32 @@ func (s *Store) placeHold(ctx context.Context, r HoldRequest, now time.Time) (h 
 	if err := fillPricing(ctx, tx, &h); err != nil {
 		return Hold{}, false, err
 	}
-	return h, false, s.commit(ctx, tx, cs)
+	return h, false, s.commitOnSale(ctx, tx, cs, r.EventID)
+}
+
+// commitOnSale commits a new hold only if its event is still on sale once
+// the event row is locked. An unpublish closes the event in its own
+// transaction before it releases holds (CloseEvent, then ReleaseEventHolds),
+// so a hold that read "on sale" at its start and commits after the close
+// is refused here, and one that committed before is released by the second
+// step: no hold outlives an unpublish.
+func (s *Store) commitOnSale(ctx context.Context, tx pgx.Tx, c *changes, eventID string) error {
+	numbered, err := c.number(ctx, tx)
+	if err != nil {
+		return err
+	}
+	var onSale bool
+	if err := tx.QueryRow(ctx, `SELECT on_sale FROM event_inventory WHERE event_id = $1 FOR UPDATE`, eventID).Scan(&onSale); err != nil {
+		return err
+	}
+	if !onSale {
+		return ErrNotFound
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	s.publish(ctx, numbered)
+	return nil
 }
 
 func (s *Store) holdByKey(ctx context.Context, q pgx.Tx, buyerID, key string, now time.Time) (Hold, string, error) {
@@ -620,7 +646,7 @@ func (s *Store) SweepExpired(ctx context.Context, now time.Time, limit int) (int
 }
 
 // freeExpired gives back the seats and places of holds this transaction just
-// marked expired. A seat already re-held by someone else has a different
+// marked expired (or released, for an unpublish). A seat already re-held by someone else has a different
 // hold_id and is left alone.
 func freeExpired(ctx context.Context, tx pgx.Tx, ids []string, cs *changes) error {
 	if len(ids) == 0 {

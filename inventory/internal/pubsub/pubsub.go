@@ -19,6 +19,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 
 	"go.opentelemetry.io/otel"
@@ -91,8 +92,8 @@ var tracer = otel.Tracer("inventory-pubsub")
 type Process func(ctx context.Context, body []byte) consumer.Result
 
 // PushHandler serves POST /internal/pubsub/{subscription} for messages on
-// subject (anything else is poison: a misrouted subscription).
-func PushHandler(subject string, process Process, logger *slog.Logger) http.HandlerFunc {
+// one of subjects (anything else is poison: a misrouted subscription).
+func PushHandler(subjects []string, process Process, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !fromGoogle(r) {
 			http.Error(w, `{"error":{"code":"unauthorized","message":"push only"}}`, http.StatusUnauthorized)
@@ -104,7 +105,7 @@ func PushHandler(subject string, process Process, logger *slog.Logger) http.Hand
 			return
 		}
 		p, err := Parse(body)
-		if err != nil || p.Subject != subject {
+		if err != nil || !slices.Contains(subjects, p.Subject) {
 			logger.ErrorContext(r.Context(), "bad push", "subscription", r.PathValue("subscription"), "err", err, "subject", p.Subject)
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			return
@@ -122,7 +123,7 @@ func PushHandler(subject string, process Process, logger *slog.Logger) http.Hand
 			if res.Duplicate {
 				log.InfoContext(ctx, "duplicate delivery ignored")
 			} else {
-				log.InfoContext(ctx, "event materialised")
+				log.InfoContext(ctx, "message applied")
 			}
 		case consumer.Retry:
 			span.RecordError(res.Err)

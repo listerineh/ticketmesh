@@ -133,7 +133,7 @@ func run(logger *slog.Logger) error {
 		}
 		st.OnChange(live.Forward(ps, logger, time.Now))
 		routes = func(mux *http.ServeMux) {
-			mux.Handle("POST /internal/pubsub/{subscription}", pubsub.PushHandler("catalog.event.published", processor.Process, logger))
+			mux.Handle("POST /internal/pubsub/{subscription}", pubsub.PushHandler(consumer.Subjects, processor.Process, logger))
 			mux.Handle("POST /internal/tick", pubsub.TickHandler(func(ctx context.Context) (map[string]int, error) {
 				n, err := sweepOnce(ctx, st, logger)
 				return map[string]int{"expired_holds": n}, err

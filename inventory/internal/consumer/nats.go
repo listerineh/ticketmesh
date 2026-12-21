@@ -16,8 +16,6 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
-
-	"github.com/listerineh/ticketmesh/inventory/internal/events"
 )
 
 const (
@@ -70,13 +68,13 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 
 	cons, err := r.JS.CreateOrUpdateConsumer(ctx, CatalogStream, jetstream.ConsumerConfig{
-		Durable:       Durable,
-		FilterSubject: events.EventPublishedSubject,
-		AckPolicy:     jetstream.AckExplicitPolicy,
-		AckWait:       30 * time.Second,
-		MaxDeliver:    MaxDeliver,
-		MaxAckPending: 64,
-		DeliverPolicy: jetstream.DeliverAllPolicy,
+		Durable:        Durable,
+		FilterSubjects: Subjects,
+		AckPolicy:      jetstream.AckExplicitPolicy,
+		AckWait:        30 * time.Second,
+		MaxDeliver:     MaxDeliver,
+		MaxAckPending:  64,
+		DeliverPolicy:  jetstream.DeliverAllPolicy,
 	})
 	if err != nil {
 		return fmt.Errorf("consumer: %w", err)
@@ -87,7 +85,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		return fmt.Errorf("consume: %w", err)
 	}
 	r.running.Store(true)
-	r.Logger.Info("consuming", "stream", CatalogStream, "durable", Durable, "subject", events.EventPublishedSubject)
+	r.Logger.Info("consuming", "stream", CatalogStream, "durable", Durable, "subjects", Subjects)
 
 	<-ctx.Done()
 	r.running.Store(false)
@@ -134,7 +132,7 @@ func (r *Runner) handle(parent context.Context, msg jetstream.Msg) {
 		if res.Duplicate {
 			log.InfoContext(ctx, "duplicate delivery ignored")
 		} else {
-			log.InfoContext(ctx, "event materialised")
+			log.InfoContext(ctx, "message applied")
 		}
 		_ = msg.Ack()
 	case Retry:

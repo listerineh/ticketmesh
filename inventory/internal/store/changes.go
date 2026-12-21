@@ -93,10 +93,15 @@ func (s *Store) commit(ctx context.Context, tx pgx.Tx, c *changes) error {
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
+	s.publish(ctx, numbered)
+	return nil
+}
+
+// publish passes committed changes on to the live channel.
+func (s *Store) publish(ctx context.Context, numbered []Change) {
 	if s.onChange != nil {
 		for _, ch := range numbered {
 			s.onChange(ctx, ch)
 		}
 	}
-	return nil
 }
