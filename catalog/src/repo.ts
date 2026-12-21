@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { MongoServerError, type Collection, type Db, type Filter, type MongoClient } from 'mongodb';
 import {
+  type AdminEvent,
+  type AdminListQuery,
+  nameSearch,
   type CatalogEvent,
   type EventCreate,
   type EventPatch,
@@ -73,6 +76,13 @@ export interface EventsRepo {
    * (IncompleteError), and queues the integration event in the outbox in the same transaction.
    */
   publish(id: string, caller: Caller, traceparent?: string): Promise<CatalogEvent>;
+  /**
+   * Every event of every business, in any status, by its date, latest first (ties by id), with
+   * its business (C21, F6 slice b); by the startsAt cursor, read backwards.
+   */
+  adminList(q: AdminListQuery): Promise<{ items: AdminEvent[]; nextCursor: string | null }>;
+  /** One event with its business, any status (C21); null when unknown. */
+  adminGet(id: string): Promise<AdminEvent | null>;
 }
 
 // Keyset cursor over (startsAt, id): stable under concurrent inserts and
@@ -204,6 +214,11 @@ function fromDoc({ _id, startsAt, createdAt, updatedAt, businessId: _, cityKey: 
   };
 }
 
+/** C21's row: what C11 shows, plus the owning business. */
+function adminFromDoc(doc: EventDoc): AdminEvent {
+  return { ...fromDoc(doc), businessId: doc.businessId! };
+}
+
 const NOT_FOUND = (id: string) => new NotFoundError(`event ${id} not found`);
 const STALE = (current: number, sent: number) => new VersionConflictError(`event is at version ${current}, not ${sent}`);
 const NOT_DRAFT = (status: string) =>
@@ -248,6 +263,8 @@ export class MongoEventsRepo implements EventsRepo {
       { key: { status: 1, startsAt: 1, _id: 1 }, name: 'status_startsAt' },
       { key: { startsAt: 1, _id: 1 }, name: 'startsAt' },
       { key: { businessId: 1, createdAt: -1, _id: -1 }, name: 'business_createdAt' },
+      // C21 (F6 slice b): one business's events by date, latest first; every business's use `startsAt`.
+      { key: { businessId: 1, startsAt: -1, _id: -1 }, name: 'business_startsAt' },
       { key: { status: 1, cityKey: 1, startsAt: 1, _id: 1 }, name: 'status_city_startsAt' },
       // C14: events without a pin have no `location` and stay out of the index (2dsphere v2+).
       { key: { location: '2dsphere' }, name: 'location_2dsphere' },
@@ -407,6 +424,27 @@ export class MongoEventsRepo implements EventsRepo {
     throw STALE(now.version ?? 1, patch.version);
   }
 
+  async adminList(q: AdminListQuery): Promise<{ items: AdminEvent[]; nextCursor: string | null }> {
+    // Events from before ADR 0010 have no business and are not listed: C21's row names one.
+    const filter: Filter<EventDoc> = { businessId: q.business ?? { $exists: true } };
+    if (q.status) filter.status = q.status;
+    if (q.q) filter.name = { $regex: nameSearch(q.q), $options: 'i' };
+    if (q.cursor) {
+      const c = decodeCursor(q.cursor);
+      const at = new Date(c.s);
+      filter.$or = [{ startsAt: { $lt: at } }, { startsAt: at, _id: { $lt: c.i } }];
+    }
+    const docs = await this.events.find(filter).sort({ startsAt: -1, _id: -1 }).limit(q.limit + 1).toArray();
+    const items = docs.slice(0, q.limit).map(adminFromDoc);
+    const last = items.at(-1);
+    return { items, nextCursor: docs.length > q.limit && last ? encodeCursor(last) : null };
+  }
+
+  async adminGet(id: string): Promise<AdminEvent | null> {
+    const doc = await this.events.findOne({ _id: id, businessId: { $exists: true } });
+    return doc ? adminFromDoc(doc) : null;
+  }
+
   async publish(id: string, caller: Caller, traceparent?: string): Promise<CatalogEvent> {
     const session = this.client.startSession();
     try {
@@ -524,6 +562,25 @@ export class MemoryEventsRepo implements EventsRepo {
     const items = sorted.slice(0, q.limit).map(shown);
     const last = items.at(-1);
     return { items, nextCursor: sorted.length > q.limit && last ? encodeCreatedCursor(last) : null };
+  }
+
+  async adminList(q: AdminListQuery): Promise<{ items: AdminEvent[]; nextCursor: string | null }> {
+    const after = q.cursor ? decodeCursor(q.cursor) : null;
+    const name = q.q ? new RegExp(nameSearch(q.q), 'i') : null;
+    const sorted = [...this.byId.values()]
+      .filter((e): e is StoredEvent & { businessId: string } => !!e.businessId)
+      .filter((e) => (!q.business || e.businessId === q.business) && (!q.status || e.status === q.status))
+      .filter((e) => !name || name.test(e.name))
+      .sort((a, b) => b.startsAt.localeCompare(a.startsAt) || b.id.localeCompare(a.id))
+      .filter((e) => !after || e.startsAt < after.s || (e.startsAt === after.s && e.id < after.i));
+    const items = sorted.slice(0, q.limit).map((e) => ({ ...shown(e), businessId: e.businessId }));
+    const last = items.at(-1);
+    return { items, nextCursor: sorted.length > q.limit && last ? encodeCursor(last) : null };
+  }
+
+  async adminGet(id: string): Promise<AdminEvent | null> {
+    const ev = this.byId.get(id);
+    return ev?.businessId ? { ...shown(ev), businessId: ev.businessId } : null;
   }
 
   async getMine(id: string, caller: Caller): Promise<CatalogEvent | null> {

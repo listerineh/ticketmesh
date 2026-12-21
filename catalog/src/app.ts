@@ -3,6 +3,7 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, 
 import { context, propagation } from '@opentelemetry/api';
 import { ZodError } from 'zod';
 import {
+  AdminListQuery,
   BusinessListQuery,
   type Caller,
   ConflictError,
@@ -197,6 +198,19 @@ export function buildApp(deps: AppDeps): App {
     return ev ?? sendError(reply, req, 404, 'not_found', `event ${req.params.id} not found`);
   });
 
+  // C21 (F6 slice b): every event for admins. The sidecar lets only role admin through
+  // (`GET /v1/admin=role:admin`); the role header is checked again here, as defense in depth.
+  app.get('/v1/admin/events', async (req, reply) => {
+    if (!adminCaller(req, reply)) return reply;
+    return deps.repo.adminList(AdminListQuery.parse(req.query));
+  });
+
+  app.get<{ Params: { id: string } }>('/v1/admin/events/:id', async (req, reply) => {
+    if (!adminCaller(req, reply)) return reply;
+    const ev = await deps.repo.adminGet(req.params.id);
+    return ev ?? sendError(reply, req, 404, 'not_found', `event ${req.params.id} not found`);
+  });
+
   // C10: the business's venue library. Same door as C11: role business at the sidecar, the
   // business from X-Business-Id. Another business's venue is 404, never 403.
   const venues = deps.venues;
@@ -258,6 +272,21 @@ export function buildApp(deps: AppDeps): App {
   });
 
   return { app, startDraining: () => { draining = true; } };
+}
+
+/** An admin caller, or the error already sent: 401 without identity, 403 without the role. */
+function adminCaller(req: FastifyRequest, reply: FastifyReply): Caller | null {
+  const caller = callerOf(req);
+  if (!caller) {
+    void sendError(reply, req, 401, 'unauthorized', 'missing caller identity');
+    return null;
+  }
+  const roles = req.headers['x-user-roles'];
+  if (typeof roles !== 'string' || !roles.split(',').includes('admin')) {
+    void sendError(reply, req, 403, 'insufficient_role', 'admin only');
+    return null;
+  }
+  return caller;
 }
 
 /**

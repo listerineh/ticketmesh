@@ -105,6 +105,26 @@ describe.skipIf(!url)('MongoEventsRepo (integration)', () => {
     expect(JSON.stringify(plan)).toContain('business_createdAt');
   });
 
+  it('lists every event for admins by date, latest first, filtered, by the business index (C21)', async () => {
+    const biz = randomUUID();
+    const tag = biz.slice(0, 8);
+    const at = (m: number) => `2031-0${m}-01T20:00:00Z`;
+    const ids: string[] = [];
+    for (const [m, name] of [[1, `Árbol ${tag}`], [2, `Plain ${tag}`], [3, `Arbol ${tag} two`]] as const)
+      ids.push((await repo.create(eventInput({ slug: `${tag}-${m}`, name, startsAt: at(m) }), { userId: 'org-1', businessId: biz })).id);
+    await repo.publish(ids[1]!, { userId: 'org-1', businessId: biz });
+    const one = await repo.adminList({ business: biz, limit: 2 });
+    expect(one.items.map((e) => [e.id, e.businessId])).toEqual([[ids[2], biz], [ids[1], biz]]);
+    const two = await repo.adminList({ business: biz, limit: 2, cursor: one.nextCursor! });
+    expect(two).toEqual({ items: [expect.objectContaining({ id: ids[0] })], nextCursor: null });
+    expect((await repo.adminList({ business: biz, status: 'published', limit: 10 })).items.map((e) => e.id)).toEqual([ids[1]]);
+    expect((await repo.adminList({ q: `ARBOL ${tag}`, limit: 10 })).items.map((e) => e.id)).toEqual([ids[2], ids[0]]);
+    expect(await repo.adminGet(ids[0]!)).toMatchObject({ id: ids[0], businessId: biz, status: 'draft' });
+    expect(await repo.adminGet('nope')).toBeNull();
+    const plan = await db.collection('events').find({ businessId: biz }).sort({ startsAt: -1, _id: -1 }).explain();
+    expect(JSON.stringify(plan)).toContain('business_startsAt');
+  });
+
   it('the public list never has a draft', async () => {
     const draft = await repo.create(eventInput({ slug: `hidden-${randomUUID().slice(0, 8)}` }), member);
     const seen: string[] = [];

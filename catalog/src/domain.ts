@@ -306,6 +306,52 @@ export const BusinessListQuery = z
   .strict();
 export type BusinessListQuery = z.infer<typeof BusinessListQuery>;
 
+/** A query parameter left blank by a form is no filter (C21). */
+const blankIsAbsent = (v: unknown) => (v === '' ? undefined : v);
+
+/**
+ * `GET /v1/admin/events` (C21, F6 slice b): every event, by its date, latest first. `q` matches
+ * the name, case and accents ignored, as plain text (never a pattern from the caller).
+ */
+export const AdminListQuery = z
+  .object({
+    status: z.preprocess(blankIsAbsent, EventStatus.optional()),
+    business: z.preprocess(blankIsAbsent, z.string().uuid().optional()),
+    q: z.preprocess(
+      (v) => (typeof v === 'string' ? blankIsAbsent(v.trim()) : v),
+      z.string().min(1).max(80).optional(),
+    ),
+    limit: z.coerce.number().int().min(1).max(100).default(20),
+    cursor: z.string().max(200).optional(),
+  })
+  .strict();
+export type AdminListQuery = z.infer<typeof AdminListQuery>;
+
+/** C21's row: the event as C11 shows it, plus the business that owns it. */
+export type AdminEvent = CatalogEvent & { businessId: string };
+
+const ACCENTED: Record<string, string> = {
+  a: 'aáàâäãAÁÀÂÄÃ',
+  e: 'eéèêëEÉÈÊË',
+  i: 'iíìîïIÍÌÎÏ',
+  o: 'oóòôöõOÓÒÔÖÕ',
+  u: 'uúùûüUÚÙÛÜ',
+  n: 'nñNÑ',
+  c: 'cçCÇ',
+};
+
+/**
+ * C21's name search as a regular expression source: the query folded to plain letters, every
+ * other character escaped, each letter that has accented forms a class of them. Used with the
+ * `i` flag; MongoDB and JavaScript read it alike, and no index or stored copy is needed.
+ */
+export function nameSearch(q: string): string {
+  const plain = q.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
+  return [...plain]
+    .map((ch) => (ACCENTED[ch] ? `[${ACCENTED[ch]}]` : ch.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&')))
+    .join('');
+}
+
 /** Who calls, from the headers the auth sidecar sets after checking the token. */
 export interface Caller {
   userId: string;

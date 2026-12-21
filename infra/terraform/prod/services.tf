@@ -31,6 +31,8 @@ module "gateway" {
       "/v1/notifications=${local.url.notifier}",
       "/v1/auth=${local.url.auth}",
       "/v1/admin=${local.url.auth}",
+      "/v1/admin/events=${local.url.catalog}",
+      "/v1/admin/audit=${local.url.catalog}",
       "/.well-known=${local.url.auth}",
     ])
     GATEWAY_UPSTREAM_TIMEOUT      = "5s"
@@ -117,7 +119,7 @@ module "catalog" {
     command = ["/sidecar"]
     env = merge(local.sidecar_common, {
       SIDECAR_GOOGLE_AUDIENCE = local.url.catalog
-      SIDECAR_POLICY          = "GET /v1/events=public;POST /v1/events=role:business;PATCH /v1/events=role:business;GET /v1/business=role:business;POST /v1/business=role:business;PUT /v1/business=role:business;${local.internal_routes}"
+      SIDECAR_POLICY          = "GET /v1/events=public;POST /v1/events=role:business;PATCH /v1/events=role:business;GET /v1/business=role:business;POST /v1/business=role:business;PUT /v1/business=role:business;GET /v1/admin=role:admin;${local.internal_routes}"
     })
   }
 }
