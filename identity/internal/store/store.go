@@ -280,6 +280,33 @@ func (s *Store) ListBusinesses(ctx context.Context, limit int, after *BusinessCu
 	return out, false, nil
 }
 
+// BusinessesByIDs returns those businesses, each with its first member, in the
+// order asked; ids it does not know are left out (C20's ids=, F6 slice b).
+func (s *Store) BusinessesByIDs(ctx context.Context, ids []string) ([]BusinessSummary, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT b.id::text, b.name, m.user_id::text, m.email, b.created_at
+		FROM businesses b
+		CROSS JOIN LATERAL (
+			SELECT bm.user_id, u.email FROM business_members bm JOIN users u ON u.id = bm.user_id
+			WHERE bm.business_id = b.id ORDER BY bm.created_at, bm.user_id LIMIT 1
+		) m
+		WHERE b.id = ANY($1::uuid[])
+		ORDER BY array_position($1::uuid[], b.id)`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]BusinessSummary, 0, len(ids))
+	for rows.Next() {
+		var b BusinessSummary
+		if err := rows.Scan(&b.ID, &b.Name, &b.MemberID, &b.MemberEmail, &b.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
 var (
 	// ErrRefreshInvalid means the refresh token is unknown, expired or revoked.
 	ErrRefreshInvalid = errors.New("store: refresh token is not valid")

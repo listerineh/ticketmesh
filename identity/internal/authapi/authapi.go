@@ -30,6 +30,7 @@ type Users interface {
 	ClientByID(ctx context.Context, id string) (store.Client, error)
 	CreateBusiness(ctx context.Context, name, email, hash string) (store.Business, error)
 	ListBusinesses(ctx context.Context, limit int, after *store.BusinessCursor) ([]store.BusinessSummary, bool, error)
+	BusinessesByIDs(ctx context.Context, ids []string) ([]store.BusinessSummary, error)
 	ByID(ctx context.Context, id string) (store.User, error)
 	IssueRefresh(ctx context.Context, userID string, hash []byte, expiresAt time.Time) error
 	SpendRefresh(ctx context.Context, oldHash, nextHash []byte, now time.Time, grace, ttl time.Duration) (string, error)
@@ -239,6 +240,8 @@ func (a *api) issue(w http.ResponseWriter, r *http.Request, u store.User, refres
 		ID:         token.NewID(),
 		Roles:      u.Roles,
 		BusinessID: u.BusinessID,
+		// Who acted, for the audit log (C24, F6 slice b); the sidecar forwards it.
+		Email: u.Email,
 	})
 	if err != nil {
 		a.internal(w, r, err)
@@ -392,12 +395,51 @@ func (a *api) listBusinesses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	var items []store.BusinessSummary
+	var more bool
+	if q.Has("ids") {
+		// C20's ids=: the businesses of one page of C21 (F6 slice b, decision 2).
+		ids := strings.Split(q.Get("ids"), ",")
+		if len(ids) > maxBusinessIDs || !allUUIDs(ids) {
+			httpx.WriteError(w, r, http.StatusBadRequest, "validation_failed", "ids: 1 to 100 ids")
+			return
+		}
+		found, err := a.users.BusinessesByIDs(r.Context(), ids)
+		if err != nil {
+			a.internal(w, r, err)
+			return
+		}
+		items = found
+	} else {
+		var ok bool
+		if items, more, ok = a.businessPage(w, r); !ok {
+			return
+		}
+	}
+	writeBusinessPage(w, items, more)
+}
+
+// maxBusinessIDs bounds C20's ids=, as C21's largest page.
+const maxBusinessIDs = 100
+
+func allUUIDs(ids []string) bool {
+	for _, id := range ids {
+		if !uuidRe.MatchString(id) {
+			return false
+		}
+	}
+	return true
+}
+
+// businessPage reads C20's paged form: limit and cursor.
+func (a *api) businessPage(w http.ResponseWriter, r *http.Request) ([]store.BusinessSummary, bool, bool) {
+	q := r.URL.Query()
 	limit := 20
 	if v := q.Get("limit"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 || n > 100 {
 			httpx.WriteError(w, r, http.StatusBadRequest, "validation_failed", "limit: 1 to 100")
-			return
+			return nil, false, false
 		}
 		limit = n
 	}
@@ -406,15 +448,19 @@ func (a *api) listBusinesses(w http.ResponseWriter, r *http.Request) {
 		c, ok := readBusinessCursor(v)
 		if !ok {
 			httpx.WriteError(w, r, http.StatusBadRequest, "invalid_cursor", "this cursor is not one of ours")
-			return
+			return nil, false, false
 		}
 		after = &c
 	}
 	items, more, err := a.users.ListBusinesses(r.Context(), limit, after)
 	if err != nil {
 		a.internal(w, r, err)
-		return
+		return nil, false, false
 	}
+	return items, more, true
+}
+
+func writeBusinessPage(w http.ResponseWriter, items []store.BusinessSummary, more bool) {
 	type member struct {
 		ID    string `json:"id"`
 		Email string `json:"email"`
@@ -510,7 +556,7 @@ func (a *api) discovery(w http.ResponseWriter, _ *http.Request) {
 		"grant_types_supported":                 []string{"client_credentials"},
 		"token_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post"},
 		"subject_types_supported":               []string{"public"},
-		"claims_supported":                      []string{"iss", "sub", "aud", "exp", "nbf", "iat", "jti", "roles", "business_id"},
+		"claims_supported":                      []string{"iss", "sub", "aud", "exp", "nbf", "iat", "jti", "roles", "business_id", "email"},
 	})
 }
 

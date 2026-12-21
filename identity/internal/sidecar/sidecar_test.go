@@ -267,3 +267,24 @@ func TestTheGatewayDeadlineIsHonoured(t *testing.T) {
 		t.Fatalf("a malformed deadline is ignored, not fatal: %d", rec.Code)
 	}
 }
+
+func TestUserEmailComesOnlyFromTheToken(t *testing.T) {
+	hs := newHarness(t)
+	now := time.Now()
+	admin, err := token.Sign(hs.key, hs.kid, token.Claims{
+		Issuer: iss, Subject: "user-9", Audience: token.Audience{aud},
+		IssuedAt: now.Unix(), NotBefore: now.Unix(), ExpiresAt: now.Add(time.Minute).Unix(),
+		Roles: []string{"organizer"}, Email: "admin@example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs.do("POST", "/v1/events", admin, map[string]string{"X-User-Email": "someone@else.test"})
+	if got := hs.upstream.Header.Get("X-User-Email"); got != "admin@example.com" {
+		t.Errorf("X-User-Email = %q, want the claim's", got)
+	}
+	hs.do("POST", "/v1/events", hs.token(t, "organizer"), map[string]string{"X-User-Email": "someone@else.test"})
+	if got := hs.upstream.Header.Get("X-User-Email"); got != "" {
+		t.Errorf("spoofed X-User-Email reached the service: %q", got)
+	}
+}

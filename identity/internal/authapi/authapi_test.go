@@ -144,6 +144,20 @@ func (m *memUsers) ListBusinesses(_ context.Context, limit int, after *store.Bus
 	return out, false, nil
 }
 
+func (m *memUsers) BusinessesByIDs(_ context.Context, ids []string) ([]store.BusinessSummary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []store.BusinessSummary
+	for _, id := range ids {
+		for _, b := range m.businesses {
+			if b.ID == id {
+				out = append(out, b)
+			}
+		}
+	}
+	return out, nil
+}
+
 func (m *memUsers) Ping(context.Context) error { return nil }
 
 var now = time.Unix(1_800_000_000, 0)
@@ -440,7 +454,8 @@ func TestClaimsPerRole(t *testing.T) {
 	seedUser(t, users, "admin@example.com", []string{"admin"})
 	call(t, h, http.MethodPost, "/v1/auth/register", map[string]string{"email": "ana@example.com", "password": "a-long-password-1"})
 
-	if c := verify(t, ks, login(t, h, "admin@example.com")); !c.HasRole("admin") || c.BusinessID != "" {
+	// The email names the actor in the audit log (C24).
+	if c := verify(t, ks, login(t, h, "admin@example.com")); !c.HasRole("admin") || c.BusinessID != "" || c.Email != "admin@example.com" {
 		t.Fatalf("admin claims %+v", c)
 	}
 	buyer := login(t, h, "ana@example.com")
@@ -526,6 +541,45 @@ func TestAdminListsBusinessesNewestFirstAPageAtATime(t *testing.T) {
 	}
 	if all := read("/v1/admin/businesses"); len(all.Items) != 3 || all.NextCursor != nil {
 		t.Fatalf("default page %+v", all)
+	}
+}
+
+func TestAdminReadsBusinessesByID(t *testing.T) {
+	h, users, _ := setup(t)
+	seedUser(t, users, "admin@example.com", []string{"admin"})
+	admin := login(t, h, "admin@example.com")
+	for i := 1; i <= 2; i++ {
+		body := map[string]any{"name": fmt.Sprintf("Biz %d", i), "member": map[string]string{"email": fmt.Sprintf("m%d@biz.test", i), "password": "a-long-password-1"}}
+		if rec := callAs(t, h, admin, http.MethodPost, "/v1/admin/businesses", body); rec.Code != http.StatusCreated {
+			t.Fatalf("create %d: %d %s", i, rec.Code, rec.Body)
+		}
+	}
+	first, second := "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"
+	unknown := "00000000-0000-4000-8000-0000000000ff"
+	rec := callAs(t, h, admin, http.MethodGet, "/v1/admin/businesses?ids="+second+","+unknown+","+first, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got %d %s", rec.Code, rec.Body)
+	}
+	var page struct {
+		Items []struct {
+			ID     string
+			Member struct{ Email string }
+		}
+		NextCursor *string
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 2 || page.Items[0].ID != second || page.Items[1].ID != first ||
+		page.Items[0].Member.Email != "m2@biz.test" || page.NextCursor != nil {
+		t.Fatalf("page %+v", page)
+	}
+	many := strings.TrimSuffix(strings.Repeat(first+",", 101), ",")
+	for _, bad := range []string{"", "nope", first + ",", many} {
+		rec := callAs(t, h, admin, http.MethodGet, "/v1/admin/businesses?ids="+bad, nil)
+		if rec.Code != http.StatusBadRequest || code(t, rec) != "validation_failed" {
+			t.Fatalf("ids=%.40s: %d %s", bad, rec.Code, rec.Body)
+		}
 	}
 }
 

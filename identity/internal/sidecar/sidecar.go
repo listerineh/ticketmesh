@@ -29,7 +29,7 @@ import (
 )
 
 // IdentityHeaders are trusted by services only because the sidecar sets them.
-var IdentityHeaders = []string{"X-User-Id", "X-User-Roles", "X-User-Scopes", "X-Business-Id"}
+var IdentityHeaders = []string{"X-User-Id", "X-User-Roles", "X-User-Scopes", "X-Business-Id", "X-User-Email"}
 
 // Verifier is what the sidecar needs from token.Verifier.
 type Verifier interface {
@@ -187,6 +187,10 @@ func (s *sidecar) serve(w http.ResponseWriter, r *http.Request) {
 	// A business member's business (ADR 0010): services check ownership by it.
 	if claims.BusinessID != "" {
 		r.Header.Set("X-Business-Id", claims.BusinessID)
+	}
+	// Who acted, for the audit log (C24): catalog records it with an unpublish.
+	if claims.Email != "" {
+		r.Header.Set("X-User-Email", claims.Email)
 	}
 	// The token has done its job; the service never needs to parse it.
 	r.Header.Del("Authorization")

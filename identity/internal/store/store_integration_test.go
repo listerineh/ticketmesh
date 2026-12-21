@@ -411,3 +411,27 @@ func TestEnsureBusinessMemberIsIdempotent(t *testing.T) {
 		t.Fatalf("businesses: %d %v", n, err)
 	}
 }
+
+func TestBusinessesByIDsInTheOrderAsked(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	if _, err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	s := New(pool)
+	a, err := s.CreateBusiness(ctx, "By id A", "byid-a-"+fmt.Sprint(time.Now().UnixNano())+"@biz.test", "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.CreateBusiness(ctx, "By id B", "byid-b-"+fmt.Sprint(time.Now().UnixNano())+"@biz.test", "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.BusinessesByIDs(ctx, []string{b.ID, "00000000-0000-4000-8000-0000000000ff", a.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != b.ID || got[1].ID != a.ID || got[0].MemberID != b.MemberID {
+		t.Fatalf("got %+v", got)
+	}
+}

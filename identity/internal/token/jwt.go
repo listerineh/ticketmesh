@@ -55,7 +55,8 @@ type Claims struct {
 	Roles     []string `json:"roles"`
 	// BusinessID is set for business members (ADR 0010).
 	BusinessID string `json:"business_id,omitempty"`
-	// Set by Google ID tokens (Pub/Sub push, Cloud Scheduler); never by ours.
+	// Set by Google ID tokens (Pub/Sub push, Cloud Scheduler), and by ours since
+	// F6 slice b so the sidecar can name the actor in the audit log (C24).
 	Email         string `json:"email,omitempty"`
 	EmailVerified bool   `json:"email_verified,omitempty"`
 }
