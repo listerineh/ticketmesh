@@ -4,6 +4,7 @@ flowchart LR
         api["<b>api</b><br/><sub>[Component]<br/>POST and GET /v1/orders,<br/>GET /v1/orders/{id},<br/>POST /v1/orders/quote; trusts X-User-Id</sub>"]
         service["<b>service</b><br/><sub>[Component]<br/>placement: claim the Idempotency-Key,<br/>hold over gRPC, write order and outbox;<br/>price with a referral code, free orders</sub>"]
         promoc["<b>promotions client</b><br/><sub>[Component]<br/>quote, redeem, release;<br/>one call with a deadline</sub>"]
+        catc["<b>catalog client</b><br/><sub>[Component]<br/>the event an order names (b5a);<br/>one public read with a deadline</sub>"]
         saga["<b>saga</b><br/><sub>[Component]<br/>paid, cancelled, refunding, refunded;<br/>the expiry sweeper</sub>"]
         invc["<b>inventory client</b><br/><sub>[Component]<br/>Hold, Confirm, Release, Get;<br/>deadline-sized timeouts</sub>"]
         tokens["<b>tokens</b><br/><sub>[Component]<br/>client_credentials, refreshed early</sub>"]
@@ -14,6 +15,7 @@ flowchart LR
     end
     invsc["<b>inventory-sidecar</b><br/><sub>[Container]</sub>"]
     promosc["<b>promotions-sidecar</b><br/><sub>[Container]</sub>"]
+    catsc["<b>catalog-sidecar</b><br/><sub>[Container]</sub>"]
     auth["<b>auth</b><br/><sub>[Container]</sub>"]
     db[("<b>orders-db</b><br/><sub>[Postgres]</sub>")]
     nats{{"<b>nats</b><br/><sub>[Container]</sub>"}}
@@ -28,6 +30,8 @@ flowchart LR
     service --> promoc
     promoc -->|HTTP /internal/referrals| promosc
     promoc --> tokens
+    service --> catc
+    catc -->|HTTP GET /v1/events/id| catsc
     tokens -.->|HTTP| auth
     consumer --> saga
     push --> saga

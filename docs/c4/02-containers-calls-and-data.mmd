@@ -41,6 +41,7 @@ flowchart TB
     gw -->|HTTP, WebSocket| catsc & invsc & ordsc & notsc & promosc
     ord -->|gRPC h2c, service token| invsc
     ord -->|HTTP, service token:<br/>quote, redeem, release| promosc
+    ord -->|HTTP, public read:<br/>the event an order names| catsc
     ord -.->|HTTP, client_credentials| auth
     keygen -.->|key volume| auth
     auth -->|SQL| authdb
