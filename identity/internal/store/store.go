@@ -224,6 +224,62 @@ func (s *Store) CreateBusiness(ctx context.Context, name, email, hash string) (B
 	return b, tx.Commit(ctx)
 }
 
+// BusinessSummary is a business as the admin's list shows it (C20): its first
+// member and when it was made.
+type BusinessSummary struct {
+	ID          string
+	Name        string
+	MemberID    string
+	MemberEmail string
+	CreatedAt   time.Time
+}
+
+// BusinessCursor is where a page of businesses ends: the last one's
+// (created_at, id).
+type BusinessCursor struct {
+	CreatedAt time.Time
+	ID        string
+}
+
+// ListBusinesses returns up to limit businesses after the cursor, the newest
+// first (ties by id), each with its first member, and whether more follow.
+func (s *Store) ListBusinesses(ctx context.Context, limit int, after *BusinessCursor) ([]BusinessSummary, bool, error) {
+	var at *time.Time
+	var id *string
+	if after != nil {
+		at, id = &after.CreatedAt, &after.ID
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT b.id::text, b.name, m.user_id::text, m.email, b.created_at
+		FROM businesses b
+		CROSS JOIN LATERAL (
+			SELECT bm.user_id, u.email FROM business_members bm JOIN users u ON u.id = bm.user_id
+			WHERE bm.business_id = b.id ORDER BY bm.created_at, bm.user_id LIMIT 1
+		) m
+		WHERE $1::timestamptz IS NULL OR (b.created_at, b.id) < ($1, $2::uuid)
+		ORDER BY b.created_at DESC, b.id DESC
+		LIMIT $3`, at, id, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	out := make([]BusinessSummary, 0, limit)
+	for rows.Next() {
+		var b BusinessSummary
+		if err := rows.Scan(&b.ID, &b.Name, &b.MemberID, &b.MemberEmail, &b.CreatedAt); err != nil {
+			return nil, false, err
+		}
+		out = append(out, b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	if len(out) > limit {
+		return out[:limit], true, nil
+	}
+	return out, false, nil
+}
+
 var (
 	// ErrRefreshInvalid means the refresh token is unknown, expired or revoked.
 	ErrRefreshInvalid = errors.New("store: refresh token is not valid")

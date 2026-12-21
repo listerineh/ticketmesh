@@ -5,11 +5,15 @@ package authapi
 import (
 	"context"
 	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"mime"
 	"net/http"
 	"net/mail"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,6 +29,7 @@ type Users interface {
 	ByEmail(ctx context.Context, email string) (store.User, error)
 	ClientByID(ctx context.Context, id string) (store.Client, error)
 	CreateBusiness(ctx context.Context, name, email, hash string) (store.Business, error)
+	ListBusinesses(ctx context.Context, limit int, after *store.BusinessCursor) ([]store.BusinessSummary, bool, error)
 	ByID(ctx context.Context, id string) (store.User, error)
 	IssueRefresh(ctx context.Context, userID string, hash []byte, expiresAt time.Time) error
 	SpendRefresh(ctx context.Context, oldHash, nextHash []byte, now time.Time, grace, ttl time.Duration) (string, error)
@@ -76,6 +81,7 @@ func New(users Users, keys Keys, cfg Config) http.Handler {
 	mux.HandleFunc("POST /v1/auth/token", a.token)
 	mux.HandleFunc("POST /v1/auth/refresh", a.refresh)
 	mux.HandleFunc("POST /v1/admin/businesses", a.createBusiness)
+	mux.HandleFunc("GET /v1/admin/businesses", a.listBusinesses)
 	mux.HandleFunc("GET /.well-known/jwks.json", a.jwks)
 	mux.HandleFunc("GET /.well-known/openid-configuration", a.discovery)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -373,6 +379,92 @@ func (a *api) createBusiness(w http.ResponseWriter, r *http.Request) {
 		"member": map[string]string{"id": b.MemberID, "email": in.Member.Email},
 	})
 }
+
+// listBusinesses is C20: every business, the newest first, a page at a time,
+// each with its first member. Admins only, like C8.
+func (a *api) listBusinesses(w http.ResponseWriter, r *http.Request) {
+	claims, ok := a.bearer(w, r)
+	if !ok {
+		return
+	}
+	if !claims.HasRole("admin") {
+		httpx.WriteError(w, r, http.StatusForbidden, "insufficient_role", "admin only")
+		return
+	}
+	q := r.URL.Query()
+	limit := 20
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 100 {
+			httpx.WriteError(w, r, http.StatusBadRequest, "validation_failed", "limit: 1 to 100")
+			return
+		}
+		limit = n
+	}
+	var after *store.BusinessCursor
+	if v := q.Get("cursor"); v != "" {
+		c, ok := readBusinessCursor(v)
+		if !ok {
+			httpx.WriteError(w, r, http.StatusBadRequest, "invalid_cursor", "this cursor is not one of ours")
+			return
+		}
+		after = &c
+	}
+	items, more, err := a.users.ListBusinesses(r.Context(), limit, after)
+	if err != nil {
+		a.internal(w, r, err)
+		return
+	}
+	type member struct {
+		ID    string `json:"id"`
+		Email string `json:"email"`
+	}
+	type row struct {
+		ID        string `json:"id"`
+		Name      string `json:"name"`
+		Member    member `json:"member"`
+		CreatedAt string `json:"createdAt"`
+	}
+	page := struct {
+		Items      []row   `json:"items"`
+		NextCursor *string `json:"nextCursor"`
+	}{Items: make([]row, 0, len(items))}
+	for _, b := range items {
+		page.Items = append(page.Items, row{
+			ID: b.ID, Name: b.Name, Member: member{ID: b.MemberID, Email: b.MemberEmail},
+			CreatedAt: b.CreatedAt.UTC().Format(time.RFC3339Nano),
+		})
+	}
+	if more {
+		next := businessCursorOf(items[len(items)-1])
+		page.NextCursor = &next
+	}
+	httpx.WriteJSON(w, http.StatusOK, page)
+}
+
+// The cursor is opaque to clients: base64url of [createdAt, id], as the mock's.
+func businessCursorOf(b store.BusinessSummary) string {
+	raw, _ := json.Marshal([2]string{b.CreatedAt.UTC().Format(time.RFC3339Nano), b.ID})
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func readBusinessCursor(s string) (store.BusinessCursor, bool) {
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return store.BusinessCursor{}, false
+	}
+	var v [2]string
+	if json.Unmarshal(raw, &v) != nil || !uuidRe.MatchString(v[1]) {
+		return store.BusinessCursor{}, false
+	}
+	at, err := time.Parse(time.RFC3339Nano, v[0])
+	if err != nil {
+		return store.BusinessCursor{}, false
+	}
+	return store.BusinessCursor{CreatedAt: at, ID: v[1]}, true
+}
+
+var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // bearer verifies the request's access token, as a sidecar would; on failure it
 // has already answered 401.

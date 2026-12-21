@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"sync"
@@ -196,6 +197,64 @@ func TestCreateBusinessWithItsMember(t *testing.T) {
 	var n int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM businesses`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("businesses after a taken email: %d %v", n, err)
+	}
+}
+
+func TestListBusinessesNewestFirstWithTheirFirstMember(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	if _, err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	s := New(pool)
+	var made []Business
+	for i := 0; i < 5; i++ {
+		b, err := s.CreateBusiness(ctx, fmt.Sprintf("Biz %d", i), fmt.Sprintf("m%d@biz.test", i), "h")
+		if err != nil {
+			t.Fatal(err)
+		}
+		made = append(made, b)
+	}
+	// Two businesses made in the same instant: the id breaks the tie.
+	if _, err := pool.Exec(ctx, `UPDATE businesses SET created_at = '2026-12-01T12:00:00Z' WHERE id = ANY($1::uuid[])`,
+		[]string{made[1].ID, made[2].ID}); err != nil {
+		t.Fatal(err)
+	}
+	var seen []BusinessSummary
+	var after *BusinessCursor
+	for pages := 0; ; pages++ {
+		items, more, err := s.ListBusinesses(ctx, 2, after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen = append(seen, items...)
+		if !more {
+			break
+		}
+		last := items[len(items)-1]
+		after = &BusinessCursor{CreatedAt: last.CreatedAt, ID: last.ID}
+		if pages > 5 {
+			t.Fatal("paging does not end")
+		}
+	}
+	if len(seen) != 5 {
+		t.Fatalf("saw %d businesses: %+v", len(seen), seen)
+	}
+	ids := map[string]bool{}
+	for i, b := range seen {
+		ids[b.ID] = true
+		if i > 0 {
+			p := seen[i-1]
+			if b.CreatedAt.After(p.CreatedAt) || (b.CreatedAt.Equal(p.CreatedAt) && b.ID > p.ID) {
+				t.Fatalf("out of order at %d: %+v after %+v", i, b, p)
+			}
+		}
+	}
+	if len(ids) != 5 {
+		t.Fatalf("a business repeated: %+v", seen)
+	}
+	if seen[0].ID != made[4].ID || seen[0].MemberEmail != "m4@biz.test" || seen[0].MemberID != made[4].MemberID {
+		t.Fatalf("newest: %+v, made %+v", seen[0], made[4])
 	}
 }
 

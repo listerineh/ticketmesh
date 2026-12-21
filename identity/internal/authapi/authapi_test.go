@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +27,8 @@ type memUsers struct {
 	clients  map[string]store.Client
 	refresh  map[string]*memRefresh // by hex of the hash
 	families map[string]bool        // revoked
+	// businesses in the order they were made, each a second after the last.
+	businesses []store.BusinessSummary
 }
 
 type memRefresh struct {
@@ -114,9 +117,31 @@ func (m *memUsers) CreateBusiness(_ context.Context, name, email, hash string) (
 	if _, ok := m.users[key]; ok {
 		return store.Business{}, store.ErrEmailTaken
 	}
-	b := store.Business{ID: "biz-" + name, Name: name, MemberID: "user-" + key}
+	n := len(m.businesses) + 1
+	b := store.Business{ID: fmt.Sprintf("00000000-0000-4000-8000-%012d", n), Name: name, MemberID: "user-" + key}
 	m.users[key] = store.User{ID: b.MemberID, Email: email, PasswordHash: hash, Roles: []string{"business"}, BusinessID: b.ID}
+	m.businesses = append(m.businesses, store.BusinessSummary{
+		ID: b.ID, Name: name, MemberID: b.MemberID, MemberEmail: email,
+		CreatedAt: now.Add(time.Duration(n) * time.Second),
+	})
 	return b, nil
+}
+
+func (m *memUsers) ListBusinesses(_ context.Context, limit int, after *store.BusinessCursor) ([]store.BusinessSummary, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []store.BusinessSummary
+	for i := len(m.businesses) - 1; i >= 0; i-- {
+		b := m.businesses[i]
+		if after != nil && !(b.CreatedAt.Before(after.CreatedAt) || (b.CreatedAt.Equal(after.CreatedAt) && b.ID < after.ID)) {
+			continue
+		}
+		out = append(out, b)
+	}
+	if len(out) > limit {
+		return out[:limit], true, nil
+	}
+	return out, false, nil
 }
 
 func (m *memUsers) Ping(context.Context) error { return nil }
@@ -456,6 +481,80 @@ func TestAdminCreatesABusinessWhoseMemberLogsIn(t *testing.T) {
 
 	if rec := callAs(t, h, admin, http.MethodPost, "/v1/admin/businesses", body); rec.Code != http.StatusConflict || code(t, rec) != "email_taken" {
 		t.Fatalf("taken email: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestAdminListsBusinessesNewestFirstAPageAtATime(t *testing.T) {
+	h, users, _ := setup(t)
+	seedUser(t, users, "admin@example.com", []string{"admin"})
+	admin := login(t, h, "admin@example.com")
+	for i := 1; i <= 3; i++ {
+		body := map[string]any{"name": fmt.Sprintf("Biz %d", i), "member": map[string]string{"email": fmt.Sprintf("m%d@biz.test", i), "password": "a-long-password-1"}}
+		if rec := callAs(t, h, admin, http.MethodPost, "/v1/admin/businesses", body); rec.Code != http.StatusCreated {
+			t.Fatalf("create %d: %d %s", i, rec.Code, rec.Body)
+		}
+	}
+	type page struct {
+		Items []struct {
+			ID, Name, CreatedAt string
+			Member              struct{ ID, Email string }
+		}
+		NextCursor *string
+	}
+	read := func(path string) page {
+		t.Helper()
+		rec := callAs(t, h, admin, http.MethodGet, path, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
+		}
+		var p page
+		if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	first := read("/v1/admin/businesses?limit=2")
+	if len(first.Items) != 2 || first.Items[0].Name != "Biz 3" || first.Items[1].Name != "Biz 2" || first.NextCursor == nil {
+		t.Fatalf("first page %+v", first)
+	}
+	if first.Items[0].Member.Email != "m3@biz.test" || first.Items[0].CreatedAt != now.Add(3*time.Second).UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("row %+v", first.Items[0])
+	}
+	second := read("/v1/admin/businesses?limit=2&cursor=" + *first.NextCursor)
+	if len(second.Items) != 1 || second.Items[0].Name != "Biz 1" || second.NextCursor != nil {
+		t.Fatalf("second page %+v", second)
+	}
+	if all := read("/v1/admin/businesses"); len(all.Items) != 3 || all.NextCursor != nil {
+		t.Fatalf("default page %+v", all)
+	}
+}
+
+func TestBusinessListRefuses(t *testing.T) {
+	h, users, _ := setup(t)
+	seedUser(t, users, "admin@example.com", []string{"admin"})
+	seedUser(t, users, "member@biz.test", []string{"business"})
+	call(t, h, http.MethodPost, "/v1/auth/register", map[string]string{"email": "ana@example.com", "password": "a-long-password-1"})
+	admin := login(t, h, "admin@example.com")
+	notOurs := base64.RawURLEncoding.EncodeToString([]byte(`["2026-12-01T12:00:00Z","biz-1"]`))
+	for _, tc := range []struct {
+		name, bearer, query string
+		status              int
+		code                string
+	}{
+		{"no token", "", "", http.StatusUnauthorized, "unauthorized"},
+		{"buyer", login(t, h, "ana@example.com"), "", http.StatusForbidden, "insufficient_role"},
+		{"business member", login(t, h, "member@biz.test"), "", http.StatusForbidden, "insufficient_role"},
+		{"limit 0", admin, "?limit=0", http.StatusBadRequest, "validation_failed"},
+		{"limit 101", admin, "?limit=101", http.StatusBadRequest, "validation_failed"},
+		{"cursor not base64", admin, "?cursor=%25%25", http.StatusBadRequest, "invalid_cursor"},
+		{"cursor without a uuid", admin, "?cursor=" + notOurs, http.StatusBadRequest, "invalid_cursor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := callAs(t, h, tc.bearer, http.MethodGet, "/v1/admin/businesses"+tc.query, nil)
+			if rec.Code != tc.status || code(t, rec) != tc.code {
+				t.Fatalf("got %d %s", rec.Code, rec.Body)
+			}
+		})
 	}
 }
 

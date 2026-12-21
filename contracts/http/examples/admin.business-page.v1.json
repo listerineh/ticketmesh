@@ -1,0 +1,14 @@
+{
+  "items": [
+    {
+      "id": "c0000000-0000-4000-8000-000000000001",
+      "name": "Sample productions (sample data)",
+      "member": {
+        "id": "b0000000-0000-4000-8000-000000000002",
+        "email": "organizer@sample.test"
+      },
+      "createdAt": "2026-12-01T12:00:00Z"
+    }
+  ],
+  "nextCursor": "WyIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImMwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSJd"
+}

@@ -52,6 +52,40 @@ func TestAdminCreatesABusiness(t *testing.T) {
 			t.Fatalf("got %d %s", r.StatusCode, b)
 		}
 	})
+	t.Run("the list shows it first, with its member (C20)", func(t *testing.T) {
+		r, b := do(t, http.MethodGet, base+"/v1/admin/businesses?limit=5", nil, bearer(admin))
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("list: %d %s", r.StatusCode, b)
+		}
+		var page struct {
+			Items []struct {
+				ID     string
+				Member struct{ ID, Email string }
+			}
+			NextCursor *string
+		}
+		_ = json.Unmarshal(b, &page)
+		if len(page.Items) == 0 || page.Items[0].ID != created.ID || page.Items[0].Member.Email != member["email"] {
+			t.Fatalf("newest first: %s", b)
+		}
+		if page.NextCursor != nil {
+			r, b := do(t, http.MethodGet, base+"/v1/admin/businesses?limit=5&cursor="+*page.NextCursor, nil, bearer(admin))
+			if r.StatusCode != http.StatusOK || strings.Contains(string(b), created.ID) {
+				t.Fatalf("next page: %d %s", r.StatusCode, b)
+			}
+		}
+		for name, h := range map[string]map[string]string{
+			"anonymous": nil, "buyer": bearer(newBuyer(t, base)), "member": bearer(login(t, base, member)),
+		} {
+			want := http.StatusForbidden
+			if h == nil {
+				want = http.StatusUnauthorized
+			}
+			if r, b := do(t, http.MethodGet, base+"/v1/admin/businesses", nil, h); r.StatusCode != want {
+				t.Errorf("%s: %d %s", name, r.StatusCode, b)
+			}
+		}
+	})
 	t.Run("buyers, members and anonymous callers are refused", func(t *testing.T) {
 		other := map[string]any{"name": "Nope", "member": map[string]string{"email": "nope-" + suffix() + "@ticketmesh.test", "password": "a-long-member-password"}}
 		for name, tc := range map[string]struct {
