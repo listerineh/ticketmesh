@@ -28,6 +28,10 @@ Three things can go wrong:
 - **The log covers events only.** Creating a business (C8) happens in `auth`, which writes no audit row. That is a follow-up in [the plan](../plan.md), because SPEC-admin asks for every admin action.
 - An unpublished event may be edited before it is published again, and inventory keeps the seats and prices it already has. Also a follow-up in the plan.
 
+## Amended 2026-12-22: cancelling (C23, slice c)
+
+Cancelling an event uses decisions 1 to 5 as they are, with `catalog.event.cancelled`. Catalog runs both actions through one transaction, and inventory closes the event for either message. Two things are new: a cancelled event is final, so nothing reopens it, and the audit log decides whether a draft was once on sale (it has an `event.unpublished` row) and may therefore be cancelled.
+
 ## Alternatives considered
 
 - **An audit service fed by events.** One log for every service, but a row would arrive after the action, and a lost message would lose the record. It becomes worth its cost when several services have admin actions.
