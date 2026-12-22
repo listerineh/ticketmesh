@@ -370,3 +370,21 @@ func Merge(publications []Event) Event {
 
 // IsPublication reports whether the type is a published event, whatever its version.
 func IsPublication(t string) bool { return strings.HasPrefix(t, "ticketmesh."+PublishedSubject+".") }
+
+// Peek reads what it can of a message that may be broken: its own id, its order and its event,
+// each "" when missing or not an id.
+func Peek(body []byte) (messageID, orderID, eventID string) {
+	var e struct {
+		ID   any `json:"id"`
+		Data any `json:"data"`
+	}
+	_ = json.Unmarshal(body, &e)
+	id := func(v any) string {
+		if s, ok := v.(string); ok && uuidRe.MatchString(s) {
+			return s
+		}
+		return ""
+	}
+	data, _ := e.Data.(map[string]any)
+	return id(e.ID), id(data["orderId"]), id(data["eventId"])
+}

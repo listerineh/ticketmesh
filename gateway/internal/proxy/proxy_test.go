@@ -53,6 +53,9 @@ func TestAWildcardSegmentTakesOnlyItsPaths(t *testing.T) {
 		{Prefix: "/v1/business/events/*/sales", Upstream: mustURL(t, "http://reporting:1")},
 		{Prefix: "/v1/admin", Upstream: mustURL(t, "http://auth:1")},
 		{Prefix: "/v1/admin/reports", Upstream: mustURL(t, "http://reporting:1")},
+		{Prefix: "/v1/admin/audit", Upstream: mustURL(t, "http://catalog:1")},
+		{Prefix: "/v1/admin/audit/retries", Upstream: mustURL(t, "http://reporting:1")},
+		{Prefix: "/v1/admin/audit/businesses", Upstream: mustURL(t, "http://auth:1")},
 		{Prefix: "/v1/business/events/*/other/deeper", Upstream: mustURL(t, "http://deep:1")},
 		{Prefix: "/v1/admin/events", Upstream: mustURL(t, "http://catalog:1")},
 		{Prefix: "/v1/admin/events/*/refunds", Upstream: mustURL(t, "http://orders:1")},
@@ -72,6 +75,10 @@ func TestAWildcardSegmentTakesOnlyItsPaths(t *testing.T) {
 		{"/v1/admin/events/e1/refunds", "orders:1"},     // C23
 		{"/v1/business/events/e1/sales", "reporting:1"}, // C26
 		{"/v1/admin/reports/revenue", "reporting:1"},
+		{"/v1/admin/reports/problems/p1/retry", "reporting:1"},
+		{"/v1/admin/audit", "catalog:1"}, // C24, each service its own rows
+		{"/v1/admin/audit/retries", "reporting:1"},
+		{"/v1/admin/audit/businesses", "auth:1"},
 		{"/v1/admin/businesses", "auth:1"},
 		{"/v1/admin/events/e1/cancel", "catalog:1"},
 	}

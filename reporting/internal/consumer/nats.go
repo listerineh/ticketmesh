@@ -18,6 +18,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/listerineh/ticketmesh/reporting/internal/events"
+	"github.com/listerineh/ticketmesh/reporting/internal/store"
 )
 
 const (
@@ -72,10 +73,8 @@ func (r *Runner) Run(ctx context.Context) error {
 	r.messages, _ = otel.Meter("reporting-consumer").Int64Counter("reporting.messages",
 		metric.WithDescription("messages handled, by stream and outcome"))
 
-	if _, err := r.JS.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-		Name: DLQStream, Subjects: []string{"dlq.>"}, Storage: jetstream.FileStorage, MaxAge: 14 * 24 * time.Hour,
-	}); err != nil {
-		return fmt.Errorf("dlq stream: %w", err)
+	if err := ensureDLQ(ctx, r.JS); err != nil {
+		return err
 	}
 
 	// The producer creates the stream; wait for it instead of racing it.
@@ -121,6 +120,16 @@ func (r *Runner) Run(ctx context.Context) error {
 		r.Logger.Warn("consumer drain timed out")
 	}
 	r.Logger.Info("consumer stopped")
+	return nil
+}
+
+// ensureDLQ creates the dead-letter stream, which every consumer declares alike.
+func ensureDLQ(ctx context.Context, js jetstream.JetStream) error {
+	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		Name: DLQStream, Subjects: []string{dlqPrefix + ">"}, Storage: jetstream.FileStorage, MaxAge: store.LetterAge,
+	}); err != nil {
+		return fmt.Errorf("dlq stream: %w", err)
+	}
 	return nil
 }
 
@@ -184,10 +193,10 @@ func (r *Runner) deadLetter(ctx context.Context, msg jetstream.Msg, res Result) 
 	for k, v := range msg.Headers() {
 		h[k] = v
 	}
-	h.Set("Ticketmesh-Error", truncate(fmt.Sprint(res.Err), 512))
-	h.Set("Ticketmesh-Original-Subject", msg.Subject())
+	h.Set(errorHeader, truncate(fmt.Sprint(res.Err), 512))
+	h.Set(originalHeader, msg.Subject())
 	h.Del(nats.MsgIdHdr)
-	_, err := r.JS.PublishMsg(ctx, &nats.Msg{Subject: "dlq." + r.Source.Durable + "." + msg.Subject(), Data: msg.Data(), Header: h})
+	_, err := r.JS.PublishMsg(ctx, &nats.Msg{Subject: dlqPrefix + r.Source.Durable + "." + msg.Subject(), Data: msg.Data(), Header: h})
 	return err
 }
 

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/http/admin.problem-retry.v1.schema.json",
+  "title": "admin.problem-retry v1",
+  "description": "Sends a dead letter again to its own subject. Every consumer applies a message once by its id, and payments refunds a payment once, so a retry never repeats what was already done. Answers 200 with admin.audit-retry. `reason` is 1 to 500 characters after trimming (otherwise 400 `validation_failed`). A dead letter already retried is 409 `already_retried`; an unfinished refund has no message to send and is 409 `not_retryable`; an unknown id is 404. Admins only (403 `insufficient_role`). Contract: C26. Sent by ticketmesh: POST /v1/admin/reports/problems/{id}/retry (request body). Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "type": "object",
+  "properties": {
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500
+    }
+  },
+  "required": [
+    "reason"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "items": [
+    {
+      "id": "a0000000-0000-4000-8000-000000000003",
+      "at": "2026-12-22T14:00:00Z",
+      "actor": {
+        "id": "b0000000-0000-4000-8000-000000000003",
+        "email": "admin@sample.test"
+      },
+      "action": "business.created",
+      "target": {
+        "kind": "business",
+        "id": "c0000000-0000-4000-8000-000000000001",
+        "name": "Sample productions (sample data)"
+      }
+    }
+  ],
+  "nextCursor": null
+}

@@ -28,7 +28,7 @@ services:
       GATEWAY_ADDR: ":8080"
       # catalog:4000 is the catalog's sidecar; the catalog itself listens on
       # loopback only and cannot be reached from the gateway.
-      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/business=http://catalog:4000,/v1/business/events/*/referrals=http://promotions:4000,/v1/business/events/*/sales=http://reporting:4000,/v1/referrals=http://promotions:4000,/v1/inventory=http://inventory:4000,/v1/orders=http://orders:4000,/v1/notifications=http://notifier:4000,/v1/auth=http://auth:8081,/v1/admin=http://auth:8081,/v1/admin/events=http://catalog:4000,/v1/admin/events/*/refunds=http://orders:4000,/v1/admin/audit=http://catalog:4000,/v1/admin/reports=http://reporting:4000,/.well-known=http://auth:8081"
+      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/business=http://catalog:4000,/v1/business/events/*/referrals=http://promotions:4000,/v1/business/events/*/sales=http://reporting:4000,/v1/referrals=http://promotions:4000,/v1/inventory=http://inventory:4000,/v1/orders=http://orders:4000,/v1/notifications=http://notifier:4000,/v1/auth=http://auth:8081,/v1/admin=http://auth:8081,/v1/admin/events=http://catalog:4000,/v1/admin/events/*/refunds=http://orders:4000,/v1/admin/audit=http://catalog:4000,/v1/admin/audit/retries=http://reporting:4000,/v1/admin/audit/businesses=http://auth:8081,/v1/admin/reports=http://reporting:4000,/.well-known=http://auth:8081"
       GATEWAY_UPSTREAM_TIMEOUT: 5s
       GATEWAY_REQUEST_TIMEOUT: 10s
       GATEWAY_DRAIN_DELAY: 1s
@@ -576,7 +576,7 @@ services:
       SIDECAR_ISSUER: "http://auth:8081"
       SIDECAR_AUDIENCE: ticketmesh
       # C26's paths: the console's reports for admins, an event's sales for its business (ADR 0015).
-      SIDECAR_POLICY: "GET /v1/business=role:business;GET /v1/admin/reports=role:admin"
+      SIDECAR_POLICY: "GET /v1/business=role:business;GET /v1/admin/reports=role:admin;POST /v1/admin/reports=role:admin;GET /v1/admin/audit/retries=role:admin"
       SIDECAR_DRAIN_DELAY: 1s
     depends_on:
       # restart: recreated with reporting, as inventory's sidecar is (ADR 0012).

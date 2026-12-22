@@ -98,8 +98,9 @@ func run(logger *slog.Logger) error {
 	for _, src := range consumer.Sources {
 		runners = append(runners, &consumer.Runner{JS: js, Source: src, Processor: consumer.Processor{Store: st}, Logger: logger})
 	}
+	letters := &consumer.DeadLetters{JS: js, Store: st, Logger: logger}
 	consuming := func() bool {
-		return nc.IsConnected() && !slices.ContainsFunc(runners, func(r *consumer.Runner) bool { return !r.Running() })
+		return nc.IsConnected() && letters.Running() && !slices.ContainsFunc(runners, func(r *consumer.Runner) bool { return !r.Running() })
 	}
 
 	lc := &httpx.Lifecycle{}
@@ -107,6 +108,7 @@ func run(logger *slog.Logger) error {
 		Lifecycle: lc,
 		Consuming: consuming,
 		Logger:    logger,
+		Resend:    letters.Resend,
 	}), "reporting",
 		otelhttp.WithFilter(func(r *http.Request) bool { return r.URL.Path != "/healthz" && r.URL.Path != "/readyz" }),
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return r.Method + " " + r.Pattern }),
@@ -118,8 +120,8 @@ func run(logger *slog.Logger) error {
 	}
 
 	var wg sync.WaitGroup
-	errs := make(chan error, len(runners)+1)
-	wg.Add(len(runners) + 1)
+	errs := make(chan error, len(runners)+2)
+	wg.Add(len(runners) + 2)
 	for _, runner := range runners {
 		go func() {
 			defer wg.Done()
@@ -129,6 +131,13 @@ func run(logger *slog.Logger) error {
 			}
 		}()
 	}
+	go func() {
+		defer wg.Done()
+		if err := letters.Run(ctx); err != nil {
+			errs <- fmt.Errorf("dead letters: %w", err)
+			stop()
+		}
+	}()
 	logger.Info("started")
 	go func() {
 		defer wg.Done()

@@ -21,6 +21,10 @@ type fakeStore struct {
 	err     error
 	revenue store.Revenue
 	sales   store.EventSales
+
+	problems store.Problems
+	retries  []store.Retry
+	more     bool
 	// asked is the last question the store got.
 	asked *string
 }
@@ -37,6 +41,35 @@ func (f fakeStore) EventSales(_ context.Context, businessID, eventID string) (st
 		*f.asked = businessID + " " + eventID
 	}
 	return f.sales, f.err
+}
+
+func (f fakeStore) Problems(_ context.Context, now time.Time, limit int, after *store.Cursor) (store.Problems, error) {
+	f.askedFor(limit, after)
+	return f.problems, f.err
+}
+
+func (f fakeStore) Retries(_ context.Context, limit int, after *store.Cursor) ([]store.Retry, bool, error) {
+	f.askedFor(limit, after)
+	return f.retries, f.more, f.err
+}
+
+func (f fakeStore) askedFor(limit int, after *store.Cursor) {
+	if f.asked != nil {
+		*f.asked = fmt.Sprint(limit)
+		if after != nil {
+			*f.asked += " " + after.At.Format(time.RFC3339Nano) + " " + after.ID
+		}
+	}
+}
+
+func (f fakeStore) Retry(_ context.Context, _ time.Time, id string, by store.Actor, reason string, _ func(context.Context, store.DeadLetter) error) (store.Retry, error) {
+	if f.asked != nil {
+		*f.asked = id + " " + by.ID + " " + by.Email + " " + reason
+	}
+	if f.err != nil {
+		return store.Retry{}, f.err
+	}
+	return f.retries[0], nil
 }
 
 func (f fakeStore) Ping(context.Context) error { return f.err }

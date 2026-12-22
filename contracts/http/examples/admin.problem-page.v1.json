@@ -1,0 +1,37 @@
+{
+  "failedPayments": {
+    "from": "2026-12-16",
+    "to": "2026-12-22",
+    "rows": [
+      {
+        "day": "2026-12-22",
+        "reason": "declined",
+        "count": 4
+      }
+    ]
+  },
+  "items": [
+    {
+      "kind": "dead_letter",
+      "id": "f0000000-0000-4000-8000-000000000001",
+      "at": "2026-12-22T15:45:00Z",
+      "subject": "orders.refund.requested",
+      "consumer": "payments-refunds",
+      "error": "provider unavailable",
+      "orderId": "d0000000-0000-4000-8000-000000000001",
+      "eventId": "e0000000-0000-4000-8000-000000000001",
+      "retries": 0
+    },
+    {
+      "kind": "refund_unfinished",
+      "id": "d0000000-0000-4000-8000-000000000001",
+      "at": "2026-12-22T15:30:00Z",
+      "orderId": "d0000000-0000-4000-8000-000000000001",
+      "eventId": "e0000000-0000-4000-8000-000000000001",
+      "amountCents": 5000,
+      "currency": "USD",
+      "cause": "event_cancelled"
+    }
+  ],
+  "nextCursor": null
+}
