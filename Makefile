@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-promotions test-promotions-it test-orders test-orders-it test-payments test-payments-it test-notifier test-notifier-it gen-python up down e2e load load-availability load-orders load-live load-studio load-discovery logs rotate-keys tf-init tf-check image-report scan-images
+.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-promotions test-promotions-it test-reporting test-reporting-it test-orderstest-orders-it test-payments test-payments-it test-notifier test-notifier-it gen-python up down e2e load load-availability load-orders load-live load-studio load-discovery logs rotate-keys tf-init tf-check image-report scan-images
 
 MONGO_IT_IMAGE := mongo:8.0.4
 K6_IMAGE       := grafana/k6:1.8.2
@@ -14,6 +14,10 @@ INV_PG_NAME    := ticketmesh-inventory-pg-it
 INV_PG_PORT    := 5434
 PROMO_PG_NAME  := ticketmesh-promotions-pg-it
 PROMO_PG_PORT  := 5437
+REP_PG_NAME    := ticketmesh-reporting-pg-it
+REP_PG_PORT    := 5438
+REP_NATS_NAME  := ticketmesh-reporting-nats-it
+REP_NATS_PORT  := 4224
 NATS_IT_IMAGE  := nats:2.15.2-alpine
 NATS_IT_NAME   := ticketmesh-nats-it
 NATS_IT_PORT   := 4223
@@ -22,7 +26,7 @@ ORD_PG_PORT    := 5435
 PAY_PG_NAME    := ticketmesh-payments-pg-it
 PAY_PG_PORT    := 5436
 
-test: test-gateway test-identity test-catalog test-inventory test-promotions test-orders test-payments test-notifier
+test: test-gateway test-identity test-catalog test-inventory test-promotions test-reporting test-orders test-payments test-notifier
 
 test-gateway:
 	cd gateway && go vet ./... && go test -race -count=1 ./...
@@ -91,6 +95,21 @@ test-promotions-it:
 	cd promotions && PROMOTIONS_TEST_DATABASE_URL='postgres://promotions:promotions@127.0.0.1:$(PROMO_PG_PORT)/promotions_test?sslmode=disable' \
 	  go test -race -count=1 ./...; \
 	  status=$$?; docker rm -f $(PROMO_PG_NAME) >/dev/null; exit $$status
+
+# Unit tests only, unless the REPORTING_TEST_* URLs point at real services.
+test-reporting:
+	cd reporting && go vet ./... && go test -race -count=1 ./...
+
+# Integration tests against a throwaway Postgres (5438) and NATS JetStream (4224).
+test-reporting-it:
+	@docker rm -f $(REP_PG_NAME) $(REP_NATS_NAME) >/dev/null 2>&1 || true
+	docker run -d --rm --name $(REP_PG_NAME) -e POSTGRES_USER=reporting -e POSTGRES_PASSWORD=reporting -e POSTGRES_DB=reporting_test \
+	  -p 127.0.0.1:$(REP_PG_PORT):5432 $(PG_IT_IMAGE) >/dev/null
+	docker run -d --rm --name $(REP_NATS_NAME) -p 127.0.0.1:$(REP_NATS_PORT):4222 $(NATS_IT_IMAGE) --jetstream >/dev/null
+	@for i in $$(seq 1 30); do docker exec $(REP_PG_NAME) pg_isready -U reporting -d reporting_test >/dev/null 2>&1 && break; sleep 1; done
+	cd reporting && REPORTING_TEST_DATABASE_URL='postgres://reporting:reporting@127.0.0.1:$(REP_PG_PORT)/reporting_test?sslmode=disable' \
+	  REPORTING_TEST_NATS_URL='nats://127.0.0.1:$(REP_NATS_PORT)' go test -race -count=1 ./...; \
+	  status=$$?; docker rm -f $(REP_PG_NAME) $(REP_NATS_NAME) >/dev/null; exit $$status
 
 # Python gRPC stubs from contracts/proto, with the protoc bundled in the
 # locked grpcio-tools. CI regenerates and fails on any diff.

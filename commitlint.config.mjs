@@ -6,7 +6,7 @@ export default {
   ignores: [(message) => /^Signed-off-by: dependabot\[bot\] <support@github\.com>$/m.test(message)],
   rules: {
     'type-enum': [2, 'always', ['feat', 'fix', 'perf', 'refactor', 'test', 'docs', 'build', 'ci', 'chore', 'infra', 'revert']],
-    'scope-enum': [2, 'always', ['gateway', 'auth', 'sidecar', 'catalog', 'inventory', 'promotions', 'orders', 'payments', 'notifier', 'contracts', 'e2e', 'load', 'terraform', 'compose', 'adr', 'repo']],
+    'scope-enum': [2, 'always', ['gateway', 'auth', 'sidecar', 'catalog', 'inventory', 'promotions', 'reporting', 'orders', 'payments', 'notifier', 'contracts', 'e2e', 'load', 'terraform', 'compose', 'adr', 'repo']],
     'scope-empty': [1, 'never'],
     'subject-case': [2, 'never', ['upper-case', 'pascal-case', 'start-case']],
     'header-max-length': [2, 'always', 72],

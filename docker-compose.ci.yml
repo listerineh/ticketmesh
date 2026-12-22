@@ -44,3 +44,8 @@ services:
       context: ./promotions
       cache_from: ["type=gha,scope=promotions"]
       cache_to: ["type=gha,scope=promotions,mode=max,ignore-error=true"]
+  reporting:
+    build:
+      context: ./reporting
+      cache_from: ["type=gha,scope=reporting"]
+      cache_to: ["type=gha,scope=reporting,mode=max,ignore-error=true"]

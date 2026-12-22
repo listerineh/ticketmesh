@@ -192,6 +192,40 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
+  reporting:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: reporting } }
+    services:
+      postgres:
+        image: postgres:17.6-alpine
+        env: { POSTGRES_USER: reporting, POSTGRES_PASSWORD: reporting, POSTGRES_DB: reporting_test }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U reporting -d reporting_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      REPORTING_TEST_DATABASE_URL: postgres://reporting:reporting@localhost:5432/reporting_test?sslmode=disable
+      REPORTING_TEST_NATS_URL: nats://127.0.0.1:4222
+    steps:
+      - uses: actions/checkout@v7
+      - name: start NATS with JetStream
+        run: |
+          docker run -d --name nats -p 127.0.0.1:4222:4222 -p 127.0.0.1:8222:8222 nats:2.15.2-alpine --jetstream --http_port 8222
+          for i in $(seq 1 30); do curl -fsS 'http://127.0.0.1:8222/healthz?js-enabled-only=true' >/dev/null && exit 0; sleep 1; done
+          echo "nats not healthy" && exit 1
+      - uses: actions/setup-go@v7
+        with: { go-version-file: reporting/go.mod, cache-dependency-path: reporting/go.sum }
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - run: go mod verify
+      - run: go vet ./...
+      - name: tests (race detector, real Postgres and NATS)
+        run: go test -race -count=1 -v ./... 2>&1 | tee test.log
+      - name: integration tests must not be skipped in CI
+        run: "! grep -q -- '--- SKIP' test.log"
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   orders:
     runs-on: ubuntu-latest
     defaults: { run: { working-directory: orders } }
@@ -286,7 +320,7 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    needs: [contracts, gateway, identity, catalog, inventory, promotions, orders, payments, notifier]
+    needs: [contracts, gateway, identity, catalog, inventory, promotions, reporting, orders, payments, notifier]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -317,7 +351,7 @@ jobs:
       - name: e2e tests must not be skipped in CI
         run: "! grep -q -- '--- SKIP' e2e/test.log"
       - name: graceful stop
-        run: docker compose stop -t 20 && docker compose logs --no-color gateway catalog auth catalog-sidecar inventory inventory-sidecar promotions promotions-sidecar orders orders-sidecar payments notifier notifier-sidecar | grep -E '"(draining|stopped)"'
+        run: docker compose stop -t 20 && docker compose logs --no-color gateway catalog auth catalog-sidecar inventory inventory-sidecar promotions promotions-sidecar reporting reporting-sidecar orders orders-sidecar payments notifier notifier-sidecar | grep -E '"(draining|stopped)"'
       - name: install trivy 0.76.0 (release .deb, checksum verified)
         run: |
           base=https://github.com/aquasecurity/trivy/releases/download/v0.76.0
@@ -325,7 +359,7 @@ jobs:
           curl -fsSL "$base/trivy_0.76.0_checksums.txt" | grep ' trivy_0.76.0_Linux-64bit.deb$' | sha256sum -c -
           sudo dpkg -i trivy_0.76.0_Linux-64bit.deb
       # ADR 0012, item 7: a new advisory can turn this red without a code change; fix forward.
-      - name: scan the Dockerfiles and the eight images (fixable HIGH and CRITICAL fail)
+      - name: scan the Dockerfiles and the nine images (fixable HIGH and CRITICAL fail)
         run: scripts/scan-images.sh
       - name: keep the SBOMs
         if: always()

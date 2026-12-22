@@ -537,6 +537,70 @@ services:
       timeout: 5s
       retries: 20
 
+  reporting:
+    <<: *hardened
+    build: ./reporting
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: reporting
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
+      REPORTING_ADDR: "127.0.0.1:8086" # loopback: only its sidecar reaches it
+      REPORTING_DATABASE_URL: "postgres://reporting:reporting@reporting-db:5432/reporting?sslmode=disable"
+      NATS_URL: "nats://nats:4222"
+      REPORTING_DRAIN_DELAY: 1s
+    depends_on:
+      reporting-db: { condition: service_healthy }
+      nats: { condition: service_healthy }
+      otel-collector: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "/reporting", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 20s
+
+  reporting-sidecar:
+    <<: *hardened
+    image: ticketmesh-identity:local # built by auth
+    pull_policy: never
+    entrypoint: ["/sidecar"]
+    network_mode: "service:reporting"
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: reporting-sidecar
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
+      SIDECAR_ADDR: ":4000"
+      SIDECAR_UPSTREAM: "http://127.0.0.1:8086"
+      SIDECAR_JWKS_URL: "http://auth:8081/.well-known/jwks.json"
+      SIDECAR_ISSUER: "http://auth:8081"
+      SIDECAR_AUDIENCE: ticketmesh
+      # C26's paths: the console's reports for admins, an event's sales for its business (ADR 0015).
+      SIDECAR_POLICY: "GET /v1/business=role:business;GET /v1/admin/reports=role:admin"
+      SIDECAR_DRAIN_DELAY: 1s
+    depends_on:
+      # restart: recreated with reporting, as inventory's sidecar is (ADR 0012).
+      reporting: { condition: service_healthy, restart: true }
+      auth: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "/sidecar", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 20s
+
+  reporting-db:
+    image: postgres:17.11-alpine@sha256:e5d2edd28b1f8d40a0a6c0c9cdc545b19b56a0d5d88f94bc11a97d970d4700d0
+    environment:
+      POSTGRES_USER: reporting
+      POSTGRES_PASSWORD: reporting
+      POSTGRES_DB: reporting
+    volumes: ["reporting-db-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U reporting -d reporting"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
   # --- observability -------------------------------------------------------
 
   otel-collector:
@@ -579,5 +643,6 @@ volumes:
   auth-db-data:
   inventory-db-data:
   promotions-db-data:
+  reporting-db-data:
   orders-db-data:
   payments-db-data:
