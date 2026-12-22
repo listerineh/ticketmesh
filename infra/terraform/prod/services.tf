@@ -32,6 +32,7 @@ module "gateway" {
       "/v1/auth=${local.url.auth}",
       "/v1/admin=${local.url.auth}",
       "/v1/admin/events=${local.url.catalog}",
+      "/v1/admin/events/*/refunds=${local.url.orders}",
       "/v1/admin/audit=${local.url.catalog}",
       "/.well-known=${local.url.auth}",
     ])
@@ -199,7 +200,7 @@ module "orders" {
     command = ["/sidecar"]
     env = merge(local.sidecar_common, {
       SIDECAR_GOOGLE_AUDIENCE = local.url.orders
-      SIDECAR_POLICY          = "POST /v1/orders=role:buyer;GET /v1/orders=authenticated;${local.internal_routes}"
+      SIDECAR_POLICY          = "POST /v1/orders=role:buyer;GET /v1/orders=authenticated;GET /v1/admin=role:admin;${local.internal_routes}"
     })
   }
 
