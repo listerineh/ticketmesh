@@ -23,7 +23,8 @@ class OrderStatus(StrEnum):
     AWAITING_PAYMENT = "awaiting_payment"
     # Seats unavailable or event not on sale. Terminal.
     REJECTED = "rejected"
-    # Payment succeeded and inventory sold the seats. Terminal.
+    # Payment succeeded and inventory sold the seats. Terminal, unless the
+    # event is cancelled: then REFUNDING, or REFUNDED at once if it was free.
     PAID = "paid"
     # Payment failed. Terminal. The hold was released, unless the order came
     # from the buyer's own hold: that one stays theirs to pay with another card.
@@ -31,10 +32,16 @@ class OrderStatus(StrEnum):
     # Nobody paid before the hold lapsed; the hold was released. Terminal,
     # unless a late payment succeeds: then the order goes to REFUNDING.
     EXPIRED = "expired"
-    # Money was taken but the seats are gone: waiting for payments' refund.
+    # Money was taken, but the seats are gone or the event was cancelled:
+    # waiting for payments' refund.
     REFUNDING = "refunding"
     # The money went back. Terminal.
     REFUNDED = "refunded"
+
+
+class RefundCause(StrEnum):
+    HOLD_LAPSED = "hold_lapsed"  # paid, but the seats were already gone
+    EVENT_CANCELLED = "event_cancelled"  # an admin cancelled the event (C23)
 
 
 class Order(Base):
@@ -61,6 +68,11 @@ class Order(Base):
     payment_id: Mapped[uuid.UUID | None]
     # Why a payment failed (declined, invalid_token) for CANCELLED orders.
     cancellation_reason: Mapped[str | None] = mapped_column(Text)
+    # Why the money goes back (C25), on refunding and refunded orders only; the
+    # message is the admin's reason on a cancelled event.
+    refund_cause: Mapped[str | None] = mapped_column(Text)
+    refund_message: Mapped[str | None] = mapped_column(Text)
+    refund_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Placed from the buyer's own hold (C5) rather than holding seats itself.
     # A failed payment then leaves the hold to the buyer, who may try another
     # card before it lapses.
@@ -84,6 +96,17 @@ class Order(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class CancelledEvent(Base):
+    """An event an admin cancelled (catalog.event.cancelled): its paid orders are refunded."""
+
+    __tablename__ = "cancelled_events"
+
+    event_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    reason: Mapped[str] = mapped_column(Text)
+    cancelled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class InboxMessage(Base):

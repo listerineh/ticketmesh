@@ -36,7 +36,12 @@ describe('order outcome contracts', () => {
     const schema = load(`${subject}.v1.schema.json`);
     const validate = ajv.getSchema(String(schema.$id)) ?? ajv.compile(schema);
     const read = () => parseOutcome(subject, JSON.stringify(ev));
-    expect(read()).not.toHaveProperty('refund'); // the shared example: as orders sends it until c4
+    expect(read().refund).toEqual(data.refund); // the shared example, as orders sends it
+    delete data.refund; // a message from before orders said why
+    delete data.paymentId; // and a free order's, which had no payment
+    expect(validate(ev), JSON.stringify(validate.errors)).toBe(true);
+    expect(read()).not.toHaveProperty('refund');
+    expect(read()).not.toHaveProperty('paymentId');
 
     for (const refund of [{ cause: 'event_cancelled', message: 'The artist is ill.' }, { cause: 'hold_lapsed', message: null }]) {
       data.refund = refund;

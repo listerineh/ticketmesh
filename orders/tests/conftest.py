@@ -23,7 +23,9 @@ async def sessions() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
     assert URL
     engine = db.engine(URL)
     async with engine.begin() as conn:
-        await conn.execute(text("DROP TABLE IF EXISTS orders, outbox, inbox, alembic_version CASCADE"))
+        await conn.execute(
+            text("DROP TABLE IF EXISTS orders, outbox, inbox, cancelled_events, alembic_version CASCADE")
+        )
     cfg = Config(str(ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(ROOT / "migrations"))
     cfg.attributes["url"] = URL

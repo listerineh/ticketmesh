@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from orders.consumer import BACKOFF, MAX_DELIVER, SUBSCRIPTIONS, Runner, backoff, decide, lower_keys
+from orders.consumer import BACKOFF, MAX_DELIVER, SUBSCRIPTIONS, Processors, Runner, backoff, decide, lower_keys
 from orders.saga import Outcome, Result
 
 SUB = SUBSCRIPTIONS[0]
@@ -108,6 +108,15 @@ async def test_dead_letter_failure_keeps_the_message() -> None:
     assert msg.acts == [("nak", BACKOFF[-1])]
 
 
+async def test_each_subject_reaches_its_own_processor() -> None:
+    saga, cancels = FakeProcessor(Result(Outcome.ACK, "s")), FakeProcessor(Result(Outcome.ACK, "c"))
+    both = Processors(saga, cancels)
+    assert (await both.process("catalog.event.cancelled", b"{}", attempt=3)).message_id == "c"
+    assert (await both.process("payments.payment.succeeded", b"{}")).message_id == "s"
+    assert (await both.process("catalog.event.published", b"{}")).message_id == "s", "the saga refuses the unknown"
+    assert cancels.attempts == [3] and saga.attempts == [1, 1]
+
+
 class WaitingJS:
     """JetStream where the peer's stream does not exist yet."""
 
@@ -119,7 +128,7 @@ class WaitingJS:
         from nats.js.errors import NotFoundError
 
         self.asked.append(name)
-        if len(self.asked) >= 2:  # DLQ first, then the peer's stream
+        if {"PAYMENTS", "CATALOG"} <= set(self.asked):  # both consumers wait, each for its own
             self.waiting.set()
         raise NotFoundError
 

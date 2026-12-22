@@ -5,7 +5,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from orders.models import Order
 
@@ -96,9 +96,28 @@ class PaymentRefunded(_In):
     data: PaymentData
 
 
+# --- catalog -> orders -------------------------------------------------------
+
+EVENT_CANCELLED_SUBJECT = "catalog.event.cancelled"
+
+
+class EventCancelledData(_In):
+    event_id: uuid.UUID = Field(alias="eventId")
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class EventCancelled(_In):
+    specversion: Literal["1.0"]
+    id: uuid.UUID
+    type: Literal["ticketmesh.catalog.event.cancelled.v1"]
+    time: AwareDatetime
+    data: EventCancelledData
+
+
 def refund_requested(order: Order, payment_id: uuid.UUID, now: datetime) -> dict[str, Any]:
-    """The seats were lost after the money was taken: ask payments to give it back."""
-    assert order.total_cents is not None and order.currency
+    """The seats were lost after the money was taken, or the event was cancelled:
+    ask payments to give it back."""
+    assert order.refund_cause and order.total_cents is not None and order.currency
     return {
         "specversion": "1.0",
         "id": str(uuid.uuid4()),
@@ -112,7 +131,7 @@ def refund_requested(order: Order, payment_id: uuid.UUID, now: datetime) -> dict
             "paymentId": str(payment_id),
             "amountCents": order.total_cents,
             "currency": order.currency,
-            "reason": "hold_lapsed",
+            "reason": order.refund_cause,
         },
     }
 
@@ -153,6 +172,8 @@ def order_outcome(order: Order, now: datetime) -> tuple[str, dict[str, Any]]:
             "discountCents": order.discount_cents or 0,
             "tickets": len(order.seat_ids) + sum(int(z["quantity"]) for z in order.zones or []),
         }
+    if kind == "refunded":
+        data["refund"] = {"cause": order.refund_cause, "message": order.refund_message}  # why (C25)
     if kind == "cancelled":
         assert order.cancellation_reason
         data["reason"] = order.cancellation_reason

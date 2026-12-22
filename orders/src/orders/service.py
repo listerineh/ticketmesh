@@ -37,7 +37,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from opentelemetry import propagate
-from sqlalchemy import select, tuple_, update
+from sqlalchemy import func, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -57,7 +57,7 @@ from orders.errors import (
 )
 from orders.events import ORDER_PLACED_SUBJECT, order_outcome, order_placed
 from orders.inventory import HoldView, Inventory
-from orders.models import Order, OrderStatus, OutboxMessage
+from orders.models import Order, OrderStatus, OutboxMessage, RefundCause
 from orders.pricing import Price, price, tickets_in
 from orders.promotions import NoPromotions, Promotions
 
@@ -106,6 +106,13 @@ class Placed:
 
 REJECTED_SEATS = "seats_unavailable"
 REJECTED_NOT_ON_SALE = "event_not_on_sale"
+
+
+@dataclass(frozen=True)
+class EventRefunds:
+    orders: int
+    refunded: int
+    in_progress: int
 
 
 @dataclass(frozen=True)
@@ -407,6 +414,22 @@ class OrderService:
         if order is None:
             raise OrderNotFoundError(str(order_id))
         return order
+
+    async def event_refunds(self, event_id: uuid.UUID) -> EventRefunds:
+        """An event's paid orders and how many its cancel has refunded (C23). An
+        event orders never saw is all zeros: only catalog knows it exists."""
+        by_cancel = Order.refund_cause == RefundCause.EVENT_CANCELLED
+        q = select(
+            func.count().filter(Order.status == OrderStatus.PAID),
+            func.count().filter(Order.status == OrderStatus.REFUNDED, by_cancel),
+            func.count().filter(Order.status == OrderStatus.REFUNDING, by_cancel),
+        ).where(
+            Order.event_id == event_id,
+            Order.status.in_([OrderStatus.PAID, OrderStatus.REFUNDING, OrderStatus.REFUNDED]),
+        )
+        async with self._sessions() as s:
+            paid, refunded, in_progress = (await s.execute(q)).one()
+        return EventRefunds(paid + refunded + in_progress, refunded, in_progress)
 
     async def list_for_buyer(
         self, buyer_id: str, limit: int, after: tuple[datetime, uuid.UUID] | None = None

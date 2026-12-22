@@ -12,8 +12,15 @@ import pytest
 from jsonschema import Draft202012Validator, FormatChecker
 from pydantic import ValidationError
 
-from orders.events import PaymentFailed, PaymentRefunded, PaymentSucceeded, order_outcome, refund_requested
-from orders.models import Order, OrderStatus
+from orders.events import (
+    EventCancelled,
+    PaymentFailed,
+    PaymentRefunded,
+    PaymentSucceeded,
+    order_outcome,
+    refund_requested,
+)
+from orders.models import Order, OrderStatus, RefundCause
 
 CONTRACTS = Path(__file__).resolve().parents[2] / "contracts" / "events"
 
@@ -69,19 +76,32 @@ def test_new_optional_fields_are_ignored() -> None:
     assert PaymentSucceeded.model_validate(ev).data.payment_id
 
 
-def test_refund_requested_validates_and_matches_the_shared_example() -> None:
+def test_the_shared_cancelled_event_is_valid_and_parses() -> None:
+    ev = example("catalog.event.cancelled")
+    assert list(validator("catalog.event.cancelled").iter_errors(ev)) == []
+    parsed = EventCancelled.model_validate(ev)
+    assert str(parsed.data.event_id) == ev["data"]["eventId"] and parsed.data.reason == ev["data"]["reason"]
+    for bad in ({"reason": ""}, {"reason": "x" * 501}, {"eventId": "nope"}):
+        with pytest.raises(ValidationError):
+            EventCancelled.model_validate({**ev, "data": {**ev["data"], **bad}})
+
+
+@pytest.mark.parametrize("cause", list(RefundCause))
+def test_refund_requested_validates_and_matches_the_shared_example(cause: RefundCause) -> None:
     order = Order(
         id=uuid.uuid4(),
         buyer_id="u-1",
         event_id=uuid.uuid4(),
         seat_ids=["main-A-1"],
         status=OrderStatus.REFUNDING,
+        refund_cause=cause,
         total_cents=10000,
         currency="USD",
     )
     env = refund_requested(order, uuid.uuid4(), datetime(2027, 1, 1, 12, 0, tzinfo=UTC))
     v = validator("orders.refund.requested")
     assert [e.message for e in v.iter_errors(env)] == []
+    assert env["data"]["reason"] == cause
     shared = example("orders.refund.requested")
     assert set(env) == set(shared) and set(env["data"]) == set(shared["data"])
 
@@ -107,7 +127,12 @@ def finished(status: str, **kw: Any) -> Order:
         (finished(OrderStatus.PAID, payment_id=uuid.uuid4()), "orders.order.paid"),
         (finished(OrderStatus.CANCELLED, cancellation_reason="declined"), "orders.order.cancelled"),
         (finished(OrderStatus.EXPIRED), "orders.order.expired"),
-        (finished(OrderStatus.REFUNDED, payment_id=uuid.uuid4()), "orders.order.refunded"),
+        (
+            finished(
+                OrderStatus.REFUNDED, payment_id=uuid.uuid4(), refund_cause="event_cancelled", refund_message="Ill."
+            ),
+            "orders.order.refunded",
+        ),
     ],
 )
 def test_outcome_events_validate_and_match_their_shared_examples(order: Order, subject: str) -> None:
@@ -117,6 +142,18 @@ def test_outcome_events_validate_and_match_their_shared_examples(order: Order, s
     shared = example(subject)
     assert set(env["data"]) == set(shared["data"]), "producer and shared example drifted"
     assert env["data"]["buyerId"] == "u-1"
+
+
+def test_refunded_says_why_and_a_free_order_has_no_payment() -> None:
+    now = datetime(2027, 1, 1, 12, 0, tzinfo=UTC)
+    lapsed = finished(OrderStatus.REFUNDED, payment_id=uuid.uuid4(), refund_cause=RefundCause.HOLD_LAPSED)
+    _, env = order_outcome(lapsed, now)
+    assert env["data"]["refund"] == {"cause": "hold_lapsed", "message": None}
+    assert validator("orders.order.refunded").is_valid(env)
+    free = finished(OrderStatus.REFUNDED, total_cents=0, refund_cause="event_cancelled", refund_message="Ill.")
+    _, env = order_outcome(free, now)
+    assert "paymentId" not in env["data"] and env["data"]["refund"] == {"cause": "event_cancelled", "message": "Ill."}
+    assert [e.message for e in validator("orders.order.refunded").iter_errors(env)] == []
 
 
 def test_an_outcome_of_places_only_validates() -> None:

@@ -25,7 +25,7 @@ from orders.inventory import HeldZone, HoldView
 from orders.models import Order, OrderStatus
 from orders.pricing import Price, price
 from orders.promotions import Discount, Terms
-from orders.service import REJECTED_SEATS, OrderPage, Placed, PlaceOrder, PlaceOrderFromHold
+from orders.service import REJECTED_SEATS, EventRefunds, OrderPage, Placed, PlaceOrder, PlaceOrderFromHold
 
 CONTRACTS = Path(__file__).resolve().parents[2] / "contracts" / "http"
 EVENT = uuid.UUID("7c9e6679-7425-40de-944b-e07fc1f90ae7")
@@ -87,6 +87,10 @@ ORDERS = [
         referral_label="Radio K",
     ),
     order(OrderStatus.PAID, payment_id=uuid.uuid4(), subtotal_cents=6500, discount_cents=0),
+    # Refunds, under way and done, with why (C25).
+    order(OrderStatus.REFUNDING, payment_id=uuid.uuid4(), refund_cause="hold_lapsed"),
+    order(OrderStatus.REFUNDED, payment_id=uuid.uuid4(), refund_cause="event_cancelled", refund_message="Ill."),
+    order(OrderStatus.REFUNDED, total_cents=0, refund_cause="event_cancelled", refund_message="Ill."),
     # With its event as it was at placement (b5a).
     order(
         OrderStatus.PAID,
@@ -138,6 +142,9 @@ class FakeService:
     async def get_for_buyer(self, order_id: uuid.UUID, buyer_id: str) -> Order:
         return self._answer().order
 
+    async def event_refunds(self, event_id: uuid.UUID) -> EventRefunds:
+        return EventRefunds(3, 1, 2)
+
     async def list_for_buyer(self, buyer_id: str, limit: int, after: tuple[datetime, uuid.UUID] | None) -> OrderPage:
         return OrderPage(items=ORDERS, after=(T0, ORDERS[-1].id))
 
@@ -179,6 +186,23 @@ async def test_errors_keep_the_contract() -> None:
             r = await c.request(method, path, json=body, headers=headers)
         assert r.status_code >= 400, r.text
         expect_contract("error", r.json())
+
+
+async def test_refund_counts_keep_the_contract_and_are_for_admins() -> None:
+    path = f"/v1/admin/events/{EVENT}/refunds"
+    async with client(FakeService(ORDERS[0])) as c:
+        r = await c.get(path, headers={"X-User-Id": "a", "X-User-Roles": "buyer,admin"})
+        assert r.status_code == 200 and r.json() == {"orders": 3, "refunded": 1, "inProgress": 2}
+        expect_contract("admin.event-refunds", r.json())
+        for url, headers, status, code in [
+            (path, {}, 401, "unauthorized"),
+            (path, {"X-User-Id": "a"}, 403, "insufficient_role"),
+            (path, {"X-User-Id": "a", "X-User-Roles": "business"}, 403, "insufficient_role"),
+            ("/v1/admin/events/x/refunds", {"X-User-Id": "a", "X-User-Roles": "admin"}, 400, "validation_failed"),
+        ]:
+            r = await c.get(url, headers=headers)
+            assert (r.status_code, r.json()["error"]["code"]) == (status, code)
+            expect_contract("error", r.json())
 
 
 async def test_quotes_keep_the_contract() -> None:

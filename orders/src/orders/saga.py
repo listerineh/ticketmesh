@@ -5,6 +5,7 @@ happens to orders nobody pays for.
     awaiting_payment --succeeded, hold lapsed-----> refunding --refunded--> refunded
     awaiting_payment --failed, hold released------> cancelled
     awaiting_payment --sweeper, hold released-----> expired --succeeded (late)--> refunding
+    paid             --event cancelled------------> refunding (refunds.py, C23)
 
 Each payment event is handled in ONE transaction that holds the order row
 lock (SELECT ... FOR UPDATE) while it calls inventory, bounded by the gRPC
@@ -16,7 +17,6 @@ Inventory is the source of truth for the seats: an order is paid only if
 ConfirmHold says the seats are ours.
 """
 
-import asyncio
 import json
 import uuid
 from collections.abc import Callable
@@ -44,7 +44,8 @@ from orders.events import (
     refund_requested,
 )
 from orders.inventory import HoldSettlement
-from orders.models import InboxMessage, Order, OrderStatus, OutboxMessage
+from orders.models import CancelledEvent, InboxMessage, Order, OrderStatus, OutboxMessage, RefundCause
+from orders.worker import PeriodicWorker
 
 log = structlog.get_logger("orders.saga")
 
@@ -67,7 +68,7 @@ class PoisonMessageError(Exception):
     pass
 
 
-def _peek_id(data: bytes) -> str:
+def peek_id(data: bytes) -> str:
     try:
         return str(json.loads(data).get("id", ""))
     except Exception:
@@ -85,9 +86,26 @@ def _traceparent() -> str | None:
 FINAL_STATUSES = {OrderStatus.PAID, OrderStatus.CANCELLED, OrderStatus.EXPIRED, OrderStatus.REFUNDED}
 
 
-def _emit_outcome(s: AsyncSession, order: Order, now: datetime) -> None:
+def emit_outcome(s: AsyncSession, order: Order, now: datetime) -> None:
     subject, envelope = order_outcome(order, now)
     s.add(OutboxMessage(id=uuid.UUID(envelope["id"]), subject=subject, payload=envelope, traceparent=_traceparent()))
+
+
+def request_refund(
+    s: AsyncSession, order: Order, payment_id: uuid.UUID, cause: RefundCause, message: str | None, now: datetime
+) -> None:
+    """Moves the order to refunding and asks payments for the money, in the caller's transaction."""
+    order.status = OrderStatus.REFUNDING
+    order.refund_cause, order.refund_message, order.refund_requested_at = cause, message, now
+    envelope = refund_requested(order, payment_id, now)
+    s.add(
+        OutboxMessage(
+            id=uuid.UUID(envelope["id"]),
+            subject=REFUND_REQUESTED_SUBJECT,
+            payload=envelope,
+            traceparent=_traceparent(),
+        )
+    )
 
 
 class PaymentSaga:
@@ -114,11 +132,11 @@ class PaymentSaga:
                 raise PoisonMessageError(f"unexpected subject {subject}")
             return await self._apply(subject, ev)
         except (ValidationError, PoisonMessageError) as e:
-            return Result(Outcome.POISON, _peek_id(data), err=e)
+            return Result(Outcome.POISON, peek_id(data), err=e)
         except Exception as e:
             # Inventory or database trouble: the transaction rolled back
             # (inbox row included), so a redelivery starts from scratch.
-            return Result(Outcome.RETRY, _peek_id(data), err=e)
+            return Result(Outcome.RETRY, peek_id(data), err=e)
 
     async def _apply(self, subject: str, ev: PaymentSucceeded | PaymentFailed | PaymentRefunded) -> Result:
         msg_id, d = str(ev.id), ev.data
@@ -144,7 +162,7 @@ class PaymentSaga:
             else:
                 changed = self._refunded(order)
             if changed and order.status in FINAL_STATUSES:
-                _emit_outcome(s, order, self._clock())
+                emit_outcome(s, order, self._clock())
             if changed:
                 log.info("order settled", order_id=str(order.id), status=order.status, payment_id=str(d.payment_id))
         return Result(Outcome.ACK, msg_id, duplicate=not changed)
@@ -157,11 +175,11 @@ class PaymentSaga:
                 if await self._inventory.confirm_hold(hold_id=order.hold_id, buyer_id=order.buyer_id):
                     order.status = OrderStatus.PAID
                 else:
-                    self._request_refund(s, order, d.payment_id)  # the hold lapsed: the seats are gone
+                    await self._seats_gone(s, order, d.payment_id)
                 return True
             case OrderStatus.EXPIRED:
                 order.payment_id = d.payment_id
-                self._request_refund(s, order, d.payment_id)  # paid too late
+                await self._seats_gone(s, order, d.payment_id)  # paid too late
                 return True
             case OrderStatus.PAID | OrderStatus.REFUNDING | OrderStatus.REFUNDED if order.payment_id == d.payment_id:
                 return False  # another event for a payment we already applied
@@ -195,26 +213,23 @@ class PaymentSaga:
             case _:
                 raise PoisonMessageError(f"refund reported for a {order.status} order")
 
-    def _request_refund(self, s: AsyncSession, order: Order, payment_id: uuid.UUID) -> None:
-        order.status = OrderStatus.REFUNDING
-        envelope = refund_requested(order, payment_id, self._clock())
-        s.add(
-            OutboxMessage(
-                id=uuid.UUID(envelope["id"]),
-                subject=REFUND_REQUESTED_SUBJECT,
-                payload=envelope,
-                traceparent=_traceparent(),
-            )
-        )
+    async def _seats_gone(self, s: AsyncSession, order: Order, payment_id: uuid.UUID) -> None:
+        """Paid for seats that are no longer held: the hold lapsed, or the
+        event's cancel released it, which the buyer should read as such."""
+        cancelled = await s.get(CancelledEvent, order.event_id)
+        cause = RefundCause.EVENT_CANCELLED if cancelled else RefundCause.HOLD_LAPSED
+        request_refund(s, order, payment_id, cause, cancelled.reason if cancelled else None, self._clock())
 
 
-class ExpirySweeper:
+class ExpirySweeper(PeriodicWorker):
     """Expires orders whose hold lapsed without a payment report, and gives
     their seats back. One order per transaction, taken with SKIP LOCKED: a
     payment being applied holds that row's lock, so the sweeper skips it.
 
     Releasing is a courtesy: inventory's own sweeper frees lapsed holds
     anyway. What matters is that the order stops waiting."""
+
+    name = "expiry"
 
     def __init__(
         self,
@@ -226,14 +241,11 @@ class ExpirySweeper:
         batch_size: int = 50,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
+        super().__init__(interval_s=interval_s, batch_size=batch_size)
         self._sessions = sessions
         self._inventory = inventory
-        self._interval = interval_s
         self._grace = timedelta(seconds=grace_s)
-        self._batch = batch_size
         self._clock = clock
-        self._stopping = asyncio.Event()
-        self.running = False
 
     async def run_once(self) -> int:
         expired = 0
@@ -256,34 +268,7 @@ class ExpirySweeper:
                 assert order.hold_id
                 await self._inventory.release_hold(hold_id=order.hold_id, buyer_id=order.buyer_id)
                 order.status = OrderStatus.EXPIRED
-                _emit_outcome(s, order, self._clock())
+                emit_outcome(s, order, self._clock())
             log.info("order expired", order_id=str(order.id))
             expired += 1
         return expired
-
-    async def run(self) -> None:
-        self.running = True
-        backoff = 0.0
-        try:
-            while not self._stopping.is_set():
-                try:
-                    n = await self.run_once()
-                    backoff = 0.0
-                    if n < self._batch:
-                        await self._sleep(self._interval)
-                except Exception:
-                    # That order's transaction rolled back: it is retried next pass.
-                    backoff = min(backoff * 2 or 0.5, 10.0)
-                    log.exception("expiry sweep failed", backoff_s=backoff)
-                    await self._sleep(backoff)
-        finally:
-            self.running = False
-
-    async def _sleep(self, seconds: float) -> None:
-        try:
-            await asyncio.wait_for(self._stopping.wait(), timeout=seconds)
-        except TimeoutError:
-            pass
-
-    def stop(self) -> None:
-        self._stopping.set()

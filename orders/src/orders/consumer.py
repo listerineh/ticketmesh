@@ -1,5 +1,7 @@
-"""JetStream consumer for the payment saga: every payments.payment.* event,
-on one durable pull consumer (orders-payments) on the PAYMENTS stream.
+"""JetStream consumers: every payments.payment.* event for the payment saga
+(durable orders-payments), and catalog.event.cancelled for the refunds of a
+cancelled event (durable orders-catalog, C23). Each waits for its own stream,
+so a catalog that has not started never holds payments back.
 
 Same policy as every ticketmesh consumer: explicit acks, MaxDeliver 5 with
 backoff between attempts, and anything that cannot succeed goes to the DLQ
@@ -15,15 +17,15 @@ import structlog
 from opentelemetry import metrics, propagate, trace
 from opentelemetry.trace import SpanKind, StatusCode
 
+from orders.events import EVENT_CANCELLED_SUBJECT
 from orders.saga import Outcome, Result
 
 log = structlog.get_logger("orders.consumer")
 tracer = trace.get_tracer("orders-consumer")
 messages = metrics.get_meter("orders-consumer").create_counter(
-    "orders.messages", description="payments messages handled, by outcome"
+    "orders.messages", description="messages handled, by outcome"
 )
 
-PAYMENTS_STREAM = "PAYMENTS"
 DLQ_STREAM = "DLQ"
 MAX_DELIVER = 5
 # Delay before redelivery after the n-th failed attempt (seconds).
@@ -34,9 +36,13 @@ BACKOFF = [1.0, 5.0, 15.0, 30.0]
 class Subscription:
     durable: str
     subject: str
+    stream: str
 
 
-SUBSCRIPTIONS = [Subscription("orders-payments", "payments.payment.>")]
+SUBSCRIPTIONS = [
+    Subscription("orders-payments", "payments.payment.>", "PAYMENTS"),
+    Subscription("orders-catalog", EVENT_CANCELLED_SUBJECT, "CATALOG"),
+]
 
 
 class MessageProcessor(Protocol):
@@ -59,6 +65,18 @@ def lower_keys(headers: Mapping[str, str] | None) -> dict[str, str]:
     return {k.lower(): v for k, v in (headers or {}).items()}
 
 
+class Processors:
+    """One processor per subject; the payment saga takes the rest (and refuses what it does not know)."""
+
+    def __init__(self, saga: MessageProcessor, cancellations: MessageProcessor) -> None:
+        self._saga = saga
+        self._cancellations = cancellations
+
+    async def process(self, subject: str, data: bytes, *, attempt: int = 1) -> Result:
+        chosen = self._cancellations if subject == EVENT_CANCELLED_SUBJECT else self._saga
+        return await chosen.process(subject, data, attempt=attempt)
+
+
 class Runner:
     def __init__(self, js: Any, processor: MessageProcessor, *, fetch_timeout_s: float = 1.0) -> None:
         self._js = js
@@ -67,7 +85,7 @@ class Runner:
         self._stopping = asyncio.Event()
         self.running = False
 
-    async def ensure_streams(self) -> None:
+    async def _ensure_dlq(self) -> None:
         from nats.js.api import StorageType, StreamConfig
         from nats.js.errors import NotFoundError
 
@@ -77,49 +95,55 @@ class Runner:
             await self._js.update_stream(dlq)
         except NotFoundError:
             await self._js.add_stream(dlq)
-        # payments creates PAYMENTS; wait for it instead of racing it.
+
+    async def _wait_for(self, stream: str) -> bool:
+        """Its producer creates it; wait instead of racing it. False when stopped meanwhile."""
+        from nats.js.errors import NotFoundError
+
         while not self._stopping.is_set():
             try:
-                await self._js.stream_info(PAYMENTS_STREAM)
-                return
+                await self._js.stream_info(stream)
+                return True
             except NotFoundError:
-                log.warning("waiting for stream", stream=PAYMENTS_STREAM)
+                log.warning("waiting for stream", stream=stream)
                 await self._sleep(2)
+        return False
 
     async def run(self) -> None:
-        """Readiness counts the consumer as running from here on, including
-        while it waits for the peer's stream: a service must not be unready
+        """Readiness counts the consumers as running from here on, including
+        while they wait for a peer's stream: a service must not be unready
         just because another one has not started yet (start order is free).
-        It stops counting only when this task ends."""
-        from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
-
+        It stops counting when either ends."""
         self.running = True
-        subs = []
         try:
-            await self.ensure_streams()
-            if self._stopping.is_set():
-                return  # stopped while waiting: the peer's stream may not exist
-            for sub in SUBSCRIPTIONS:
-                config = ConsumerConfig(
-                    durable_name=sub.durable,
-                    filter_subject=sub.subject,
-                    ack_policy=AckPolicy.EXPLICIT,
-                    deliver_policy=DeliverPolicy.ALL,
-                    ack_wait=30,
-                    max_deliver=MAX_DELIVER,
-                    max_ack_pending=64,
-                )
-                psub = await self._js.pull_subscribe(
-                    sub.subject, durable=sub.durable, stream=PAYMENTS_STREAM, config=config
-                )
-                subs.append((sub, psub))
-            log.info("consuming", stream=PAYMENTS_STREAM, durables=[s.durable for s in SUBSCRIPTIONS])
-            await asyncio.gather(*(self._loop(sub, psub) for sub, psub in subs))
+            await self._ensure_dlq()
+            async with asyncio.TaskGroup() as tasks:
+                for sub in SUBSCRIPTIONS:
+                    tasks.create_task(self._consume(sub), name=sub.durable)
         finally:
             self.running = False
-            for _, psub in subs:
-                await psub.unsubscribe()
             log.info("consumer stopped")
+
+    async def _consume(self, sub: Subscription) -> None:
+        from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
+
+        if not await self._wait_for(sub.stream):
+            return
+        config = ConsumerConfig(
+            durable_name=sub.durable,
+            filter_subject=sub.subject,
+            ack_policy=AckPolicy.EXPLICIT,
+            deliver_policy=DeliverPolicy.ALL,
+            ack_wait=30,
+            max_deliver=MAX_DELIVER,
+            max_ack_pending=64,
+        )
+        psub = await self._js.pull_subscribe(sub.subject, durable=sub.durable, stream=sub.stream, config=config)
+        log.info("consuming", stream=sub.stream, durable=sub.durable)
+        try:
+            await self._loop(sub, psub)
+        finally:
+            await psub.unsubscribe()
 
     async def _loop(self, sub: Subscription, psub: Any) -> None:
         from nats.errors import TimeoutError as FetchTimeout

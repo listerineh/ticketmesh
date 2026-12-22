@@ -4,8 +4,8 @@ Shutdown order on SIGTERM, same as every ticketmesh service:
   1. readiness fails, so the load balancer stops sending traffic;
   2. keep serving for drain_delay_s;
   3. stop accepting, let in-flight requests finish (uvicorn);
-  4. stop the payments consumer (it finishes the batch in hand), the expiry
-     sweeper and the outbox relay; close NATS, gRPC, the database, telemetry.
+  4. stop the consumers (they finish the batch in hand), the expiry sweeper,
+     the refund worker and the outbox relay; close NATS, gRPC, the database, telemetry.
 """
 
 import asyncio
@@ -28,12 +28,14 @@ from orders import db, pubsub
 from orders.api import install_error_handlers, router
 from orders.catalog import HttpCatalog
 from orders.config import Settings, settings
-from orders.consumer import Runner
+from orders.consumer import Processors, Runner
 from orders.deadline import DeadlineMiddleware
+from orders.events import EVENT_CANCELLED_SUBJECT
 from orders.inventory import GrpcInventory, open_channel
 from orders.outbox import JetStreamPublisher, Relay, ensure_stream
 from orders.promotions import HttpPromotions
-from orders.saga import ExpirySweeper, PaymentSaga
+from orders.refunds import EventCancellations, RefundWorker
+from orders.saga import ExpirySweeper, Outcome, PaymentSaga
 from orders.service import OrderService
 from orders.telemetry import setup_logging, setup_tracing
 from orders.tokens import ServiceTokenProvider
@@ -60,7 +62,8 @@ class State:
     relay: Relay | None = None
     runner: Runner | None = None
     sweeper: ExpirySweeper | None = None
-    saga: PaymentSaga | None = None
+    refunds: RefundWorker | None = None
+    processors: Processors | None = None
     nc: Any = None
 
 
@@ -82,7 +85,11 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
         st.service = OrderService(sessions, inventory, promotions=promotions, catalog=catalog)
 
         # The payment saga: payments.payment.* -> paid / cancelled / refunding / refunded.
-        st.saga = PaymentSaga(sessions, inventory)
+        # catalog.event.cancelled -> every paid order of the event refunded (C23).
+        st.refunds = RefundWorker(sessions, interval_s=cfg.sweep_interval_s)
+        st.processors = Processors(
+            PaymentSaga(sessions, inventory), EventCancellations(sessions, on_cancelled=st.refunds.wake)
+        )
         st.sweeper = ExpirySweeper(sessions, inventory, interval_s=cfg.sweep_interval_s, grace_s=cfg.expiry_grace_s)
         if cfg.bus == "pubsub":
             # Scale to zero: no connection, no loops. Pub/Sub pushes, the
@@ -96,9 +103,10 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
             await ensure_stream(js)
             st.relay = Relay(sessions, JetStreamPublisher(js), idle_s=cfg.relay_interval_s)
             st.tasks.append(asyncio.create_task(st.relay.run(), name="outbox-relay"))
-            st.runner = Runner(js, st.saga)
-            st.tasks.append(asyncio.create_task(st.runner.run(), name="payments-consumer"))
+            st.runner = Runner(js, st.processors)
+            st.tasks.append(asyncio.create_task(st.runner.run(), name="consumers"))
             st.tasks.append(asyncio.create_task(st.sweeper.run(), name="expiry-sweeper"))
+            st.tasks.append(asyncio.create_task(st.refunds.run(), name="refund-worker"))
         log.info("started", inventory=cfg.inventory_grpc_target)
         try:
             yield
@@ -107,6 +115,7 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
             if st.runner is not None:
                 st.runner.stop()
             st.sweeper.stop()
+            st.refunds.stop()
             st.relay.stop()
             await asyncio.gather(*st.tasks, return_exceptions=True)
             if st.nc is not None:
@@ -131,14 +140,22 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
     app.include_router(router(service, after_write=drain_outbox if cfg.bus == "pubsub" else None))
     if cfg.bus == "pubsub":
 
+        async def request_refunds() -> int:
+            assert st.refunds is not None
+            return await pubsub.drain(st.refunds.run_once)
+
         async def process(subject: str, data: bytes, *, attempt: int = 1) -> Any:
-            assert st.saga is not None
-            return await st.saga.process(subject, data, attempt=attempt)
+            assert st.processors is not None
+            res = await st.processors.process(subject, data, attempt=attempt)
+            if subject == EVENT_CANCELLED_SUBJECT and res.outcome == Outcome.ACK:
+                await request_refunds()  # no worker loop here; what is left waits for the tick
+            return res
 
         async def tick() -> dict[str, int]:
             assert st.sweeper is not None
             expired = await st.sweeper.run_once()
-            return {"expired": expired, "published": await drain_outbox()}
+            refunds = await request_refunds()
+            return {"expired": expired, "refunds": refunds, "published": await drain_outbox()}
 
         app.include_router(pubsub.router(process, tick=tick, after_ack=drain_outbox))
 
@@ -163,9 +180,11 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
             if st.relay is None or not st.relay.running:
                 problems.append("outbox relay")
             if st.runner is None or not st.runner.running:
-                problems.append("payments consumer")
+                problems.append("consumers")
             if st.sweeper is None or not st.sweeper.running:
                 problems.append("expiry sweeper")
+            if st.refunds is None or not st.refunds.running:
+                problems.append("refund worker")
         if problems:
             return JSONResponse({"status": "unavailable", "errors": problems}, status_code=503)
         return JSONResponse({"status": "ok"})

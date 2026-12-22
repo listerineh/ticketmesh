@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/http/admin.event-refunds.v1.schema.json",
+  "title": "admin.event-refunds v1",
+  "description": "An event's paid orders and their refunds, answered by orders. `orders` counts the paid ones, those already refunded because of the cancellation included; `refunded` the finished ones; `inProgress` those asked for and not finished. Before a cancel it is how many would be refunded, with both others 0. A cancellation is done when `refunded` reaches `orders`: right after it, orders may not have asked for every refund yet. Orders does not know the catalog, so an unknown id is all zeros. Admins only (403 `insufficient_role`). Contract: C23. Sent by ticketmesh: GET /v1/admin/events/{id}/refunds → 200. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "type": "object",
+  "properties": {
+    "orders": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "refunded": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "inProgress": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    }
+  },
+  "required": [
+    "orders",
+    "refunded",
+    "inProgress"
+  ]
+}

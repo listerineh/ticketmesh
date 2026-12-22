@@ -50,8 +50,7 @@
         "eventId",
         "seatIds",
         "totalCents",
-        "currency",
-        "paymentId"
+        "currency"
       ],
       "properties": {
         "orderId": {
@@ -104,11 +103,12 @@
         },
         "paymentId": {
           "type": "string",
-          "format": "uuid"
+          "format": "uuid",
+          "description": "Optional since phase 13 (task c4): absent on a free order (total 0), which had no payment."
         },
         "refund": {
           "type": "object",
-          "description": "Optional, added backward-compatibly (phase 13, C25): why the money came back. Sent by orders from task c4.",
+          "description": "Optional, added backward-compatibly (phase 13, C25): why the money came back. Orders always sends it since task c4.",
           "additionalProperties": false,
           "required": ["cause", "message"],
           "properties": {

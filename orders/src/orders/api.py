@@ -133,6 +133,8 @@ def order_json(order: Order) -> dict[str, Any]:
     # The event as it was at placement (b5a); null when catalog did not answer,
     # and on orders placed before b5a.
     out["event"] = order.event
+    # Why the money goes back, or went (C25); null on every other order.
+    out["refund"] = {"cause": order.refund_cause, "message": order.refund_message} if order.refund_cause else None
     return out
 
 
@@ -144,6 +146,17 @@ def caller(x_user_id: Annotated[str | None, Header()] = None) -> str:
 
 
 class _Unauthorized(Exception):
+    pass
+
+
+def admin(user: Annotated[str, Depends(caller)], x_user_roles: Annotated[str | None, Header()] = None) -> str:
+    """The sidecar's policy already refuses the rest; this is defence in depth, as in catalog."""
+    if "admin" not in (x_user_roles or "").split(","):
+        raise _NotAdmin
+    return user
+
+
+class _NotAdmin(Exception):
     pass
 
 
@@ -269,6 +282,12 @@ def router(
             return error(request, 404, "not_found", "order not found")
         return JSONResponse(order_json(order))
 
+    @r.get("/v1/admin/events/{event_id}/refunds")
+    async def refunds(event_id: uuid.UUID, _: Annotated[str, Depends(admin)]) -> Response:
+        """How many paid orders the event has, and how many its cancel has refunded (C23)."""
+        n = await get_service().event_refunds(event_id)
+        return JSONResponse({"orders": n.orders, "refunded": n.refunded, "inProgress": n.in_progress})
+
     return r
 
 
@@ -286,6 +305,10 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(_Unauthorized)
     async def _unauth(request: Request, exc: _Unauthorized) -> JSONResponse:
         return error(request, 401, "unauthorized", "missing caller identity")
+
+    @app.exception_handler(_NotAdmin)
+    async def _forbidden(request: Request, exc: _NotAdmin) -> JSONResponse:
+        return error(request, 403, "insufficient_role", "admin only")
 
     @app.exception_handler(404)
     async def _not_found(request: Request, exc: Exception) -> JSONResponse:
