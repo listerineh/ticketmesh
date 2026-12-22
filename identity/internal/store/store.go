@@ -197,8 +197,9 @@ type Business struct {
 }
 
 // CreateBusiness creates a business and its first member, an account with the
-// business role, in one transaction. ErrEmailTaken leaves nothing behind.
-func (s *Store) CreateBusiness(ctx context.Context, name, email, hash string) (Business, error) {
+// business role, and the audit row that says who made it, in one transaction.
+// ErrEmailTaken leaves nothing behind.
+func (s *Store) CreateBusiness(ctx context.Context, by Actor, name, email, hash string) (Business, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Business{}, err
@@ -221,7 +222,52 @@ func (s *Store) CreateBusiness(ctx context.Context, name, email, hash string) (B
 	if _, err := tx.Exec(ctx, `INSERT INTO business_members (user_id, business_id) VALUES ($1, $2)`, b.MemberID, b.ID); err != nil {
 		return Business{}, err
 	}
+	if _, err := tx.Exec(ctx, `INSERT INTO business_audit (actor_id, actor_email, business_id, business_name) VALUES ($1, $2, $3, $4)`,
+		by.ID, by.Email, b.ID, name); err != nil {
+		return Business{}, err
+	}
 	return b, tx.Commit(ctx)
+}
+
+// Actor is the admin who acted.
+type Actor struct{ ID, Email string }
+
+// BusinessCreated is a row of the audit log: who created a business, when, and
+// its name as it was (C24).
+type BusinessCreated struct {
+	ID           string
+	At           time.Time
+	Actor        Actor
+	BusinessID   string
+	BusinessName string
+}
+
+// BusinessAudit returns up to limit rows after the cursor, the newest first
+// (ties by id), and whether more follow.
+func (s *Store) BusinessAudit(ctx context.Context, limit int, after *BusinessCursor) ([]BusinessCreated, bool, error) {
+	var at *time.Time
+	var id *string
+	if after != nil {
+		at, id = &after.CreatedAt, &after.ID
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id::text, at, actor_id, actor_email, business_id::text, business_name
+		FROM business_audit
+		WHERE $1::timestamptz IS NULL OR (at, id) < ($1, $2::uuid)
+		ORDER BY at DESC, id DESC
+		LIMIT $3`, at, id, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (BusinessCreated, error) {
+		var c BusinessCreated
+		err := row.Scan(&c.ID, &c.At, &c.Actor.ID, &c.Actor.Email, &c.BusinessID, &c.BusinessName)
+		return c, err
+	})
+	if len(out) > limit {
+		return out[:limit], true, err
+	}
+	return out, false, err
 }
 
 // BusinessSummary is a business as the admin's list shows it (C20): its first
@@ -234,8 +280,8 @@ type BusinessSummary struct {
 	CreatedAt   time.Time
 }
 
-// BusinessCursor is where a page of businesses ends: the last one's
-// (created_at, id).
+// BusinessCursor is where a page of businesses, or of their audit log, ends:
+// the last one's time and id.
 type BusinessCursor struct {
 	CreatedAt time.Time
 	ID        string

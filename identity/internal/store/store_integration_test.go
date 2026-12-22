@@ -16,6 +16,8 @@ import (
 
 // Runs against a real Postgres. CI sets IDENTITY_TEST_DATABASE_URL and fails
 // the job if these tests skip.
+var testAdmin = Actor{ID: "admin-1", Email: "admin@biz.test"}
+
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	url := os.Getenv("IDENTITY_TEST_DATABASE_URL")
@@ -28,7 +30,7 @@ func testPool(t *testing.T) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS refresh_tokens, refresh_families, business_members, businesses, users, clients, schema_migrations`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS business_audit, refresh_tokens, refresh_families, business_members, businesses, users, clients, schema_migrations`); err != nil {
 		t.Fatal(err)
 	}
 	return pool
@@ -175,7 +177,7 @@ func TestCreateBusinessWithItsMember(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New(pool)
-	b, err := s.CreateBusiness(ctx, "Sample productions", "owner@biz.test", "h1")
+	b, err := s.CreateBusiness(ctx, testAdmin, "Sample productions", "owner@biz.test", "h1")
 	if err != nil || b.ID == "" || b.MemberID == "" {
 		t.Fatalf("create: %+v %v", b, err)
 	}
@@ -191,12 +193,53 @@ func TestCreateBusinessWithItsMember(t *testing.T) {
 	}
 
 	// A taken email creates nothing: no business without its member.
-	if _, err := s.CreateBusiness(ctx, "Again", "Owner@biz.test", "h2"); !errors.Is(err, ErrEmailTaken) {
+	if _, err := s.CreateBusiness(ctx, testAdmin, "Again", "Owner@biz.test", "h2"); !errors.Is(err, ErrEmailTaken) {
 		t.Fatalf("taken email: %v", err)
 	}
 	var n int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM businesses`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("businesses after a taken email: %d %v", n, err)
+	}
+	rows, more, err := s.BusinessAudit(ctx, 10, nil)
+	if err != nil || more || len(rows) != 1 {
+		t.Fatalf("audit after a taken email: %+v %v %v", rows, more, err)
+	}
+	if r := rows[0]; r.ID == "" || r.At.IsZero() || r.Actor != testAdmin || r.BusinessID != b.ID || r.BusinessName != "Sample productions" {
+		t.Fatalf("audit row: %+v", r)
+	}
+}
+
+func TestBusinessAuditPagesNewestFirst(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	if _, err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	s := New(pool)
+	for i := range 5 {
+		if _, err := s.CreateBusiness(ctx, testAdmin, fmt.Sprintf("Biz %d", i), fmt.Sprintf("a%d@biz.test", i), "h"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Two rows of the same instant: the id breaks the tie.
+	if _, err := pool.Exec(ctx, `UPDATE business_audit SET at = '2026-12-01T12:00:00Z' WHERE business_name IN ('Biz 1', 'Biz 2')`); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	var after *BusinessCursor
+	for more := true; more; {
+		var rows []BusinessCreated
+		var err error
+		if rows, more, err = s.BusinessAudit(ctx, 2, after); err != nil || len(rows) == 0 {
+			t.Fatalf("page after %v: %v %v", after, rows, err)
+		}
+		for _, r := range rows {
+			names = append(names, r.BusinessName)
+			after = &BusinessCursor{CreatedAt: r.At, ID: r.ID}
+		}
+	}
+	if len(names) != 5 || fmt.Sprint(names[:3]) != "[Biz 4 Biz 3 Biz 0]" || names[3] == names[4] {
+		t.Fatalf("pages: %v", names)
 	}
 }
 
@@ -209,7 +252,7 @@ func TestListBusinessesNewestFirstWithTheirFirstMember(t *testing.T) {
 	s := New(pool)
 	var made []Business
 	for i := 0; i < 5; i++ {
-		b, err := s.CreateBusiness(ctx, fmt.Sprintf("Biz %d", i), fmt.Sprintf("m%d@biz.test", i), "h")
+		b, err := s.CreateBusiness(ctx, testAdmin, fmt.Sprintf("Biz %d", i), fmt.Sprintf("m%d@biz.test", i), "h")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -367,7 +410,7 @@ func TestByID(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New(pool)
-	b, err := s.CreateBusiness(ctx, "Biz", "m@biz.test", "h")
+	b, err := s.CreateBusiness(ctx, testAdmin, "Biz", "m@biz.test", "h")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -419,11 +462,11 @@ func TestBusinessesByIDsInTheOrderAsked(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New(pool)
-	a, err := s.CreateBusiness(ctx, "By id A", "byid-a-"+fmt.Sprint(time.Now().UnixNano())+"@biz.test", "h")
+	a, err := s.CreateBusiness(ctx, testAdmin, "By id A", "byid-a-"+fmt.Sprint(time.Now().UnixNano())+"@biz.test", "h")
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := s.CreateBusiness(ctx, "By id B", "byid-b-"+fmt.Sprint(time.Now().UnixNano())+"@biz.test", "h")
+	b, err := s.CreateBusiness(ctx, testAdmin, "By id B", "byid-b-"+fmt.Sprint(time.Now().UnixNano())+"@biz.test", "h")
 	if err != nil {
 		t.Fatal(err)
 	}

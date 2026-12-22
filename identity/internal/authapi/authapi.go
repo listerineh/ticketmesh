@@ -28,7 +28,8 @@ type Users interface {
 	Create(ctx context.Context, email, hash string, roles []string) (string, error)
 	ByEmail(ctx context.Context, email string) (store.User, error)
 	ClientByID(ctx context.Context, id string) (store.Client, error)
-	CreateBusiness(ctx context.Context, name, email, hash string) (store.Business, error)
+	CreateBusiness(ctx context.Context, by store.Actor, name, email, hash string) (store.Business, error)
+	BusinessAudit(ctx context.Context, limit int, after *store.BusinessCursor) ([]store.BusinessCreated, bool, error)
 	ListBusinesses(ctx context.Context, limit int, after *store.BusinessCursor) ([]store.BusinessSummary, bool, error)
 	BusinessesByIDs(ctx context.Context, ids []string) ([]store.BusinessSummary, error)
 	ByID(ctx context.Context, id string) (store.User, error)
@@ -83,6 +84,7 @@ func New(users Users, keys Keys, cfg Config) http.Handler {
 	mux.HandleFunc("POST /v1/auth/refresh", a.refresh)
 	mux.HandleFunc("POST /v1/admin/businesses", a.createBusiness)
 	mux.HandleFunc("GET /v1/admin/businesses", a.listBusinesses)
+	mux.HandleFunc("GET /v1/admin/audit/businesses", a.auditBusinesses)
 	mux.HandleFunc("GET /.well-known/jwks.json", a.jwks)
 	mux.HandleFunc("GET /.well-known/openid-configuration", a.discovery)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -347,6 +349,10 @@ func (a *api) createBusiness(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, http.StatusForbidden, "insufficient_role", "admin only")
 		return
 	}
+	if claims.Email == "" {
+		httpx.WriteError(w, r, http.StatusForbidden, "insufficient_role", "the audit log names the admin by email; the token has none")
+		return
+	}
 	var in businessInput
 	if err := httpx.DecodeJSON(w, r, maxBody, &in); err != nil {
 		httpx.WriteError(w, r, http.StatusBadRequest, "bad_request", err.Error())
@@ -366,7 +372,7 @@ func (a *api) createBusiness(w http.ResponseWriter, r *http.Request) {
 		a.internal(w, r, err)
 		return
 	}
-	b, err := a.users.CreateBusiness(r.Context(), in.Name, in.Member.Email, hash)
+	b, err := a.users.CreateBusiness(r.Context(), store.Actor{ID: claims.Subject, Email: claims.Email}, in.Name, in.Member.Email, hash)
 	if errors.Is(err, store.ErrEmailTaken) {
 		httpx.WriteError(w, r, http.StatusConflict, "email_taken", "email already registered")
 		return
@@ -431,15 +437,84 @@ func allUUIDs(ids []string) bool {
 	return true
 }
 
-// businessPage reads C20's paged form: limit and cursor.
+// businessPage reads C20's paged form.
 func (a *api) businessPage(w http.ResponseWriter, r *http.Request) ([]store.BusinessSummary, bool, bool) {
+	limit, after, ok := pageParams(w, r, 20)
+	if !ok {
+		return nil, false, false
+	}
+	items, more, err := a.users.ListBusinesses(r.Context(), limit, after)
+	if err != nil {
+		a.internal(w, r, err)
+		return nil, false, false
+	}
+	return items, more, true
+}
+
+// auditBusinesses is C24 for auth: the businesses admins created, the newest
+// first, a page at a time. Admins only.
+func (a *api) auditBusinesses(w http.ResponseWriter, r *http.Request) {
+	claims, ok := a.bearer(w, r)
+	if !ok {
+		return
+	}
+	if !claims.HasRole("admin") {
+		httpx.WriteError(w, r, http.StatusForbidden, "insufficient_role", "admin only")
+		return
+	}
+	limit, after, ok := pageParams(w, r, 50)
+	if !ok {
+		return
+	}
+	rows, more, err := a.users.BusinessAudit(r.Context(), limit, after)
+	if err != nil {
+		a.internal(w, r, err)
+		return
+	}
+	type actor struct {
+		ID    string `json:"id"`
+		Email string `json:"email"`
+	}
+	type target struct {
+		Kind string `json:"kind"`
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	type row struct {
+		ID     string `json:"id"`
+		At     string `json:"at"`
+		Actor  actor  `json:"actor"`
+		Action string `json:"action"`
+		Target target `json:"target"`
+	}
+	page := struct {
+		Items      []row   `json:"items"`
+		NextCursor *string `json:"nextCursor"`
+	}{Items: make([]row, 0, len(rows))}
+	for _, c := range rows {
+		page.Items = append(page.Items, row{
+			ID: c.ID, At: c.At.UTC().Format(time.RFC3339Nano), Actor: actor(c.Actor),
+			Action: "business.created", Target: target{Kind: "business", ID: c.BusinessID, Name: c.BusinessName},
+		})
+	}
+	if more {
+		last := rows[len(rows)-1]
+		next := businessCursorOf(last.At, last.ID)
+		page.NextCursor = &next
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	httpx.WriteJSON(w, http.StatusOK, page)
+}
+
+// pageParams reads limit (1 to 100) and cursor; on a bad one it has already
+// answered 400.
+func pageParams(w http.ResponseWriter, r *http.Request, limit int) (int, *store.BusinessCursor, bool) {
 	q := r.URL.Query()
-	limit := 20
 	if v := q.Get("limit"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 || n > 100 {
 			httpx.WriteError(w, r, http.StatusBadRequest, "validation_failed", "limit: 1 to 100")
-			return nil, false, false
+			return 0, nil, false
 		}
 		limit = n
 	}
@@ -448,16 +523,11 @@ func (a *api) businessPage(w http.ResponseWriter, r *http.Request) ([]store.Busi
 		c, ok := readBusinessCursor(v)
 		if !ok {
 			httpx.WriteError(w, r, http.StatusBadRequest, "invalid_cursor", "this cursor is not one of ours")
-			return nil, false, false
+			return 0, nil, false
 		}
 		after = &c
 	}
-	items, more, err := a.users.ListBusinesses(r.Context(), limit, after)
-	if err != nil {
-		a.internal(w, r, err)
-		return nil, false, false
-	}
-	return items, more, true
+	return limit, after, true
 }
 
 func writeBusinessPage(w http.ResponseWriter, items []store.BusinessSummary, more bool) {
@@ -482,15 +552,16 @@ func writeBusinessPage(w http.ResponseWriter, items []store.BusinessSummary, mor
 		})
 	}
 	if more {
-		next := businessCursorOf(items[len(items)-1])
+		last := items[len(items)-1]
+		next := businessCursorOf(last.CreatedAt, last.ID)
 		page.NextCursor = &next
 	}
 	httpx.WriteJSON(w, http.StatusOK, page)
 }
 
-// The cursor is opaque to clients: base64url of [createdAt, id], as the mock's.
-func businessCursorOf(b store.BusinessSummary) string {
-	raw, _ := json.Marshal([2]string{b.CreatedAt.UTC().Format(time.RFC3339Nano), b.ID})
+// The cursor is opaque to clients: base64url of [time, id], as the mock's.
+func businessCursorOf(at time.Time, id string) string {
+	raw, _ := json.Marshal([2]string{at.UTC().Format(time.RFC3339Nano), id})
 	return base64.RawURLEncoding.EncodeToString(raw)
 }
 

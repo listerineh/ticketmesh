@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +31,7 @@ type memUsers struct {
 	families map[string]bool        // revoked
 	// businesses in the order they were made, each a second after the last.
 	businesses []store.BusinessSummary
+	audit      []store.BusinessCreated // the newest first
 }
 
 type memRefresh struct {
@@ -110,7 +113,7 @@ func (m *memUsers) ByEmail(_ context.Context, email string) (store.User, error) 
 	return u, nil
 }
 
-func (m *memUsers) CreateBusiness(_ context.Context, name, email, hash string) (store.Business, error) {
+func (m *memUsers) CreateBusiness(_ context.Context, by store.Actor, name, email, hash string) (store.Business, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	key := strings.ToLower(email)
@@ -124,7 +127,27 @@ func (m *memUsers) CreateBusiness(_ context.Context, name, email, hash string) (
 		ID: b.ID, Name: name, MemberID: b.MemberID, MemberEmail: email,
 		CreatedAt: now.Add(time.Duration(n) * time.Second),
 	})
+	m.audit = append([]store.BusinessCreated{{
+		ID: fmt.Sprintf("a0000000-0000-4000-8000-%012d", n), At: now.Add(time.Duration(n) * time.Second), Actor: by, BusinessID: b.ID, BusinessName: name,
+	}}, m.audit...)
 	return b, nil
+}
+
+func (m *memUsers) BusinessAudit(_ context.Context, limit int, after *store.BusinessCursor) ([]store.BusinessCreated, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rows := m.audit
+	if after != nil {
+		i := slices.IndexFunc(rows, func(r store.BusinessCreated) bool { return r.ID == after.ID && r.At.Equal(after.CreatedAt) })
+		if i < 0 {
+			return nil, false, errors.New("the cursor names no row")
+		}
+		rows = rows[i+1:]
+	}
+	if len(rows) > limit {
+		return rows[:limit], true, nil
+	}
+	return rows, false, nil
 }
 
 func (m *memUsers) ListBusinesses(_ context.Context, limit int, after *store.BusinessCursor) ([]store.BusinessSummary, bool, error) {
@@ -807,5 +830,64 @@ func TestConcurrentRefreshesShareOneSuccessor(t *testing.T) {
 	}
 	if len(users.refresh) != 2 {
 		t.Fatalf("family has %d tokens, want the spent one and one successor", len(users.refresh))
+	}
+}
+
+func TestTheAuditLogSaysWhoCreatedEachBusiness(t *testing.T) {
+	h, users, _ := setup(t)
+	seedUser(t, users, "admin@example.com", []string{"admin"})
+	seedUser(t, users, "buyer@example.com", []string{"buyer"})
+	admin, buyer := login(t, h, "admin@example.com"), login(t, h, "buyer@example.com")
+	const path = "/v1/admin/audit/businesses"
+	if rec := callAs(t, h, admin, http.MethodGet, path, nil); strings.TrimSpace(rec.Body.String()) != `{"items":[],"nextCursor":null}` {
+		t.Fatalf("empty: %d %s", rec.Code, rec.Body)
+	}
+	for i := 1; i <= 3; i++ {
+		body := map[string]any{"name": fmt.Sprintf("Biz %d", i), "member": map[string]string{"email": fmt.Sprintf("m%d@biz.test", i), "password": "a-long-password-1"}}
+		if rec := callAs(t, h, admin, http.MethodPost, "/v1/admin/businesses", body); rec.Code != http.StatusCreated {
+			t.Fatalf("create %d: %d %s", i, rec.Code, rec.Body)
+		}
+	}
+	type page struct {
+		Items []struct {
+			ID, At, Action string
+			Actor          struct{ ID, Email string }
+			Target         struct{ Kind, ID, Name string }
+		}
+		NextCursor *string
+	}
+	read := func(query string) (p page) {
+		t.Helper()
+		rec := callAs(t, h, admin, http.MethodGet, path+query, nil)
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &p) != nil || rec.Header().Get("Cache-Control") != "private, no-store" {
+			t.Fatalf("%s: %d %s", query, rec.Code, rec.Body)
+		}
+		return p
+	}
+	first := read("?limit=2")
+	if len(first.Items) != 2 || first.NextCursor == nil {
+		t.Fatalf("first page %+v", first)
+	}
+	row := first.Items[0]
+	if row.Action != "business.created" || row.Actor.ID != users.users["admin@example.com"].ID || row.Actor.Email != "admin@example.com" ||
+		row.Target.Kind != "business" || row.Target.ID != users.businesses[2].ID || row.Target.Name != "Biz 3" || row.At != now.Add(3*time.Second).UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("row %+v", row)
+	}
+	if second := read("?limit=2&cursor=" + *first.NextCursor); len(second.Items) != 1 || second.Items[0].Target.Name != "Biz 1" || second.NextCursor != nil {
+		t.Fatalf("second page %+v", second)
+	}
+	for _, c := range []struct {
+		bearer, query, code string
+		status              int
+	}{
+		{"", "", "unauthorized", http.StatusUnauthorized},
+		{buyer, "", "insufficient_role", http.StatusForbidden},
+		{admin, "?limit=0", "validation_failed", http.StatusBadRequest},
+		{admin, "?limit=101", "validation_failed", http.StatusBadRequest},
+		{admin, "?cursor=nope", "invalid_cursor", http.StatusBadRequest},
+	} {
+		if rec := callAs(t, h, c.bearer, http.MethodGet, path+c.query, nil); rec.Code != c.status || code(t, rec) != c.code {
+			t.Errorf("%q: %d %s, want %d %s", c.query, rec.Code, rec.Body, c.status, c.code)
+		}
 	}
 }
