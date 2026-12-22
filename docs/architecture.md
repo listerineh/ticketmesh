@@ -35,7 +35,7 @@ C4Context
 
   Rel(buyer, studio, "Uses", "HTTPS")
   Rel(organizer, studio, "Uses", "HTTPS")
-  Rel(admin, studio, "Will use: an admin area (TicketStudio F6)", "HTTPS")
+  Rel(admin, studio, "Uses the admin console", "HTTPS")
   Rel(studio, tm, "Calls the API with the user's token", "HTTPS, JSON")
   Rel(buyer, tm, "Order status, an event's live seat map", "WebSocket")
   Rel(tm, psp, "Charges and refunds", "in process")

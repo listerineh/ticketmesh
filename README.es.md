@@ -322,6 +322,12 @@ sequenceDiagram
     else failed
         O->>I: ReleaseHold → cancelled, asientos libres otra vez<br/>(una orden desde el hold del comprador lo conserva)
     end
+    Note over O,N: Después, un admin cancela el evento (C23): catalog.event.cancelled
+    loop cada orden pagada, por lotes
+        O-)N: orders.refund.requested → refunding (una orden gratis: refunded de inmediato)
+        N->>P: reembolso (idempotente por id de pago)
+        P-)N: payments.payment.refunded → orders: refunded
+    end
 ```
 
 ```mermaid
