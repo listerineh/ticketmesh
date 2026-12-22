@@ -44,6 +44,14 @@ describe.skipIf(!url)('notification store (integration)', () => {
     expect(items.every((x) => x.buyerId === buyer)).toBe(true);
   });
 
+  it('keeps why an order was refunded, with or without a message (C25)', async () => {
+    const buyer = `b-${randomUUID().slice(0, 8)}`;
+    const refunds = [{ cause: 'hold_lapsed', message: null }, { cause: 'event_cancelled', message: 'The artist is ill.' }] as const;
+    for (const [i, refund] of refunds.entries())
+      await store.record(notification({ id: randomUUID(), buyerId: buyer, kind: 'refunded', at: `2027-01-0${i + 1}T00:00:00Z`, refund }));
+    expect((await store.list(buyer, 10)).map((n) => n.refund)).toEqual([refunds[1], refunds[0]]);
+  });
+
   it('a ticket is redeemed once, even by 20 concurrent upgrades', async () => {
     const ticket = await store.issueTicket('buyer-1', 30_000);
     const results = await Promise.all(Array.from({ length: 20 }, () => store.redeemTicket(ticket)));

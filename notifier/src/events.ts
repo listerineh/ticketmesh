@@ -12,6 +12,12 @@ export const OUTCOME_SUBJECTS = [
 
 export type OutcomeKind = 'paid' | 'cancelled' | 'expired' | 'refunded';
 
+/** Why a refunded order's money came back (C25): `message` is the admin's reason on a cancelled event. */
+const Refund = z.object({
+  cause: z.enum(['event_cancelled', 'hold_lapsed']),
+  message: z.string().min(1).max(500).nullable(),
+});
+
 const Data = z.object({
   orderId: z.uuid(),
   buyerId: z.string().min(1).max(128),
@@ -22,6 +28,7 @@ const Data = z.object({
   currency: z.string().regex(/^[A-Z]{3}$/),
   paymentId: z.uuid().optional(),
   reason: z.enum(['declined', 'invalid_token']).optional(),
+  refund: Refund.optional(),
 });
 
 const Envelope = z.object({
@@ -47,6 +54,8 @@ export interface Notification {
   currency: string;
   paymentId?: string;
   reason?: 'declined' | 'invalid_token';
+  /** On `refunded`; absent on those orders sent before phase 13 task c4. */
+  refund?: z.infer<typeof Refund>;
 }
 
 export class PoisonMessageError extends Error {}
@@ -82,6 +91,7 @@ export function parseOutcome(subject: string, body: string): Notification {
     currency: d.currency,
     ...(d.paymentId ? { paymentId: d.paymentId } : {}),
     ...(d.reason ? { reason: d.reason } : {}),
+    ...(d.refund ? { refund: d.refund } : {}),
   };
 }
 

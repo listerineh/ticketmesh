@@ -52,13 +52,21 @@ function hear(path: string, count: number, then: () => void): Promise<unknown[]>
   });
 }
 
+const refunded = notification({
+  id: 'c1111111-1111-4111-8111-111111111111',
+  kind: 'refunded',
+  refund: { cause: 'event_cancelled', message: 'The artist is ill.' },
+});
+
 describe('notifier answers keep the HTTP contract', () => {
   it('history, ws-ticket and the error body', async () => {
     await store.record(notification());
     const { paymentId: _, ...cancelled } = notification({ id: 'b1111111-1111-4111-8111-111111111111', kind: 'cancelled', reason: 'declined' });
     await store.record(cancelled);
+    await store.record(refunded);
     const list = await app.inject({ url: '/v1/notifications', headers: buyer });
-    expect(list.json<{ items: unknown[] }>().items).toHaveLength(2);
+    expect(list.json<{ items: unknown[] }>().items).toHaveLength(3);
+    expect(list.json<{ items: { id: string }[] }>().items.find((n) => n.id === refunded.id)).toMatchObject({ refund: refunded.refund });
     expectContract('notifications.list', list.json());
     expectContract('notifications.ws-ticket', (await app.inject({ method: 'POST', url: '/v1/notifications/ws-ticket', headers: buyer })).json());
     expectContract('error', (await app.inject({ url: '/v1/notifications' })).json());
@@ -66,7 +74,11 @@ describe('notifier answers keep the HTTP contract', () => {
 
   it("the order socket: ready, then the buyer's notifications", async () => {
     const { ticket } = (await app.inject({ method: 'POST', url: '/v1/notifications/ws-ticket', headers: buyer })).json<{ ticket: string }>();
-    const heard = await hear(`/v1/notifications/ws?ticket=${ticket}`, 2, () => hub.push(notification()));
+    const heard = await hear(`/v1/notifications/ws?ticket=${ticket}`, 3, () => {
+      hub.push(notification());
+      hub.push(refunded);
+    });
+    expect(heard[2]).toMatchObject({ notification: { kind: 'refunded', refund: refunded.refund } });
     for (const m of heard) expectContract('notifications.order-channel-message', m);
   });
 

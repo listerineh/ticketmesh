@@ -29,6 +29,30 @@ describe('order outcome contracts', () => {
     expect(parseOutcome('orders.order.paid', JSON.stringify(load('examples/orders.order.paid.v1.json'))).paymentId).toBeDefined();
   });
 
+  it('says why the money came back (C25), and still reads a refund that does not', () => {
+    const subject = 'orders.order.refunded';
+    const ev = load(`examples/${subject}.v1.json`);
+    const data = ev.data as Record<string, unknown>;
+    const schema = load(`${subject}.v1.schema.json`);
+    const validate = ajv.getSchema(String(schema.$id)) ?? ajv.compile(schema);
+    const read = () => parseOutcome(subject, JSON.stringify(ev));
+    expect(read().refund).toEqual(data.refund);
+
+    data.refund = { cause: 'hold_lapsed', message: null };
+    expect(validate(ev), JSON.stringify(validate.errors)).toBe(true);
+    expect(read().refund).toEqual({ cause: 'hold_lapsed', message: null });
+
+    delete data.refund; // as orders sent it before c4
+    expect(validate(ev)).toBe(true);
+    expect(read()).not.toHaveProperty('refund');
+
+    for (const refund of [{ cause: 'bored', message: null }, { cause: 'event_cancelled' }, { cause: 'event_cancelled', message: '' }, { cause: 'event_cancelled', message: 'x'.repeat(501) }]) {
+      data.refund = refund;
+      expect(validate(ev), JSON.stringify(refund)).toBe(false);
+      expect(read).toThrow(PoisonMessageError);
+    }
+  });
+
   it('ignores fields it does not know (tolerant reader)', () => {
     const ev = load('examples/orders.order.paid.v1.json');
     (ev.data as Record<string, unknown>).loyaltyPoints = 7;

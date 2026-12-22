@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/listerineh/ticketmesh/contracts/http/notifications.order-channel-message.v1.schema.json",
   "title": "notifications.order-channel-message v1",
-  "description": "One message on an order's socket: ready once it listens, then each outcome. Contract: platform. Sent by ticketmesh: WebSocket /v1/notifications/ws?ticket=…. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "description": "One message on an order's socket: ready once it listens, then each outcome. A `refunded` one says why in `refund` (C25), as orders.order does. Contract: platform. Sent by ticketmesh: WebSocket /v1/notifications/ws?ticket=…. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
   "oneOf": [
     {
       "type": "object",
@@ -81,6 +81,34 @@
               "enum": [
                 "declined",
                 "invalid_token"
+              ]
+            },
+            "refund": {
+              "type": "object",
+              "properties": {
+                "cause": {
+                  "type": "string",
+                  "enum": [
+                    "event_cancelled",
+                    "hold_lapsed"
+                  ]
+                },
+                "message": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 500
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "cause",
+                "message"
               ]
             }
           },

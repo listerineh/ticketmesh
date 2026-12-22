@@ -16,6 +16,10 @@
     ],
     "totalCents": 10000,
     "currency": "USD",
-    "paymentId": "6e3b2a1c-9d8f-5a4b-8c7d-1e2f3a4b5c6d"
+    "paymentId": "6e3b2a1c-9d8f-5a4b-8c7d-1e2f3a4b5c6d",
+    "refund": {
+      "cause": "event_cancelled",
+      "message": "The artist is ill and the date cannot be moved. Every ticket is refunded."
+    }
   }
 }
