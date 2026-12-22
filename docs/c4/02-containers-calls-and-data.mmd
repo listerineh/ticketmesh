@@ -42,7 +42,7 @@ flowchart TB
     studio -->|HTTPS, JSON, bearer token| gw
     browser -->|WebSocket| gw
     gw -->|HTTP| auth
-    gw -->|HTTP, WebSocket| catsc & invsc & ordsc & notsc & promosc
+    gw -->|HTTP, WebSocket| catsc & invsc & ordsc & notsc & promosc & repsc
     ord -->|gRPC h2c, service token| invsc
     ord -->|HTTP, service token:<br/>quote, redeem, release| promosc
     ord -->|HTTP, public read:<br/>the event an order names| catsc

@@ -22,6 +22,7 @@ Every fact needed already travels as a message. Two limits shape the design:
 - **It is a tolerant reader.** It checks the envelope and the fields it counts, and ignores the rest. A message it cannot read goes to the dead-letter stream, as in every consumer.
 - **What it reads:** `catalog.event.published` (`reporting-catalog`), `orders.order.paid`, `orders.order.refunded` and `orders.refund.requested` (`reporting-orders`), and `payments.payment.failed` (`reporting-payments`). Each durable starts at its stream's beginning, so a first start counts the last 7 days; older sales are not backfilled.
 - **It answers with ids.** No message carries the name of an event, a block or a business, so its answers (C26) do not either. TicketStudio's BFF reads the names from the services that own them.
+- **Reads add up the orders each time,** in one read-only snapshot, so a report never mixes two moments. There are no daily totals to keep right; a range is at most 366 days. A sold seat's block is the one that lists the seat, because a block's id may hold dashes too.
 
 ## Alternatives
 
@@ -32,6 +33,7 @@ Every fact needed already travels as a message. Two limits shape the design:
 ## Consequences
 
 - One more service, database and sidecar in Compose and CI, and a ninth image.
+- The gateway routes to it since d3, so its `/readyz`, which asks every upstream, answers 503 while `reporting` is down. Sales go on: the gateway's health check is `/healthz`, and each upstream has its own breaker.
 - The log grows with sales and is never trimmed. A row is a few hundred bytes to a few kilobytes (a published event carries its layout). Trimming it, if it ever matters, means giving up rebuilds beyond that date.
-- The numbers run behind the sales by the outbox relay plus one transaction. The target is 5 s at p95 on the local stack, measured from task d3 on.
+- The numbers run behind the sales by the outbox relay plus one transaction. The target is 5 s at p95 on the local stack, measured by `e2e/reports_test.go` since task d3.
 - On GCP it scales to zero, with its database on the shared Postgres VM, so it is expected to add no fixed cost. Its Pub/Sub route is not built yet: it comes with `promotions`' own, before the first deploy.
