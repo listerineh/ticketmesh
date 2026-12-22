@@ -1,14 +1,15 @@
 flowchart LR
     sc["<b>orders-sidecar</b><br/><sub>[Container]</sub>"]
     subgraph orders["orders [Container: Python 3.12, FastAPI]"]
-        api["<b>api</b><br/><sub>[Component]<br/>POST and GET /v1/orders,<br/>GET /v1/orders/{id},<br/>POST /v1/orders/quote; trusts X-User-Id</sub>"]
+        api["<b>api</b><br/><sub>[Component]<br/>POST and GET /v1/orders,<br/>GET /v1/orders/{id},<br/>POST /v1/orders/quote,<br/>GET /v1/admin/events/{id}/refunds;<br/>trusts X-User-Id</sub>"]
         service["<b>service</b><br/><sub>[Component]<br/>placement: claim the Idempotency-Key,<br/>hold over gRPC, write order and outbox;<br/>price with a referral code, free orders</sub>"]
         promoc["<b>promotions client</b><br/><sub>[Component]<br/>quote, redeem, release;<br/>one call with a deadline</sub>"]
         catc["<b>catalog client</b><br/><sub>[Component]<br/>the event an order names (b5a);<br/>one public read with a deadline</sub>"]
         saga["<b>saga</b><br/><sub>[Component]<br/>paid, cancelled, refunding, refunded;<br/>the expiry sweeper</sub>"]
+        refunds["<b>refunds</b><br/><sub>[Component]<br/>cancelled events; a worker refunds<br/>their paid orders in batches</sub>"]
         invc["<b>inventory client</b><br/><sub>[Component]<br/>Hold, Confirm, Release, Get;<br/>deadline-sized timeouts</sub>"]
         tokens["<b>tokens</b><br/><sub>[Component]<br/>client_credentials, refreshed early</sub>"]
-        consumer["<b>consumer</b><br/><sub>[Component]<br/>JetStream payments.payment.*,<br/>inbox, DLQ</sub>"]
+        consumer["<b>consumer</b><br/><sub>[Component]<br/>JetStream payments.payment.*,<br/>catalog.event.cancelled;<br/>inbox, DLQ</sub>"]
         push["<b>pubsub</b><br/><sub>[Component]<br/>GCP: /internal/pubsub/*, /internal/tick</sub>"]
         outbox["<b>outbox relay</b><br/><sub>[Component]<br/>rows to JetStream, Nats-Msg-Id</sub>"]
         models["<b>models</b><br/><sub>[Component]<br/>SQLAlchemy 2; schema by Alembic</sub>"]
@@ -33,10 +34,10 @@ flowchart LR
     service --> catc
     catc -->|HTTP GET /v1/events/id| catsc
     tokens -.->|HTTP| auth
-    consumer --> saga
-    push --> saga
-    nats -.->|payments.payment.*| consumer
-    service & saga --> models
+    consumer --> saga & refunds
+    push --> saga & refunds
+    nats -.->|payments.payment.*,<br/>catalog.event.cancelled| consumer
+    service & saga & refunds --> models
     models -->|SQL| db
     outbox -->|SQL: unpublished rows| db
     outbox -.->|orders.order.*, orders.refund.requested| nats

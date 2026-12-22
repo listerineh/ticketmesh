@@ -134,7 +134,7 @@ flowchart LR
     ord ==>|outbox relay| nats
     nats ==>|orders.order.placed · orders.refund.requested| pay
     pay ==>|outbox relay| nats
-    nats ==>|payments.payment.*| ord
+    nats ==>|payments.payment.* · catalog.event.cancelled| ord
     nats ==>|orders.order.paid · cancelled · expired · refunded| notif
 
     gw & sc & cat & auth & inv & ord & pay & notif -.->|OTLP| otel
@@ -336,6 +336,8 @@ stateDiagram-v2
     awaiting_payment --> expired: hold lapsed (sweeper, SKIP LOCKED)
     awaiting_payment --> refunding: payment succeeded, hold already lost
     expired --> refunding: late payment succeeded
+    paid --> refunding: event cancelled (C23)
+    paid --> refunded: event cancelled, free order
     refunding --> refunded: payments.payment.refunded
     paid --> [*]
     cancelled --> [*]
@@ -505,7 +507,7 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | MongoDB API | Events and seat-map layouts, each business's venue library, keyset pagination. Publish writes to a transactional outbox, and a relay sends it to NATS. | done |
 | [`inventory`](inventory/) | Go | Postgres | Materialises seats from `catalog.event.published` (inbox, DLQ). Availability API. Seat holds: atomic, idempotent, TTL, swept. gRPC `Hold/Confirm/Release/Get` for services. | done |
 | [`promotions`](promotions/) | Go | Postgres | A business's referral codes on its published events (C16): unique across the platform, a fixed or percentage discount, an optional cap. A link opened (C17, public) answers the code's event and counts one visit per visitor and day. Learns each event's business and slug from `catalog.event.published`. A redemption reserves an order's tickets against the cap, all or nothing, and an order cancelled or expired gives them back (C18). Counts each paid order with a code once and answers the results per code, at most 100 codes an event (C19). | done |
-| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Idempotent order placement (`Idempotency-Key`) over gRPC seat holds, service token, outbox → NATS. The payment saga: confirm, release, refund, expiry. Orders from the buyer's own hold (C5, phase 12). The buyer's orders, newest first, by an opaque keyset cursor (`GET /v1/orders`, C6). An order priced with a referral code: a quote, a frozen price, free orders paid with no payment (C18, phase 15, in progress). | done |
+| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Idempotent order placement (`Idempotency-Key`) over gRPC seat holds, service token, outbox → NATS. The payment saga: confirm, release, refund, expiry. Orders from the buyer's own hold (C5, phase 12). The buyer's orders, newest first, by an opaque keyset cursor (`GET /v1/orders`, C6). An order priced with a referral code: a quote, a frozen price, free orders paid with no payment (C18, phase 15, in progress). When an event is cancelled, every paid order of it refunded once, and the counts for admins (C23, phase 13). | done |
 | [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Charges and refunds from order events, idempotent by order and payment id. Simulated provider chosen by token, with transient failures. | done |
 | [`notifier`](notifier/) | Node 22 · TypeScript · Fastify | MongoDB API | Order outcomes to the buyer over WebSocket (single-use ticket), history API, fan-out across replicas on core NATS. | done |
 | [`infra/terraform`](infra/terraform/) | Terraform | GCS state | GCP: network, Postgres VM, seven Cloud Run services with sidecars, Pub/Sub routing, Scheduler, Firestore, secrets. `terraform test` on mock providers. | written, not applied |
@@ -534,7 +536,7 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
 - **A saga with compensations, not a distributed transaction.**
   - Payments charges outside its transaction and records the result with an inbox, so 50 concurrent deliveries make one payment.
   - Orders applies each payment event in one transaction holding the order row lock, so 20 concurrent deliveries confirm once, and the expiry sweeper (`SKIP LOCKED`) never races a payment.
-  - Money taken for lost seats is refunded through `orders.refund.requested`.
+  - Money taken for lost seats, or for an event cancelled later, is refunded through `orders.refund.requested`.
   - E2E covers approved, declined, no token and a flaky provider ([ADR 0007](docs/adr/0007-payment-saga-by-events.md)).
 - **Holding up under load.**
   - Per-IP rate limit (separate budgets for writes, reads and referral visits, which all come from TicketStudio's BFF), a circuit breaker per upstream that stops calling a failing service, and a deadline that the sidecar and orders honour.
@@ -671,7 +673,7 @@ docs/         spec, architecture, plan, ADRs, verified facts
 | 10 | First apply: image build in CI (Workload Identity Federation), `plan` in CI, a Pub/Sub emulator e2e, telemetry on GCP | 🚧 next |
 | 11 | Accounts and roles: buyer, business, admin; business accounts created by an admin; refresh tokens; email verification later | ✅ ADR 0010, businesses and the admin endpoint, refresh tokens, events owned by businesses; email verification after v1 |
 | 12 | Venues and mixed inventory: a reusable venue library, seated blocks and standing zones, purchase limits chosen per event (up to N per order, or one per account; enforced at the hold), live seat changes | ✅ done (TicketStudio's Checkpoint F3, 2026-12-11): layout v2, event by slug, seat availability, the buyer's active holds, orders from a hold, standing places in holds and orders, purchase limits at the hold, the buyer's order list, live seat changes on a public channel per event, each business's venue library with versioned saves, event drafts filled in step by step (`PATCH` at a version, publish refuses an incomplete one with 422), a published event's name, date and description editable at its version |
-| 13 | Event lifecycle and admin controls: unpublish to draft, cancel with refunds, audit log | 🚧 in progress: slice (a), every business for admins (C20), done 2026-12-21; slice (b), unpublish to draft and the audit log (C21, C22, C24, [ADR 0014](docs/adr/0014-unpublish-and-the-audit-log.md)), done 2026-12-22, with each order keeping a snapshot of its event; slice (c), cancel with refunds, in progress: an admin cancels an event for good (C23) and `inventory` closes it; the refunds are next |
+| 13 | Event lifecycle and admin controls: unpublish to draft, cancel with refunds, audit log | 🚧 in progress: slice (a), every business for admins (C20), done 2026-12-21; slice (b), unpublish to draft and the audit log (C21, C22, C24, [ADR 0014](docs/adr/0014-unpublish-and-the-audit-log.md)), done 2026-12-22, with each order keeping a snapshot of its event; slice (c), cancel with refunds, in progress: an admin cancels an event for good (C23) `inventory` closes it, and `orders` refunds every paid order with the admin's reason; TicketStudio's pages are next |
 | 14 | Discovery: by city and by distance, public event data cached at the edge | ✅ done (TicketStudio's F4, 2026-12-14): lists by city and the cities on sale, a pin on venues and events (C15), near a point (C14), edge cache headers with ETag on the public reads; p95 under 6 ms at 200 reads/s |
 | 15 | Referrals and discounts, fixed or percentage, free tickets included (new `promotions` service) | ✅ done (TicketStudio's F5, 2026-12-16): codes per event (C16), the link's visits (C17), the discount priced by `orders` with free orders (C18), results per code (C19); [ADR 0013](docs/adr/0013-promotions-service.md) |
 | 16 | Reporting: sales, occupancy, referrals, platform revenue (new `reporting` service) | 🗓 planned |

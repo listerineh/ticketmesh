@@ -134,7 +134,7 @@ flowchart LR
     ord ==>|relay del outbox| nats
     nats ==>|orders.order.placed · orders.refund.requested| pay
     pay ==>|relay del outbox| nats
-    nats ==>|payments.payment.*| ord
+    nats ==>|payments.payment.* · catalog.event.cancelled| ord
     nats ==>|orders.order.paid · cancelled · expired · refunded| notif
 
     gw & sc & cat & auth & inv & ord & pay & notif -.->|OTLP| otel
@@ -336,6 +336,8 @@ stateDiagram-v2
     awaiting_payment --> expired: el hold venció (barrido, SKIP LOCKED)
     awaiting_payment --> refunding: pago exitoso, hold ya perdido
     expired --> refunding: pago tardío exitoso
+    paid --> refunding: evento cancelado (C23)
+    paid --> refunded: evento cancelado, orden gratis
     refunding --> refunded: payments.payment.refunded
     paid --> [*]
     cancelled --> [*]
@@ -505,7 +507,7 @@ Las validaciones de Terraform rechazan una región de pago, un disco que pase lo
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | API de MongoDB | Eventos y layout del mapa de asientos, la biblioteca de locales de cada negocio, paginación por cursor. Publicar escribe en un outbox transaccional, y un relay lo envía a NATS. | listo |
 | [`inventory`](inventory/) | Go | Postgres | Crea los asientos a partir de `catalog.event.published` (inbox, DLQ). API de disponibilidad. Holds de asientos: atómicos, idempotentes, con TTL y barrido. gRPC `Hold/Confirm/Release/Get` para servicios. | listo |
 | [`promotions`](promotions/) | Go | Postgres | Los códigos de referido de un negocio en sus eventos publicados (C16): únicos en toda la plataforma, con descuento fijo o porcentual y un tope opcional. Un enlace abierto (C17, público) responde el evento del código y cuenta una visita por visitante y día. Sabe de qué negocio es cada evento y su slug por `catalog.event.published`. Un canje reserva las entradas de una orden contra el tope, todo o nada, y una orden cancelada o expirada las devuelve (C18). Cuenta una vez cada orden pagada con código y responde los resultados por código, con como mucho 100 códigos por evento (C19). | listo |
-| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Colocación idempotente de órdenes (`Idempotency-Key`) sobre holds por gRPC, token de servicio, outbox → NATS. La saga de pagos: confirmar, liberar, reembolsar, expirar. Órdenes desde el hold del propio comprador (C5, fase 12). Las órdenes del comprador, de la más nueva a la más vieja, con un cursor keyset opaco (`GET /v1/orders`, C6). Una orden con precio de código de referido: una cotización, un precio congelado, órdenes gratis pagadas sin pago (C18, fase 15, en curso). | listo |
+| [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Colocación idempotente de órdenes (`Idempotency-Key`) sobre holds por gRPC, token de servicio, outbox → NATS. La saga de pagos: confirmar, liberar, reembolsar, expirar. Órdenes desde el hold del propio comprador (C5, fase 12). Las órdenes del comprador, de la más nueva a la más vieja, con un cursor keyset opaco (`GET /v1/orders`, C6). Una orden con precio de código de referido: una cotización, un precio congelado, órdenes gratis pagadas sin pago (C18, fase 15, en curso). Cuando se cancela un evento, reembolsa una vez cada orden pagada y da los conteos a los admins (C23, fase 13). | listo |
 | [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Cobros y reembolsos a partir de eventos de órdenes, idempotentes por orden y por pago. Proveedor simulado elegido por token, con fallos transitorios. | listo |
 | [`notifier`](notifier/) | Node 22 · TypeScript · Fastify | API de MongoDB | El resultado de cada orden al comprador por WebSocket (ticket de un solo uso), API de historial, reparto entre réplicas por NATS core. | listo |
 | [`infra/terraform`](infra/terraform/) | Terraform | state en GCS | GCP: red, VM con Postgres, siete servicios en Cloud Run con sidecars, ruteo de Pub/Sub, Scheduler, Firestore, secretos. `terraform test` con providers simulados. | escrito, sin aplicar |
@@ -534,7 +536,7 @@ Las validaciones de Terraform rechazan una región de pago, un disco que pase lo
 - **Una saga con compensaciones, no una transacción distribuida.**
   - Payments cobra fuera de su transacción y registra el resultado con inbox: 50 entregas simultáneas hacen un solo pago.
   - Orders aplica cada evento de pago en una transacción con la fila de la orden bloqueada: 20 entregas simultáneas confirman una vez, y el barrido de expiración (`SKIP LOCKED`) nunca compite con un pago.
-  - El dinero cobrado por asientos perdidos se reembolsa con `orders.refund.requested`.
+  - El dinero cobrado por asientos perdidos, o por un evento cancelado después, se reembolsa con `orders.refund.requested`.
   - El e2e cubre aprobado, rechazado, sin token y proveedor inestable ([ADR 0007](docs/adr/0007-payment-saga-by-events.md)).
 - **Aguantar la carga.**
   - Rate limit por IP (presupuestos separados para escrituras, lecturas y visitas de referidos, que llegan todas desde el BFF de TicketStudio), un circuit breaker por upstream que deja de llamar a un servicio que falla, y un deadline que respetan el sidecar y orders.
@@ -671,7 +673,7 @@ docs/         spec, arquitectura, plan, ADRs, hechos verificados
 | 10 | Primer apply: build de imágenes en CI (Workload Identity Federation), `plan` en CI, un e2e con el emulador de Pub/Sub, telemetría en GCP | 🚧 siguiente |
 | 11 | Cuentas y roles: comprador, negocio, admin; cuentas de negocio creadas por un admin; refresh tokens; verificación de email más adelante | ✅ ADR 0010, negocios y el endpoint de admin, refresh tokens, eventos de cada negocio; la verificación de email, después de v1 |
 | 12 | Venues e inventario mixto: una biblioteca de venues reutilizables, bloques con asientos y zonas de pie, límites de compra elegidos por evento (hasta N por orden, o uno por cuenta; aplicados en la reserva), cambios de asientos en vivo | ✅ terminada (checkpoint F3 de TicketStudio, 2026-12-11): layout v2, evento por slug, disponibilidad por asiento, holds activos del comprador, órdenes desde un hold, lugares de pie en los holds y las órdenes, límites de compra en el hold, la lista de órdenes del comprador, cambios de asientos en vivo por un canal público por evento, la biblioteca de venues de cada negocio con guardados versionados, borradores de eventos que se completan paso a paso (`PATCH` con versión; publicar rechaza uno incompleto con 422), el nombre, la fecha y la descripción de un evento publicado editables con su versión |
-| 13 | Ciclo de vida del evento y controles de admin: volver a borrador, cancelar con reembolsos, registro de auditoría | 🚧 en curso: slice (a), todos los negocios para los admins (C20), listo el 2026-12-21; slice (b), volver a borrador y el registro de auditoría (C21, C22, C24, [ADR 0014](docs/adr/0014-unpublish-and-the-audit-log.md)), listo el 2026-12-22, con cada orden guardando una copia de su evento; slice (c), cancelar con reembolsos, en curso: un admin cancela un evento de forma definitiva (C23) e `inventory` lo cierra; siguen los reembolsos |
+| 13 | Ciclo de vida del evento y controles de admin: volver a borrador, cancelar con reembolsos, registro de auditoría | 🚧 en curso: slice (a), todos los negocios para los admins (C20), listo el 2026-12-21; slice (b), volver a borrador y el registro de auditoría (C21, C22, C24, [ADR 0014](docs/adr/0014-unpublish-and-the-audit-log.md)), listo el 2026-12-22, con cada orden guardando una copia de su evento; slice (c), cancelar con reembolsos, en curso: un admin cancela un evento de forma definitiva (C23), `inventory` lo cierra y `orders` reembolsa cada orden pagada con el motivo del admin; siguen las páginas de TicketStudio |
 | 14 | Descubrimiento: por ciudad y por distancia, datos públicos del evento cacheados en el borde | ✅ lista (F4 de TicketStudio, 2026-12-14): listas por ciudad y ciudades a la venta, un pin en locales y eventos (C15), cerca de un punto (C14), cabeceras de caché con ETag en las lecturas públicas; p95 bajo 6 ms a 200 lecturas/s |
 | 15 | Referidos y descuentos, fijos o porcentuales, incluidas entradas gratis (servicio nuevo `promotions`) | ✅ lista (F5 de TicketStudio, 2026-12-16): códigos por evento (C16), las visitas del enlace (C17), el descuento que pone `orders`, con órdenes gratis (C18), resultados por código (C19); [ADR 0013](docs/adr/0013-promotions-service.md) |
 | 16 | Reportería: ventas, ocupación, referidos, ingresos de la plataforma (servicio nuevo `reporting`) | 🗓 planificada |
