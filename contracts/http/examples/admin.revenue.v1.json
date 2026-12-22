@@ -1,0 +1,40 @@
+{
+  "by": "day",
+  "from": "2026-12-01",
+  "to": "2026-12-31",
+  "timeZone": "America/Guayaquil",
+  "countedSince": "2026-12-15T15:00:00Z",
+  "currencies": [
+    {
+      "currency": "USD",
+      "total": {
+        "orders": 3,
+        "tickets": 7,
+        "paidCents": 17500,
+        "refundedOrders": 1,
+        "refundedCents": 5000,
+        "revenueCents": 12500
+      },
+      "rows": [
+        {
+          "day": "2026-12-21",
+          "orders": 3,
+          "tickets": 7,
+          "paidCents": 17500,
+          "refundedOrders": 0,
+          "refundedCents": 0,
+          "revenueCents": 17500
+        },
+        {
+          "day": "2026-12-22",
+          "orders": 0,
+          "tickets": 0,
+          "paidCents": 0,
+          "refundedOrders": 1,
+          "refundedCents": 5000,
+          "revenueCents": -5000
+        }
+      ]
+    }
+  ]
+}

@@ -106,6 +106,7 @@ func run(logger *slog.Logger) error {
 	handler := otelhttp.NewHandler(api.New(st, api.Config{
 		Lifecycle: lc,
 		Consuming: consuming,
+		Logger:    logger,
 	}), "reporting",
 		otelhttp.WithFilter(func(r *http.Request) bool { return r.URL.Path != "/healthz" && r.URL.Path != "/readyz" }),
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return r.Method + " " + r.Pattern }),

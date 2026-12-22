@@ -50,6 +50,9 @@ func TestAWildcardSegmentTakesOnlyItsPaths(t *testing.T) {
 	r := New([]config.Route{
 		{Prefix: "/v1/business", Upstream: mustURL(t, "http://catalog:1")},
 		{Prefix: "/v1/business/events/*/referrals", Upstream: mustURL(t, "http://promotions:1")},
+		{Prefix: "/v1/business/events/*/sales", Upstream: mustURL(t, "http://reporting:1")},
+		{Prefix: "/v1/admin", Upstream: mustURL(t, "http://auth:1")},
+		{Prefix: "/v1/admin/reports", Upstream: mustURL(t, "http://reporting:1")},
 		{Prefix: "/v1/business/events/*/other/deeper", Upstream: mustURL(t, "http://deep:1")},
 		{Prefix: "/v1/admin/events", Upstream: mustURL(t, "http://catalog:1")},
 		{Prefix: "/v1/admin/events/*/refunds", Upstream: mustURL(t, "http://orders:1")},
@@ -66,7 +69,10 @@ func TestAWildcardSegmentTakesOnlyItsPaths(t *testing.T) {
 		{"/v1/business/events", "catalog:1"},
 		{"/v1/business/venues", "catalog:1"},
 		{"/v1/business/events/e1/other/deeper/x", "deep:1"},
-		{"/v1/admin/events/e1/refunds", "orders:1"}, // C23
+		{"/v1/admin/events/e1/refunds", "orders:1"},     // C23
+		{"/v1/business/events/e1/sales", "reporting:1"}, // C26
+		{"/v1/admin/reports/revenue", "reporting:1"},
+		{"/v1/admin/businesses", "auth:1"},
 		{"/v1/admin/events/e1/cancel", "catalog:1"},
 	}
 	for _, tc := range tests {

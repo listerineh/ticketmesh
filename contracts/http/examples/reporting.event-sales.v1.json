@@ -1,0 +1,26 @@
+{
+  "eventId": "e0000000-0000-4000-8000-000000000001",
+  "currency": "USD",
+  "countedSince": "2026-12-15T15:00:00Z",
+  "blocks": [
+    {
+      "id": "floor",
+      "kind": "seated",
+      "priceCents": 2500,
+      "capacity": 20,
+      "sold": 5,
+      "revenueCents": 12500
+    }
+  ],
+  "total": {
+    "capacity": 20,
+    "sold": 5,
+    "grossCents": 12500,
+    "discountCents": 500,
+    "revenueCents": 12000
+  },
+  "refunded": {
+    "tickets": 2,
+    "amountCents": 5000
+  }
+}
