@@ -12,7 +12,7 @@ import (
 // catalog.event.cancelled reaches inventory, which releases the buyer's hold
 // (the event's page hears the seat freed) and refuses new ones. The event's
 // public page answers 200 and says why; no list has it; nothing reopens it.
-// The refunds of its paid orders are orders' (task c4).
+// The refunds of its paid orders are in refunds_test.go.
 func TestAdminCancelsAnEvent(t *testing.T) {
 	base := gatewayURL(t)
 	admin := bearer(login(t, base, adminCreds()))
