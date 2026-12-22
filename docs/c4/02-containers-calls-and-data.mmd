@@ -20,7 +20,7 @@ flowchart TB
             promosc["<b>promotions-sidecar</b><br/><sub>[Container: Go]</sub>"] --> promo["<b>promotions</b><br/><sub>[Container: Go]<br/>referral codes, visits,<br/>redemptions, results per code</sub>"]
         end
         subgraph pr["reporting pod"]
-            repsc["<b>reporting-sidecar</b><br/><sub>[Container: Go]</sub>"] --> rep["<b>reporting</b><br/><sub>[Container: Go]<br/>a log of messages, and<br/>the sales counted from it</sub>"]
+            repsc["<b>reporting-sidecar</b><br/><sub>[Container: Go]</sub>"] --> rep["<b>reporting</b><br/><sub>[Container: Go]<br/>a log of messages, the sales<br/>counted from it, dead letters</sub>"]
         end
         auth["<b>auth</b><br/><sub>[Container: Go]<br/>users, businesses, RS256 tokens,<br/>refresh tokens, JWKS</sub>"]
         keygen["<b>auth-keygen</b><br/><sub>[Container: Go, one-shot]<br/>first signing key</sub>"]

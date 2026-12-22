@@ -18,4 +18,5 @@ flowchart LR
     nats -.->|orders.order.placed,<br/>orders.refund.requested| pay
     nats -.->|orders.order.paid, cancelled,<br/>expired, refunded;<br/>core: inventory.availability.changed| notif
     nats -.->|orders.order.paid, cancelled,<br/>expired| promo
-    nats -.->|orders.order.paid, refunded,<br/>orders.refund.requested,<br/>payments.payment.failed| rep
+    nats -.->|orders.order.paid, refunded,<br/>orders.refund.requested,<br/>payments.payment.failed,<br/>every dead letter| rep
+    rep -.->|a dead letter, retried<br/>by an admin| nats
