@@ -123,6 +123,34 @@ export type EventUnpublishedEnvelope = Envelope<
   { eventId: string; businessId: string; version: number }
 >;
 
+export const EVENT_CANCELLED_SUBJECT = 'catalog.event.cancelled';
+export const EVENT_CANCELLED_TYPE = 'ticketmesh.catalog.event.cancelled.v1';
+
+/** contracts/events/catalog.event.cancelled.v1.schema.json: an admin cancelled the event for good (C23). */
+export type EventCancelledEnvelope = Envelope<
+  typeof EVENT_CANCELLED_TYPE,
+  { eventId: string; businessId: string; version: number; reason: string }
+>;
+
+export function buildCancelledEnvelope(
+  ev: Pick<CatalogEvent, 'id' | 'version'>,
+  businessId: string,
+  reason: string,
+  now: Date,
+  id: string = randomUUID(),
+): EventCancelledEnvelope {
+  return {
+    specversion: '1.0',
+    id,
+    type: EVENT_CANCELLED_TYPE,
+    source: '/catalog',
+    time: now.toISOString(),
+    subject: ev.id,
+    datacontenttype: 'application/json',
+    data: { eventId: ev.id, businessId, version: ev.version, reason },
+  };
+}
+
 export function buildUnpublishedEnvelope(
   ev: Pick<CatalogEvent, 'id' | 'version'>,
   businessId: string,

@@ -15,7 +15,7 @@ const ajv = new Ajv2020({ allErrors: true, strict: true });
 addFormats.default(ajv);
 const schema = (path: string) => ajv.compile(JSON.parse(readFileSync(`${contracts}${path}`, 'utf8')));
 const adminEvent = schema('http/admin.event.v1.schema.json');
-const auditPage = schema('http/admin.audit-page.v1.schema.json');
+const auditPage = schema('http/admin.audit-page.v2.schema.json');
 const unpublished = schema('events/catalog.event.unpublished.v1.schema.json');
 
 const BIZ_A = 'c0000000-0000-4000-8000-00000000000a';

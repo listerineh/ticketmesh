@@ -186,6 +186,8 @@ export interface CatalogEvent extends EventCreate {
   status: EventStatus;
   /** Goes up by one on every change (PATCH, publish); events from before slice d read as 1. */
   version: number;
+  /** Only on a cancelled event (C23): when, and the reason buyers read. */
+  cancellation?: { at: string; reason: string } | undefined;
   capacity: number;
   /** The member who created the event: X-User-Id set by the auth sidecar. */
   createdBy: string;
@@ -331,6 +333,9 @@ export type AdminListQuery = z.infer<typeof AdminListQuery>;
 export const UnpublishInput = z.object({ reason: z.string().trim().min(1).max(500) }).strict();
 export type UnpublishInput = z.infer<typeof UnpublishInput>;
 
+/** C23's body: the same shape, but buyers read this reason. */
+export const CancelInput = UnpublishInput;
+
 /** Who did it, from the identity headers the sidecar sets from the token (`sub`, `email`). */
 export interface Actor {
   id: string;
@@ -342,7 +347,7 @@ export interface AuditEntry {
   id: string;
   at: string;
   actor: Actor;
-  action: 'event.unpublished';
+  action: 'event.unpublished' | 'event.cancelled';
   target: { kind: 'event'; id: string; name: string; businessId: string };
   reason: string;
 }
@@ -426,3 +431,5 @@ export class ForbiddenError extends Error {}
 export class InvalidCursorError extends Error {}
 /** 409 `event_not_published`: only a published event comes off sale (C22). */
 export class NotPublishedError extends Error {}
+/** 409 `event_not_cancellable`: a draft that was never on sale has nothing to cancel (C23). */
+export class NotCancellableError extends Error {}

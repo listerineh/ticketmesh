@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/listerineh/ticketmesh/contracts/http/catalog.event.v1.schema.json",
   "title": "catalog.event v1",
-  "description": "One event with its layout: v2 blocks (seated sections and standing zones, C1), or v1 sections. By id or by slug (C7), the same document. `description` is optional plain text (slice d). `venue.coordinates` is optional (C15): its venue's pin, copied when the event is made from the venue library, set on a draft and locked once published. Contract: C1, C7. Sent by ticketmesh: GET /v1/events/{id} → 200; GET /v1/events/slug/{slug} → 200; POST /v1/events/{id}/publish → 200. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "description": "One event with its layout: v2 blocks (seated sections and standing zones, C1), or v1 sections. By id or by slug (C7), the same document. `description` is optional plain text (slice d). `venue.coordinates` is optional (C15): its venue's pin, copied when the event is made from the venue library, set on a draft and locked once published. A cancelled event (C23) is still answered here, with `cancellation`: when, and the reason buyers read; it leaves every list. Contract: C1, C7. Sent by ticketmesh: GET /v1/events/{id} → 200; GET /v1/events/slug/{slug} → 200; POST /v1/events/{id}/publish → 200. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
   "type": "object",
   "properties": {
     "slug": {
@@ -287,6 +287,25 @@
         "draft",
         "published",
         "cancelled"
+      ]
+    },
+    "cancellation": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        }
+      },
+      "required": [
+        "at",
+        "reason"
       ]
     },
     "capacity": {

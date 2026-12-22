@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/http/admin.cancel.v1.schema.json",
+  "title": "admin.cancel v1",
+  "description": "Cancels an event for good: `cancelled`, with `cancellation` (when and why), an audit row (C24) and the message `catalog.event.cancelled` written in the same transaction. Inventory refuses new holds and releases the open ones; orders refunds every paid order once. Answers 200 with admin.event; cancelling it again answers the same event and keeps the first reason. `reason` is 1 to 500 characters after trimming (otherwise 400 `validation_failed`), and buyers read it. A published event can be cancelled, and so can one that was unpublished; a draft never published is 409 `event_not_cancellable`; an unknown id is 404. Admins only (403 `insufficient_role`). Contract: C23. Sent by ticketmesh: POST /v1/admin/events/{id}/cancel (request body). Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "type": "object",
+  "properties": {
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500
+    }
+  },
+  "required": [
+    "reason"
+  ]
+}

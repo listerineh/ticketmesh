@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { MongoServerError, type Collection, type Db, type Filter, type MongoClient } from 'mongodb';
+import { MongoServerError, type ClientSession, type Collection, type Db, type Filter, type MongoClient } from 'mongodb';
 import {
   type AdminEvent,
   type AdminListQuery,
   nameSearch,
   type CatalogEvent,
+  type EventStatus,
   type EventCreate,
   type EventPatch,
   type ListQuery,
@@ -19,6 +20,7 @@ import {
   owns,
   type Caller,
   InvalidCursorError,
+  NotCancellableError,
   NotPublishedError,
   type Actor,
   type AuditEntry,
@@ -37,7 +39,14 @@ import {
   cityKey,
   windowStart,
 } from './domain.js';
-import { EVENT_PUBLISHED_SUBJECT, EVENT_UNPUBLISHED_SUBJECT, buildPublishedEnvelope, buildUnpublishedEnvelope } from './events.js';
+import {
+  EVENT_CANCELLED_SUBJECT,
+  EVENT_PUBLISHED_SUBJECT,
+  EVENT_UNPUBLISHED_SUBJECT,
+  buildCancelledEnvelope,
+  buildPublishedEnvelope,
+  buildUnpublishedEnvelope,
+} from './events.js';
 import { type OutboxDoc, newOutboxDoc } from './outbox.js';
 
 export interface Page {
@@ -52,7 +61,7 @@ export interface EventsRepo {
   /** The public URL is /events/{slug}; slugs are unique (index slug_unique). */
   getBySlug(slug: string): Promise<CatalogEvent | null>;
   /**
-   * The public list (C12): drafts never show and `status=draft` is an empty page; events that
+   * The public list (C12): published events only, and any other `status` is an empty page; those that
    * start at `q.from` or later (now minus 3 hours by default), of `q.city` by its key, soonest
    * first.
    */
@@ -93,6 +102,13 @@ export interface EventsRepo {
    * unknown, NotPublishedError when not published.
    */
   unpublish(id: string, actor: Actor, reason: string, traceparent?: string): Promise<AdminEvent>;
+  /**
+   * Cancelled for good by an admin (C23): the status with `cancellation`, the audit row (C24) and
+   * the outbox message `catalog.event.cancelled`, in one transaction. From published, or from a
+   * draft that was unpublished (its audit log says so; it may have paid orders); any other draft
+   * is NotCancellableError. An event already cancelled is answered as it is, writing nothing.
+   */
+  cancel(id: string, actor: Actor, reason: string, traceparent?: string): Promise<AdminEvent>;
   /** C24: the audit log, newest first (ties by id), by event or business, by its own cursor. */
   auditList(q: AuditQuery): Promise<{ items: AuditEntry[]; nextCursor: string | null }>;
 }
@@ -102,6 +118,27 @@ type AuditDoc = Omit<AuditEntry, 'id' | 'at'> & { _id: string; at: Date };
 
 const auditFromDoc = ({ _id, at, ...rest }: AuditDoc): AuditEntry => ({ id: _id, at: at.toISOString(), ...rest });
 const auditCursor = (e: AuditEntry) => encodeCreatedCursor({ createdAt: e.at, id: e.id });
+const NOT_CANCELLABLE = () => new NotCancellableError('event is a draft that was never published');
+
+/** What an admin's action changes, and the message it sends (C22, C23). */
+interface AdminChange {
+  set: { status: EventStatus; cancellation?: { reason: string } };
+  action: AuditEntry['action'];
+  subject: string;
+  envelope(ev: AdminEvent, now: Date): { id: string };
+}
+const UNPUBLISH: AdminChange = {
+  set: { status: 'draft' },
+  action: 'event.unpublished',
+  subject: EVENT_UNPUBLISHED_SUBJECT,
+  envelope: (ev, now) => buildUnpublishedEnvelope(ev, ev.businessId, now),
+};
+const cancelFor = (reason: string): AdminChange => ({
+  set: { status: 'cancelled', cancellation: { reason } },
+  action: 'event.cancelled',
+  subject: EVENT_CANCELLED_SUBJECT,
+  envelope: (ev, now) => buildCancelledEnvelope(ev, ev.businessId, reason, now),
+});
 const NOT_PUBLISHED = (status: string) => new NotPublishedError(`event is ${status}, not published`);
 
 // Keyset cursor over (startsAt, id): stable under concurrent inserts and
@@ -343,8 +380,8 @@ export class MongoEventsRepo implements EventsRepo {
   }
 
   async list(q: ListQuery, now = new Date()): Promise<Page> {
-    if (q.status === 'draft') return EMPTY;
-    const conditions: Filter<EventDoc>[] = [{ status: q.status ?? { $ne: 'draft' } }, { startsAt: { $gte: listFrom(q, now) } }];
+    if (q.status && q.status !== 'published') return EMPTY;
+    const conditions: Filter<EventDoc>[] = [{ status: 'published' }, { startsAt: { $gte: listFrom(q, now) } }];
     if (q.city) conditions.push({ cityKey: cityKey(q.city) });
     if (q.cursor) {
       const c = decodeCursor(q.cursor);
@@ -472,41 +509,67 @@ export class MongoEventsRepo implements EventsRepo {
     return doc ? adminFromDoc(doc) : null;
   }
 
-  async unpublish(id: string, actor: Actor, reason: string, traceparent?: string): Promise<AdminEvent> {
+  unpublish(id: string, actor: Actor, reason: string, traceparent?: string): Promise<AdminEvent> {
+    return this.adminAct(id, actor, reason, traceparent, async (doc) => {
+      if (doc.status !== 'published') throw NOT_PUBLISHED(doc.status);
+      return UNPUBLISH;
+    });
+  }
+
+  cancel(id: string, actor: Actor, reason: string, traceparent?: string): Promise<AdminEvent> {
+    return this.adminAct(id, actor, reason, traceparent, async (doc, session) => {
+      if (doc.status === 'cancelled') return null;
+      if (doc.status === 'draft') {
+        const wasOnSale = await this.audit.findOne({ 'target.id': id, action: 'event.unpublished' }, { session, projection: { _id: 1 } });
+        if (!wasOnSale) throw NOT_CANCELLABLE();
+      }
+      return cancelFor(reason);
+    });
+  }
+
+  /**
+   * One admin action in one transaction: the event's new status with its version bumped, the audit
+   * row and the outbox message. `decide` reads the event and says what to change, throws, or
+   * answers null to leave it as it is. As publish: a write conflict with a concurrent change
+   * retries the callback, which then decides again on the event as it is now.
+   */
+  private async adminAct(
+    id: string,
+    actor: Actor,
+    reason: string,
+    traceparent: string | undefined,
+    decide: (doc: EventDoc, session: ClientSession) => Promise<AdminChange | null>,
+  ): Promise<AdminEvent> {
     const session = this.client.startSession();
     try {
       let result: AdminEvent | undefined;
-      // As publish: a write conflict with a concurrent unpublish retries the callback, which then
-      // reads the event as a draft and throws NotPublishedError.
       await session.withTransaction(async () => {
         const doc = await this.events.findOne({ _id: id, businessId: { $exists: true } }, { session });
         if (!doc) throw NOT_FOUND(id);
-        if (doc.status !== 'published') throw NOT_PUBLISHED(doc.status);
+        const change = await decide(doc, session);
+        if (!change) {
+          result = adminFromDoc(doc);
+          return;
+        }
         const now = new Date();
         const version = doc.version ?? 1;
+        const { status, cancellation } = change.set;
         const updated = await this.events.findOneAndUpdate(
-          { _id: id, status: 'published', ...atVersion(version) },
-          { $set: { status: 'draft', version: version + 1, updatedAt: now } },
+          { _id: id, status: doc.status, ...atVersion(version) },
+          { $set: { status, version: version + 1, updatedAt: now, ...(cancellation ? { cancellation: { at: now.toISOString(), ...cancellation } } : {}) } },
           { session, returnDocument: 'after' },
         );
-        if (!updated) throw new ConflictError('event changed while unpublishing; read it again');
+        if (!updated) throw new ConflictError('event changed meanwhile; read it again');
         const ev = adminFromDoc(updated);
         await this.audit.insertOne(
-          {
-            _id: randomUUID(),
-            at: now,
-            actor,
-            action: 'event.unpublished',
-            target: { kind: 'event', id, name: ev.name, businessId: ev.businessId },
-            reason,
-          },
+          { _id: randomUUID(), at: now, actor, action: change.action, target: { kind: 'event', id, name: ev.name, businessId: ev.businessId }, reason },
           { session },
         );
-        const envelope = buildUnpublishedEnvelope(ev, ev.businessId, now);
-        await this.outbox.insertOne(newOutboxDoc(EVENT_UNPUBLISHED_SUBJECT, envelope.id, envelope, traceparent, now), { session });
+        const envelope = change.envelope(ev, now);
+        await this.outbox.insertOne(newOutboxDoc(change.subject, envelope.id, envelope, traceparent, now), { session });
         result = ev;
       });
-      if (!result) throw new Error('unpublish transaction committed without a result');
+      if (!result) throw new Error('admin action committed without a result');
       return result;
     } finally {
       await session.endSession();
@@ -591,12 +654,12 @@ export class MemoryEventsRepo implements EventsRepo {
   }
 
   async list(q: ListQuery, now = new Date()): Promise<Page> {
-    if (q.status === 'draft') return EMPTY;
+    if (q.status && q.status !== 'published') return EMPTY;
     const after = q.cursor ? decodeCursor(q.cursor) : null;
     const from = listFrom(q, now).toISOString();
     const key = q.city ? cityKey(q.city) : undefined;
     const sorted = [...this.byId.values()]
-      .filter((e) => e.status !== 'draft' && (!q.status || e.status === q.status))
+      .filter((e) => e.status === 'published')
       .filter((e) => e.startsAt >= from && (!key || e.cityKey === key))
       .sort((a, b) => a.startsAt.localeCompare(b.startsAt) || a.id.localeCompare(b.id))
       .filter((e) => !after || e.startsAt > after.s || (e.startsAt === after.s && e.id > after.i));
@@ -673,18 +736,32 @@ export class MemoryEventsRepo implements EventsRepo {
     const ev = this.byId.get(id);
     if (!ev?.businessId) throw NOT_FOUND(id);
     if (ev.status !== 'published') throw NOT_PUBLISHED(ev.status);
-    const stored: StoredEvent = { ...ev, status: 'draft', version: ev.version + 1, updatedAt: now.toISOString() };
-    this.byId.set(id, stored);
+    return this.adminAct({ ...ev, businessId: ev.businessId }, UNPUBLISH, actor, reason, traceparent, now);
+  }
+
+  async cancel(id: string, actor: Actor, reason: string, traceparent?: string, now = new Date()): Promise<AdminEvent> {
+    const ev = this.byId.get(id);
+    if (!ev?.businessId) throw NOT_FOUND(id);
+    if (ev.status === 'cancelled') return { ...shown(ev), businessId: ev.businessId };
+    if (ev.status === 'draft' && !this.audit.some((a) => a.target.id === id && a.action === 'event.unpublished')) throw NOT_CANCELLABLE();
+    return this.adminAct({ ...ev, businessId: ev.businessId }, cancelFor(reason), actor, reason, traceparent, now);
+  }
+
+  private adminAct(ev: StoredEvent & { businessId: string }, change: AdminChange, actor: Actor, reason: string, traceparent: string | undefined, now: Date): AdminEvent {
+    const at = now.toISOString();
+    const { status, cancellation } = change.set;
+    const stored: StoredEvent = { ...ev, status, version: ev.version + 1, updatedAt: at, ...(cancellation ? { cancellation: { at, ...cancellation } } : {}) };
+    this.byId.set(ev.id, stored);
     const result = { ...shown(stored), businessId: ev.businessId };
     this.audit.push({
       id: randomUUID(),
-      at: now.toISOString(),
+      at,
       actor,
-      action: 'event.unpublished',
-      target: { kind: 'event', id, name: result.name, businessId: ev.businessId },
+      action: change.action,
+      target: { kind: 'event', id: ev.id, name: result.name, businessId: ev.businessId },
       reason,
     });
-    this.outbox.push({ subject: EVENT_UNPUBLISHED_SUBJECT, payload: buildUnpublishedEnvelope(result, ev.businessId, now), traceparent });
+    this.outbox.push({ subject: change.subject, payload: change.envelope(result, now), traceparent });
     return result;
   }
 

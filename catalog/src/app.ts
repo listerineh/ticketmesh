@@ -3,9 +3,12 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, 
 import { context, propagation } from '@opentelemetry/api';
 import { ZodError } from 'zod';
 import {
+  type Actor,
+  type AdminEvent,
   AdminListQuery,
   AuditQuery,
   BusinessListQuery,
+  CancelInput,
   type Caller,
   ConflictError,
   EventCreate,
@@ -15,6 +18,7 @@ import {
   IncompleteError,
   InvalidCursorError,
   ListQuery,
+  NotCancellableError,
   NotDraftError,
   NotFoundError,
   NotPublishedError,
@@ -116,6 +120,7 @@ export function buildApp(deps: AppDeps): App {
     if (err instanceof VersionConflictError) return sendError(reply, req, 409, 'version_conflict', err.message);
     if (err instanceof NotDraftError) return sendError(reply, req, 409, 'event_not_draft', err.message);
     if (err instanceof NotPublishedError) return sendError(reply, req, 409, 'event_not_published', err.message);
+    if (err instanceof NotCancellableError) return sendError(reply, req, 409, 'event_not_cancellable', err.message);
     if (err instanceof IncompleteError) return sendError(reply, req, 422, 'event_incomplete', err.message, { missing: err.missing });
     if (err instanceof NotFoundError) return sendError(reply, req, 404, 'not_found', err.message);
     if (err instanceof ForbiddenError) return sendError(reply, req, 403, 'forbidden', err.message);
@@ -215,27 +220,43 @@ export function buildApp(deps: AppDeps): App {
     return ev ?? sendError(reply, req, 404, 'not_found', `event ${req.params.id} not found`);
   });
 
-  // C22: an admin takes a published event off sale (`POST /v1/admin=role:admin` at the sidecar).
-  // The audit row names the admin by the token's `sub` and `email` (X-User-Id, X-User-Email).
-  app.post<{ Params: { id: string } }>('/v1/admin/events/:id/unpublish', async (req, reply) => {
+  // C22 and C23: what an admin does to an event, with a reason (`POST /v1/admin=role:admin` at the
+  // sidecar). The audit row names the admin by the token's `sub` and `email` (X-User-Id,
+  // X-User-Email).
+  const adminAction = async (
+    req: FastifyRequest<{ Params: { id: string } }>,
+    reply: FastifyReply,
+    parse: (body: unknown) => { reason: string },
+    act: (id: string, actor: Actor, reason: string, traceparent?: string) => Promise<AdminEvent>,
+  ) => {
     const caller = adminCaller(req, reply);
     if (!caller) return reply;
     const email = req.headers['x-user-email'];
     if (typeof email !== 'string' || email === '') {
       return sendError(reply, req, 403, 'insufficient_role', 'the audit log names the admin by email; the token has none');
     }
-    const { reason } = UnpublishInput.parse(req.body ?? {});
+    const { reason } = parse(req.body ?? {});
     const carrier: Record<string, string> = {};
     propagation.inject(context.active(), carrier);
-    const ev = await deps.repo.unpublish(req.params.id, { id: caller.userId, email }, reason, carrier.traceparent);
+    const ev = await act(req.params.id, { id: caller.userId, email }, reason, carrier.traceparent);
     try {
       await deps.onPublished?.();
     } catch (err) {
-      // The unpublish is committed; the outbox row waits for the next tick.
-      req.log.error({ err }, 'outbox drain after unpublish failed');
+      // The change is committed; the outbox row waits for the next tick.
+      req.log.error({ err }, 'outbox drain after an admin action failed');
     }
     return ev;
-  });
+  };
+
+  // C22: takes a published event off sale; it is a draft again.
+  app.post<{ Params: { id: string } }>('/v1/admin/events/:id/unpublish', (req, reply) =>
+    adminAction(req, reply, (body) => UnpublishInput.parse(body), (...args) => deps.repo.unpublish(...args)),
+  );
+
+  // C23: cancels an event for good; a second call answers the same event.
+  app.post<{ Params: { id: string } }>('/v1/admin/events/:id/cancel', (req, reply) =>
+    adminAction(req, reply, (body) => CancelInput.parse(body), (...args) => deps.repo.cancel(...args)),
+  );
 
   // C24: the audit log, newest first.
   app.get('/v1/admin/audit', async (req, reply) => {
@@ -292,7 +313,8 @@ export function buildApp(deps: AppDeps): App {
   // Public event pages use the slug (TicketStudio's /events/{slug}).
   app.get<{ Params: { slug: string } }>('/v1/events/slug/:slug', publicRead, async (req, reply) => {
     const ev = await deps.repo.getBySlug(req.params.slug);
-    // Public reads never show a draft (decided 2026-12-09): it is not found until published.
+    // Public reads never show a draft (decided 2026-12-09): it is not found until published. A
+    // cancelled event is: it says so, and why (C23).
     if (!ev || ev.status === 'draft') return sendError(reply, req, 404, 'not_found', `event ${req.params.slug} not found`);
     return ev;
   });

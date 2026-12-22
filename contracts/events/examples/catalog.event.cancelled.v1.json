@@ -1,0 +1,15 @@
+{
+  "specversion": "1.0",
+  "id": "7c1d5b2e-3f4a-4b6c-8d9e-0f1a2b3c4d5e",
+  "type": "ticketmesh.catalog.event.cancelled.v1",
+  "source": "/catalog",
+  "time": "2026-12-22T15:00:00Z",
+  "subject": "e0000000-0000-4000-8000-000000000001",
+  "datacontenttype": "application/json",
+  "data": {
+    "eventId": "e0000000-0000-4000-8000-000000000001",
+    "businessId": "c0000000-0000-4000-8000-000000000001",
+    "version": 3,
+    "reason": "The artist is ill and the date cannot be moved. Every ticket is refunded."
+  }
+}

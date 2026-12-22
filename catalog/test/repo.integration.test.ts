@@ -141,6 +141,26 @@ describe.skipIf(!url)('MongoEventsRepo (integration)', () => {
     expect(JSON.stringify(plan)).toContain('business_at');
   });
 
+  it('cancels in one transaction, once, even with two admins at the same time (C23)', async () => {
+    const biz = randomUUID();
+    const owner = { userId: 'org-1', businessId: biz };
+    const actor = { id: randomUUID(), email: 'admin@sample.test' };
+    const slug = `cancel-${biz.slice(0, 8)}`;
+    const ev = await repo.create(eventInput({ slug }), owner);
+    await expect(repo.cancel(ev.id, actor, 'too early')).rejects.toThrow('never published');
+    await repo.publish(ev.id, owner);
+    await repo.unpublish(ev.id, actor, 'off sale first');
+    const [a, b] = await Promise.all([repo.cancel(ev.id, actor, 'one'), repo.cancel(ev.id, actor, 'two')]);
+    expect(a).toEqual(b);
+    expect(a).toMatchObject({ status: 'cancelled', version: 4, businessId: biz });
+    expect(['one', 'two']).toContain(a.cancellation?.reason);
+    expect((await repo.getBySlug(slug))?.cancellation).toEqual(a.cancellation);
+    expect((await repo.auditList({ event: ev.id, limit: 10 })).items.map((e) => e.action)).toEqual(['event.cancelled', 'event.unpublished']);
+    expect(await db.collection('outbox').countDocuments({ subject: 'catalog.event.cancelled', 'payload.subject': ev.id })).toBe(1);
+    await expect(repo.publish(ev.id, owner)).rejects.toThrow('cancelled, not draft');
+    expect((await repo.list({ status: 'cancelled', limit: 100 })).items).toEqual([]);
+  });
+
   it('the public list never has a draft', async () => {
     const draft = await repo.create(eventInput({ slug: `hidden-${randomUUID().slice(0, 8)}` }), member);
     const seen: string[] = [];

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/listerineh/ticketmesh/contracts/http/admin.audit-page.v1.schema.json",
   "title": "admin.audit-page v1",
-  "description": "What admins did, newest first: a page of audit rows, each with when, who (`actor` id and email, from the token), the action, its target (an event, with its name and business as they were) and the reason, and the opaque cursor of the next page or null. Append-only: a row is written in the same transaction as its action and never changes. `event` and `business` (ids) filter; `limit` is 1 to 100, 50 by default; a cursor that is not one of ours is 400 `invalid_cursor`. Admins only (403 `insufficient_role`). Contract: C24. Sent by ticketmesh: GET /v1/admin/audit → 200. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "description": "Superseded by v2, which adds the action `event.cancelled`. What admins did, newest first: a page of audit rows and the opaque cursor of the next page or null. Admins only. Contract: C24. Sent by ticketmesh: superseded: GET /v1/admin/audit answers admin.audit-page v2 from F6 slice (c). Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
   "type": "object",
   "properties": {
     "items": {
