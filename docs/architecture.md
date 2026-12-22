@@ -357,6 +357,28 @@ How the sidecar sits next to its service:
 - **Live availability, the exception (C3):** `inventory.availability.changed` is not an outbox event. Each transaction that changes an event's seats or zones bumps `event_inventory.availability_seq` as its last statement (the row lock lasts only until commit, so numbers follow commit order) and, after commit, publishes what it changed: on **core NATS** locally, fire and forget; on GCP to the `inventory` Pub/Sub topic, synchronously with a 2 s deadline (Cloud Run may freeze an instance once it has answered). A lost or late message is a gap the page fills by reading C2 again, which answers the `seq` its state includes. The notifier sends each change to the event's public channel, `GET /v1/notifications/events/{eventId}/ws`: anonymous and read-only, at most 4 sockets per client address and event (the gateway's `X-Client-Ip`) and 10,000 per instance, 429 before the upgrade.
 - **Inbox:** each consumer stores processed `event.id` values in the same transaction as its effect. Duplicates are acked and skipped. This is the dedup that holds on both transports.
 
+### Taking an event off sale (phase 13, ADR 0014)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Admin
+    participant C as catalog
+    participant N as JetStream CATALOG
+    participant I as inventory
+    participant P as Seat maps open on the event
+    A->>C: POST /v1/admin/events/{id}/unpublish {reason}
+    Note over C: one transaction:<br/>published → draft, audit row,<br/>outbox catalog.event.unpublished
+    C-->>A: 200, the event as a draft
+    C-)N: catalog.event.unpublished
+    N-)I: at least once
+    Note over I: 1. close the event: new holds are 404,<br/>one already under way is refused at its commit
+    Note over I: 2. release the open holds (inbox row);<br/>sold seats stay sold
+    I-)P: the freed seats, through notifier's event channel
+```
+
+The public reads answer 404 for the event from catalog's commit on (a copy cached at the edge can live for its `s-maxage`, 60 s). A paid order still names it, from its own snapshot. Publishing it again reopens the same seats.
+
 ### The payment saga (choreography, ADR 0007)
 
 ```mermaid
