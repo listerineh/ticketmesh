@@ -1,6 +1,7 @@
 // Guards contracts/http (slice g): a v1 schema may only gain an optional field, or change its
 // prose (title, description, examples). Anything else (a field removed, renamed, retyped or made
-// required, a stricter or looser rule, a file removed) belongs in a v2 file beside v1.
+// required, a stricter or looser rule, a file removed) belongs in a v2 file beside v1. The options
+// of a `oneOf` are compared one by one, in order, by the same rule: none added, removed or moved.
 //
 //   node contracts/tools/http-compat.mjs origin/main   # compare the working tree with a git ref
 //
@@ -31,6 +32,8 @@ export function breakingChanges(before, after, at = '') {
           if (required.has(name)) out.push(`${path}/${name}: added as required`);
         } else out.push(...breakingChanges(before[key][name], after[key][name], `${path}/${name}`));
       }
+    } else if (key === 'oneOf' && sameLength(before[key], after[key])) {
+      before[key].forEach((option, i) => out.push(...breakingChanges(option, after[key][i], `${path}/${i}`)));
     } else if (!(key in after)) out.push(`${path}: removed`);
     else if (!(key in before)) out.push(`${path}: added`);
     else out.push(...breakingChanges(before[key], after[key], path));
@@ -38,6 +41,7 @@ export function breakingChanges(before, after, at = '') {
   return out;
 }
 
+const sameLength = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length;
 const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 function main(ref) {
