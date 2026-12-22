@@ -13,8 +13,8 @@ The source of truth for messages between services. Producers and consumers each 
 | `orders.order.paid` | [`events/orders.order.paid.v1.schema.json`](events/orders.order.paid.v1.schema.json) | orders | notifier; promotions from phase 15 slice d (counts each order with a code once toward its results, C19); since phase 15 it carries an optional `referral` (code, discount, tickets), and `paymentId` is absent on a free order |
 | `orders.order.cancelled` | [`events/orders.order.cancelled.v1.schema.json`](events/orders.order.cancelled.v1.schema.json) | orders | notifier, promotions (gives a code's reserved tickets back) |
 | `orders.order.expired` | [`events/orders.order.expired.v1.schema.json`](events/orders.order.expired.v1.schema.json) | orders | notifier, promotions (the same) |
-| `orders.order.refunded` | [`events/orders.order.refunded.v1.schema.json`](events/orders.order.refunded.v1.schema.json) | orders | notifier |
-| `orders.refund.requested` | [`events/orders.refund.requested.v1.schema.json`](events/orders.refund.requested.v1.schema.json) | orders | payments |
+| `orders.order.refunded` | [`events/orders.order.refunded.v1.schema.json`](events/orders.order.refunded.v1.schema.json) | orders | notifier; since phase 13 (task c3) it may carry an optional `refund`, the cause and the admin's reason (C25), which orders sends from c4 |
+| `orders.refund.requested` | [`events/orders.refund.requested.v1.schema.json`](events/orders.refund.requested.v1.schema.json) | orders | payments; the reason `event_cancelled` is accepted since phase 13 (task c3) and sent from c4 |
 | `payments.payment.succeeded` | [`events/payments.payment.succeeded.v1.schema.json`](events/payments.payment.succeeded.v1.schema.json) | payments | orders |
 | `payments.payment.failed` | [`events/payments.payment.failed.v1.schema.json`](events/payments.payment.failed.v1.schema.json) | payments | orders |
 | `payments.payment.refunded` | [`events/payments.payment.refunded.v1.schema.json`](events/payments.payment.refunded.v1.schema.json) | payments | orders |
