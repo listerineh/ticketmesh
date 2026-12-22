@@ -35,5 +35,5 @@ Every fact needed already travels as a message. Two limits shape the design:
 - One more service, database and sidecar in Compose and CI, and a ninth image.
 - The gateway routes to it since d3, so its `/readyz`, which asks every upstream, answers 503 while `reporting` is down. Sales go on: the gateway's health check is `/healthz`, and each upstream has its own breaker.
 - The log grows with sales and is never trimmed. A row is a few hundred bytes to a few kilobytes (a published event carries its layout). Trimming it, if it ever matters, means giving up rebuilds beyond that date.
-- The numbers run behind the sales by the outbox relay plus one transaction. The target is 5 s at p95 on the local stack, measured by `e2e/reports_test.go` since task d3.
+- The numbers run behind the sales by the outbox relay plus one transaction. The target is 5 s at p95 on the local stack, measured by `e2e/reports_test.go` since task d3: 552 ms on 2026-12-22.
 - On GCP it scales to zero, with its database on the shared Postgres VM, so it is expected to add no fixed cost. Its Pub/Sub route is not built yet: it comes with `promotions`' own, before the first deploy.
