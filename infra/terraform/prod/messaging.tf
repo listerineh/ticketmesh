@@ -1,5 +1,5 @@
 # Events between services (ADR 0009). Routing mirrors the NATS consumers:
-# inventory <- catalog.event.published / catalog.event.unpublished, orders <- payments.payment.*,
+# inventory <- catalog.event.published / .unpublished / .cancelled, orders <- payments.payment.*,
 # payments <- orders.order.placed / orders.refund.requested,
 # notifier <- the four final order states, and inventory.availability.changed
 # for the events' public channels (C3; the notifier runs as one instance, so
@@ -25,7 +25,7 @@ module "messaging" {
     inventory-catalog = {
       topic       = "catalog"
       service_uri = local.url.inventory
-      subjects    = ["catalog.event.published", "catalog.event.unpublished"]
+      subjects    = ["catalog.event.published", "catalog.event.unpublished", "catalog.event.cancelled"]
     }
     orders-payments = {
       topic       = "payments"

@@ -36,9 +36,9 @@ type Materializer interface {
 }
 
 // Subjects are the catalog subjects inventory consumes.
-var Subjects = []string{events.EventPublishedSubject, events.EventUnpublishedSubject}
+var Subjects = []string{events.EventPublishedSubject, events.EventUnpublishedSubject, events.EventCancelledSubject}
 
-// Processor handles catalog.event.published and catalog.event.unpublished.
+// Processor handles catalog.event.published, .unpublished and .cancelled.
 // It knows nothing about NATS or Pub/Sub, so every branch is testable with
 // plain bytes.
 type Processor struct {
@@ -61,15 +61,18 @@ func (p Processor) Process(ctx context.Context, body []byte) Result {
 	if err != nil {
 		return Result{Outcome: Poison, Err: err}
 	}
-	if typ == events.EventUnpublishedType {
-		return p.unpublished(ctx, body)
+	switch typ {
+	case events.EventUnpublishedType, events.EventCancelledType:
+		return p.closed(ctx, body)
+	default:
+		return p.published(ctx, body)
 	}
-	return p.published(ctx, body)
 }
 
-// unpublished closes the event, then releases its open holds (store.CloseEvent).
-func (p Processor) unpublished(ctx context.Context, body []byte) Result {
-	ev, err := events.DecodeEventUnpublished(body)
+// closed, for an unpublish or a cancel, closes the event, then releases its
+// open holds (store.CloseEvent).
+func (p Processor) closed(ctx context.Context, body []byte) Result {
+	ev, err := events.DecodeEventClosed(body)
 	if err != nil {
 		return Result{Outcome: Poison, MessageID: ev.ID, Err: err}
 	}

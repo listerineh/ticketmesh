@@ -9,7 +9,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// An unpublish (catalog.event.unpublished, C22) runs in two transactions,
+// An unpublish (catalog.event.unpublished, C22) or a cancel
+// (catalog.event.cancelled, C23) runs in two transactions,
 // in this order, so that no hold outlives it without either one locking the
 // event row for long (holds of a flash sale take that lock only at their end):
 //
@@ -21,11 +22,11 @@ import (
 // A redelivery after step 1 alone finds the event closed (CloseEvent is a
 // no-op) and does step 2, whose inbox row makes it run once.
 
-// ErrUnknownEvent: the unpublish arrived before the event was materialised.
+// ErrUnknownEvent: the unpublish or cancel arrived before the event was materialised.
 // The caller retries it; the publish comes first from the same stream.
-var ErrUnknownEvent = errors.New("store: unpublish of an event not materialised yet")
+var ErrUnknownEvent = errors.New("store: close of an event not materialised yet")
 
-// CloseEvent takes the event off sale unless a newer publish or unpublish
+// CloseEvent takes the event off sale unless a newer message
 // (by catalog time) was applied already.
 func (s *Store) CloseEvent(ctx context.Context, eventID string, at time.Time) error {
 	tag, err := s.pool.Exec(ctx,

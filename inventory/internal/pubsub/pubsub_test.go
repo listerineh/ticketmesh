@@ -126,7 +126,7 @@ func TestPushTakesEverySubjectInventoryConsumes(t *testing.T) {
 	h := PushHandler(consumer.Subjects, func(context.Context, []byte) consumer.Result {
 		return consumer.Result{Outcome: consumer.Ack}
 	}, slog.New(slog.DiscardHandler))
-	for _, subj := range []string{"catalog.event.published", "catalog.event.unpublished"} {
+	for _, subj := range []string{"catalog.event.published", "catalog.event.unpublished", "catalog.event.cancelled"} {
 		if s := push(t, h, envelope(t, subj, []byte(`{}`), 1), google); s != 204 {
 			t.Fatalf("%s: status %d", subj, s)
 		}

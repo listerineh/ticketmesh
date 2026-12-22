@@ -126,22 +126,29 @@ func TestProcessCarriesLimits(t *testing.T) {
 	}
 }
 
-func unpublishedExample(t *testing.T) []byte {
+func closingExample(t *testing.T, name string) []byte {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join("..", "..", "..", "contracts", "events", "examples", "catalog.event.unpublished.v1.json"))
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "contracts", "events", "examples", name+".v1.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return b
 }
 
-func TestProcessUnpublished(t *testing.T) {
+// An unpublish and a cancel close the event the same way (C22, C23).
+func TestProcessClosesAnEvent(t *testing.T) {
+	for _, name := range []string{"catalog.event.unpublished", "catalog.event.cancelled"} {
+		t.Run(name, func(t *testing.T) { processCloses(t, closingExample(t, name)) })
+	}
+}
+
+func processCloses(t *testing.T, example []byte) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 21, 15, 0, 1, 0, time.UTC)
 	fs := &fakeStore{seen: map[string]bool{}}
 	p := Processor{Store: fs, Consumer: "inventory", Now: func() time.Time { return now }}
 
-	first := p.Process(ctx, unpublishedExample(t))
+	first := p.Process(ctx, example)
 	if first.Outcome != Ack || first.Duplicate {
 		t.Fatalf("first: %+v", first)
 	}
@@ -149,18 +156,18 @@ func TestProcessUnpublished(t *testing.T) {
 		t.Fatalf("closed %v, released at %v", fs.closed, fs.releasedAt)
 	}
 	// A redelivery closes again (a no-op in the store) and acks as a duplicate.
-	if again := p.Process(ctx, unpublishedExample(t)); again.Outcome != Ack || !again.Duplicate {
+	if again := p.Process(ctx, example); again.Outcome != Ack || !again.Duplicate {
 		t.Fatalf("redelivery: %+v", again)
 	}
 
 	// The publish has not arrived yet: retry, never dead-letter at once.
 	early := Processor{Store: &fakeStore{seen: map[string]bool{}, closeErr: store.ErrUnknownEvent}, Consumer: "inventory"}
-	if res := early.Process(ctx, unpublishedExample(t)); res.Outcome != Retry || !errors.Is(res.Err, store.ErrUnknownEvent) {
+	if res := early.Process(ctx, example); res.Outcome != Retry || !errors.Is(res.Err, store.ErrUnknownEvent) {
 		t.Fatalf("unknown event: %+v", res)
 	}
-	bad := strings.Replace(string(unpublishedExample(t)), `"version": 3`, `"version": 1`, 1)
+	bad := strings.Replace(string(example), `"version": 3`, `"version": 1`, 1)
 	if res := p.Process(ctx, []byte(bad)); res.Outcome != Poison {
-		t.Fatalf("invalid unpublish must be poison: %+v", res)
+		t.Fatalf("an invalid message must be poison: %+v", res)
 	}
 	if res := p.Process(ctx, []byte("not json")); res.Outcome != Poison {
 		t.Fatalf("not JSON must be poison: %+v", res)
