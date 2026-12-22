@@ -94,6 +94,14 @@ flowchart LR
     promodb[(Postgres<br/><sub>published events, referral codes,<br/>visits, redemptions, paid orders</sub>)]
     promo --- promodb
 
+    subgraph reportpod[reporting · mismo namespace de red]
+        rsc[sidecar<br/><sub>Go · :4000</sub>]
+        rep[reporting<br/><sub>Go · 127.0.0.1:8086</sub>]
+        rsc -->|loopback| rep
+    end
+    repdb[(Postgres<br/><sub>message log, events, blocks,<br/>orders, failed payments</sub>)]
+    rep --- repdb
+
     pay[payments<br/><sub>Python · FastAPI · solo health</sub>]
     paydb[(Postgres<br/><sub>pagos, inbox, outbox</sub>)]
     pay --- paydb
@@ -123,14 +131,15 @@ flowchart LR
     gw -->|/v1/orders| osc
     gw -->|/v1/notifications · WebSocket| nsc
     gw -->|/v1/auth, /.well-known| auth
-    sc & isc & psc & osc & nsc -.->|JWKS, en caché| auth
+    sc & isc & psc & rsc & osc & nsc -.->|JWKS, en caché| auth
     ord -.->|client_credentials| auth
 
     ord ==>|gRPC sobre h2c · token de servicio| isc
     ord ==>|/internal/referrals · token de servicio| psc
     cat ==>|relay del outbox| nats
-    nats ==>|catalog.event.published| inv & promo
+    nats ==>|catalog.event.published| inv & promo & rep
     nats ==>|orders.order.paid · cancelled · expired| promo
+    nats ==>|orders.order.paid · refunded<br/>orders.refund.requested<br/>payments.payment.failed| rep
     inv -.->|inventory.availability.changed · core NATS| nats
     nats -.->|inventory.availability.changed| notif
     ord ==>|relay del outbox| nats
@@ -515,6 +524,7 @@ Las validaciones de Terraform rechazan una región de pago, un disco que pase lo
 | [`catalog`](catalog/) | Node 22 · TypeScript · Fastify | API de MongoDB | Eventos y layout del mapa de asientos, la biblioteca de locales de cada negocio, paginación por cursor. Publicar escribe en un outbox transaccional, y un relay lo envía a NATS. | listo |
 | [`inventory`](inventory/) | Go | Postgres | Crea los asientos a partir de `catalog.event.published` (inbox, DLQ). API de disponibilidad. Holds de asientos: atómicos, idempotentes, con TTL y barrido. gRPC `Hold/Confirm/Release/Get` para servicios. | listo |
 | [`promotions`](promotions/) | Go | Postgres | Los códigos de referido de un negocio en sus eventos publicados (C16): únicos en toda la plataforma, con descuento fijo o porcentual y un tope opcional. Un enlace abierto (C17, público) responde el evento del código y cuenta una visita por visitante y día. Sabe de qué negocio es cada evento y su slug por `catalog.event.published`. Un canje reserva las entradas de una orden contra el tope, todo o nada, y una orden cancelada o expirada las devuelve (C18). Cuenta una vez cada orden pagada con código y responde los resultados por código, con como mucho 100 códigos por evento (C19). | listo |
+| [`reporting`](reporting/) | Go | Postgres | Lo que vende la plataforma, contado a partir de los mensajes de catalog, orders y payments ([ADR 0015](docs/adr/0015-reporting-service.md)). Guarda su propio registro de esos mensajes, sin el id del comprador, cuenta cada uno una sola vez en el orden en que lleguen y puede volver a contar el registro entero (`reporting rebuild`). Solo escucha: ningún servicio lo espera. | 🚧 cuenta; falta su API |
 | [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Colocación idempotente de órdenes (`Idempotency-Key`) sobre holds por gRPC, token de servicio, outbox → NATS. La saga de pagos: confirmar, liberar, reembolsar, expirar. Órdenes desde el hold del propio comprador (C5, fase 12). Las órdenes del comprador, de la más nueva a la más vieja, con un cursor keyset opaco (`GET /v1/orders`, C6). Una orden con precio de código de referido: una cotización, un precio congelado, órdenes gratis pagadas sin pago (C18, fase 15, en curso). Cuando se cancela un evento, reembolsa una vez cada orden pagada y da los conteos a los admins (C23, fase 13). | listo |
 | [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Cobros y reembolsos a partir de eventos de órdenes, idempotentes por orden y por pago. Proveedor simulado elegido por token, con fallos transitorios. | listo |
 | [`notifier`](notifier/) | Node 22 · TypeScript · Fastify | API de MongoDB | El resultado de cada orden al comprador por WebSocket (ticket de un solo uso), API de historial, reparto entre réplicas por NATS core. | listo |
@@ -571,7 +581,7 @@ Las validaciones de Terraform rechazan una región de pago, un disco que pase lo
   - CI guarda una caché de capas por servicio: construir y arrancar toma 80 s con caché, contra 169 s antes.
 - **Cadena de suministro:**
   - `govulncheck`, `npm audit` y `pip-audit` (sobre un export del lock con hashes) corren en CI;
-  - Trivy escanea todas las imágenes (ocho con promotions) y sus Dockerfiles en CI y falla ante cualquier HIGH o CRITICAL con arreglo; se guarda un SBOM CycloneDX por imagen como artefacto;
+  - Trivy escanea todas las imágenes (nueve con reporting) y sus Dockerfiles en CI y falla ante cualquier HIGH o CRITICAL con arreglo; se guarda un SBOM CycloneDX por imagen como artefacto;
   - Dependabot propone cada semana parches de las imágenes base, de Compose y de las acciones de CI, tras 14 días de espera;
   - los lockfiles se verifican;
   - las llaves de firma viven en volúmenes o Secret Manager, nunca en el repo.
@@ -629,6 +639,7 @@ Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus*
 | `make test-identity-it` | Integración de identity con un Postgres desechable |
 | `make test-inventory-it` | Integración de inventario con Postgres y NATS JetStream desechables |
 | `make test-promotions-it` | Integración de promotions con un Postgres desechable |
+| `make test-reporting-it` | Integración de reporting con un Postgres y un NATS JetStream desechables |
 | `make test-orders-it` | Tests de orders (unitarios, integración, saga, gRPC real) con un Postgres desechable |
 | `make test-payments-it` | Tests de payments (unitarios, contrato, integración) con un Postgres desechable |
 | `make test-notifier-it` | Tests del notifier (unitarios, contrato, WebSockets reales, MongoDB) con un MongoDB desechable |
@@ -653,6 +664,7 @@ identity/     servicio auth + sidecar en Go (un módulo, dos binarios)
 catalog/      servicio de eventos en Node/TS + relay del outbox
 inventory/    inventario de asientos en Go: consumidor NATS con inbox, holds por HTTP y gRPC
 promotions/   códigos de referido, visitas, canjes y resultados en Go (C16–C19): consumidor NATS de eventos publicados y de órdenes
+reporting/    ventas y problemas para admins y negocios en Go: un registro de mensajes y los números contados a partir de él
 orders/       servicio de órdenes en Python (FastAPI, uv): colocación idempotente, saga de pagos, outbox
 payments/     servicio de pagos en Python (uv): proveedor simulado, inbox, outbox
 notifier/     notificaciones en Node/TS: consumidor de JetStream, WebSocket con tickets de un solo uso
@@ -684,7 +696,7 @@ docs/         spec, arquitectura, plan, ADRs, hechos verificados
 | 13 | Ciclo de vida del evento y controles de admin: volver a borrador, cancelar con reembolsos, registro de auditoría | 🚧 en curso: slice (a), todos los negocios para los admins (C20), listo el 2026-12-21; slice (b), volver a borrador y el registro de auditoría (C21, C22, C24, [ADR 0014](docs/adr/0014-unpublish-and-the-audit-log.md)), listo el 2026-12-22, con cada orden guardando una copia de su evento; slice (c), cancelar con reembolsos (C23, C25), listo el 2026-12-22: un admin cancela un evento de forma definitiva, `inventory` lo cierra y `orders` reembolsa cada orden pagada con el motivo del admin; falta la fila de auditoría de un negocio nuevo |
 | 14 | Descubrimiento: por ciudad y por distancia, datos públicos del evento cacheados en el borde | ✅ lista (F4 de TicketStudio, 2026-12-14): listas por ciudad y ciudades a la venta, un pin en locales y eventos (C15), cerca de un punto (C14), cabeceras de caché con ETag en las lecturas públicas; p95 bajo 6 ms a 200 lecturas/s |
 | 15 | Referidos y descuentos, fijos o porcentuales, incluidas entradas gratis (servicio nuevo `promotions`) | ✅ lista (F5 de TicketStudio, 2026-12-16): códigos por evento (C16), las visitas del enlace (C17), el descuento que pone `orders`, con órdenes gratis (C18), resultados por código (C19); [ADR 0013](docs/adr/0013-promotions-service.md) |
-| 16 | Reportería: ventas, ocupación, referidos, ingresos de la plataforma (servicio nuevo `reporting`) | 🗓 planificada |
+| 16 | Reportería: ventas, ocupación, referidos, ingresos de la plataforma (servicio nuevo `reporting`) | 🚧 en curso con la slice (d) de F6 de TicketStudio: el servicio que guarda los mensajes y los cuenta ([ADR 0015](docs/adr/0015-reporting-service.md)) está construido; siguen sus lecturas y las páginas de la consola |
 | 17 | Una pasarela de pagos real (checkout alojado, webhooks firmados, 3-D Secure) detrás de un puerto de proveedor | 🗓 planificada |
 | 18 | Modelo de datos y analítica: contratos de datos, modelo dimensional, DuckDB / BigQuery, reglas de datos personales | 🗓 planificada |
 | 19 | Entradas y transferencia: una orden pagada emite entradas de una cuenta; un comprador entrega una entrada a otra cuenta | 🗓 planificada |

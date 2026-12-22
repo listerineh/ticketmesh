@@ -19,6 +19,9 @@ flowchart TB
         subgraph pp["promotions pod"]
             promosc["<b>promotions-sidecar</b><br/><sub>[Container: Go]</sub>"] --> promo["<b>promotions</b><br/><sub>[Container: Go]<br/>referral codes, visits,<br/>redemptions, results per code</sub>"]
         end
+        subgraph pr["reporting pod"]
+            repsc["<b>reporting-sidecar</b><br/><sub>[Container: Go]</sub>"] --> rep["<b>reporting</b><br/><sub>[Container: Go]<br/>a log of messages, and<br/>the sales counted from it</sub>"]
+        end
         auth["<b>auth</b><br/><sub>[Container: Go]<br/>users, businesses, RS256 tokens,<br/>refresh tokens, JWKS</sub>"]
         keygen["<b>auth-keygen</b><br/><sub>[Container: Go, one-shot]<br/>first signing key</sub>"]
         pay["<b>payments</b><br/><sub>[Container: Python]<br/>charges, refunds;<br/>events only, no HTTP API</sub>"]
@@ -27,6 +30,7 @@ flowchart TB
         orddb[("<b>orders-db</b><br/><sub>[Postgres]</sub>")]
         paydb[("<b>payments-db</b><br/><sub>[Postgres]</sub>")]
         promodb[("<b>promotions-db</b><br/><sub>[Postgres]</sub>")]
+        repdb[("<b>reporting-db</b><br/><sub>[Postgres]</sub>")]
         mongo[("<b>mongo</b><br/><sub>[MongoDB 8]</sub>")]
         subgraph obs["telemetry"]
             otel["<b>otel-collector</b><br/><sub>[Container]</sub>"] --> jaeger["<b>jaeger</b><br/><sub>[traces]</sub>"]
@@ -49,4 +53,5 @@ flowchart TB
     ord -->|SQL| orddb
     pay -->|SQL| paydb
     promo -->|SQL| promodb
+    rep -->|SQL| repdb
     cat & notif -->|MongoDB wire| mongo

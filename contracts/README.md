@@ -6,17 +6,17 @@ The source of truth for messages between services. Producers and consumers each 
 
 | Subject | Schema | Producer | Consumers |
 |---|---|---|---|
-| `catalog.event.published` | [`events/catalog.event.published.v1.schema.json`](events/catalog.event.published.v1.schema.json), [v2](events/catalog.event.published.v2.schema.json) (both with an optional `businessId` since phase 15) | catalog | inventory; promotions from phase 15 (task a2b) |
+| `catalog.event.published` | [`events/catalog.event.published.v1.schema.json`](events/catalog.event.published.v1.schema.json), [v2](events/catalog.event.published.v2.schema.json) (both with an optional `businessId` since phase 15) | catalog | inventory; promotions from phase 15 (task a2b); reporting (the event's business, currency and blocks, phase 16) |
 | `catalog.event.unpublished` | [`events/catalog.event.unpublished.v1.schema.json`](events/catalog.event.unpublished.v1.schema.json) | catalog (C22, phase 13 slice (b) task b3) | inventory |
 | `catalog.event.cancelled` | [`events/catalog.event.cancelled.v1.schema.json`](events/catalog.event.cancelled.v1.schema.json) | catalog (C23, phase 13 slice (c) task c2) | inventory, orders (refunds the event's paid orders, task c4) |
 | `orders.order.placed` | [`events/orders.order.placed.v1.schema.json`](events/orders.order.placed.v1.schema.json) | orders | payments |
-| `orders.order.paid` | [`events/orders.order.paid.v1.schema.json`](events/orders.order.paid.v1.schema.json) | orders | notifier; promotions from phase 15 slice d (counts each order with a code once toward its results, C19); since phase 15 it carries an optional `referral` (code, discount, tickets), and `paymentId` is absent on a free order |
+| `orders.order.paid` | [`events/orders.order.paid.v1.schema.json`](events/orders.order.paid.v1.schema.json) | orders | notifier; promotions from phase 15 slice d (counts each order with a code once toward its results, C19); since phase 15 it carries an optional `referral` (code, discount, tickets), and `paymentId` is absent on a free order; reporting (phase 16) |
 | `orders.order.cancelled` | [`events/orders.order.cancelled.v1.schema.json`](events/orders.order.cancelled.v1.schema.json) | orders | notifier, promotions (gives a code's reserved tickets back) |
 | `orders.order.expired` | [`events/orders.order.expired.v1.schema.json`](events/orders.order.expired.v1.schema.json) | orders | notifier, promotions (the same) |
-| `orders.order.refunded` | [`events/orders.order.refunded.v1.schema.json`](events/orders.order.refunded.v1.schema.json) | orders | notifier; since phase 13 it carries an optional `refund`, the cause and the admin's reason (C25), and `paymentId` is absent on a free order (task c4) |
-| `orders.refund.requested` | [`events/orders.refund.requested.v1.schema.json`](events/orders.refund.requested.v1.schema.json) | orders | payments; since phase 13 the reason is `hold_lapsed` or `event_cancelled` |
+| `orders.order.refunded` | [`events/orders.order.refunded.v1.schema.json`](events/orders.order.refunded.v1.schema.json) | orders | notifier; since phase 13 it carries an optional `refund`, the cause and the admin's reason (C25), and `paymentId` is absent on a free order (task c4); reporting (phase 16) |
+| `orders.refund.requested` | [`events/orders.refund.requested.v1.schema.json`](events/orders.refund.requested.v1.schema.json) | orders | payments; since phase 13 the reason is `hold_lapsed` or `event_cancelled`; reporting (phase 16) |
 | `payments.payment.succeeded` | [`events/payments.payment.succeeded.v1.schema.json`](events/payments.payment.succeeded.v1.schema.json) | payments | orders |
-| `payments.payment.failed` | [`events/payments.payment.failed.v1.schema.json`](events/payments.payment.failed.v1.schema.json) | payments | orders |
+| `payments.payment.failed` | [`events/payments.payment.failed.v1.schema.json`](events/payments.payment.failed.v1.schema.json) | payments | orders, reporting (phase 16) |
 | `payments.payment.refunded` | [`events/payments.payment.refunded.v1.schema.json`](events/payments.payment.refunded.v1.schema.json) | payments | orders |
 | `inventory.availability.changed` | [`events/inventory.availability.changed.v1.schema.json`](events/inventory.availability.changed.v1.schema.json) | inventory | notifier (public channel per event, C3) |
 
