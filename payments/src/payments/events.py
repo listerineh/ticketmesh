@@ -41,7 +41,8 @@ class RefundRequestedData(_In):
     payment_id: uuid.UUID = Field(alias="paymentId")
     amount_cents: Cents = Field(alias="amountCents")
     currency: Currency
-    reason: Literal["hold_lapsed"]
+    # Not acted on: orders keeps the cause. A cause outside the contract is poison.
+    reason: Literal["hold_lapsed", "event_cancelled"]
 
 
 class OrderPlaced(_In):

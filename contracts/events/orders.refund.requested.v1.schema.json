@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/listerineh/ticketmesh/contracts/events/orders.refund.requested.v1.schema.json",
   "title": "orders.refund.requested v1",
-  "description": "Emitted when orders cannot deliver what was paid for (the hold lapsed before payment confirmed). Consumer: payments (refunds). CloudEvents 1.0, structured JSON mode; trace context travels in transport headers.",
+  "description": "Emitted when orders gives back what was paid: the hold lapsed before the payment confirmed (`hold_lapsed`), or an admin cancelled the event (`event_cancelled`, C23; accepted by payments since phase 13 task c3, sent by orders from c4). Consumer: payments (refunds). CloudEvents 1.0, structured JSON mode; trace context travels in transport headers.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -70,7 +70,8 @@
         },
         "reason": {
           "enum": [
-            "hold_lapsed"
+            "hold_lapsed",
+            "event_cancelled"
           ]
         }
       }

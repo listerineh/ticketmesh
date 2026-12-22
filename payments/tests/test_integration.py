@@ -72,7 +72,9 @@ def placed(order_id: uuid.UUID, token: str | None = "tok_ok", msg_id: uuid.UUID 
     ).encode()
 
 
-def refund(order_id: uuid.UUID, amount: int = 5000, payment_id: uuid.UUID | None = None) -> bytes:
+def refund(
+    order_id: uuid.UUID, amount: int = 5000, payment_id: uuid.UUID | None = None, reason: str = "hold_lapsed"
+) -> bytes:
     return json.dumps(
         {
             "specversion": "1.0",
@@ -85,7 +87,7 @@ def refund(order_id: uuid.UUID, amount: int = 5000, payment_id: uuid.UUID | None
                 "paymentId": str(payment_id or payment_id_for(order_id)),
                 "amountCents": amount,
                 "currency": "USD",
-                "reason": "hold_lapsed",
+                "reason": reason,
             },
         }
     ).encode()
@@ -167,16 +169,18 @@ async def test_fifty_concurrent_deliveries_make_one_payment(sessions: async_sess
     assert await count(sessions, OutboxMessage) == 1, "the event must be emitted exactly once"
 
 
-async def test_refund_moves_succeeded_to_refunded_once(sessions: async_sessionmaker[AsyncSession]) -> None:
+@pytest.mark.parametrize("reason", ["hold_lapsed", "event_cancelled"])
+async def test_refund_moves_succeeded_to_refunded_once(sessions: async_sessionmaker[AsyncSession], reason: str) -> None:
     provider = SimulatedProvider()
     p, order = Processor(sessions, provider), uuid.uuid4()
     await p.process(PLACED, placed(order))
-    msg = refund(order)
+    msg = refund(order, reason=reason)
     assert (await p.process(REFUND, msg)).outcome == Outcome.ACK
     again = await p.process(REFUND, msg)
     assert again.outcome == Outcome.ACK and again.duplicate
-    other = await p.process(REFUND, refund(order))  # a second request, new message id
+    other = await p.process(REFUND, refund(order, reason=reason))  # a second request, new message id
     assert other.outcome == Outcome.ACK and other.duplicate
+    assert provider.refund_calls == 1
     assert (await stored(sessions, order)).status == PaymentStatus.REFUNDED
     assert [m.subject for m in await outbox(sessions)] == ["payments.payment.succeeded", "payments.payment.refunded"]
 

@@ -62,6 +62,19 @@ def test_refund_requested_example_parses() -> None:
     assert ev.data.reason == "hold_lapsed" and ev.data.amount_cents == 10000
 
 
+def test_refund_reasons_are_the_schemas() -> None:
+    """Every cause in the contract parses (C23 added event_cancelled); any other is refused by both."""
+    for reason in ("hold_lapsed", "event_cancelled"):
+        ev = example("orders.refund.requested")
+        ev["data"]["reason"] = reason
+        assert list(validator("orders.refund.requested").iter_errors(ev)) == []
+        assert RefundRequested.model_validate(ev).data.reason == reason
+    ev["data"]["reason"] = "changed_my_mind"
+    assert list(validator("orders.refund.requested").iter_errors(ev))
+    with pytest.raises(ValidationError):
+        RefundRequested.model_validate(ev)
+
+
 def test_tolerant_reader_ignores_new_optional_fields_and_missing_token() -> None:
     ev = example("orders.order.placed")
     ev["data"]["loyaltyPoints"] = 12
