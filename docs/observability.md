@@ -63,6 +63,9 @@ histogram_quantile(0.95, sum by (server_address, le) (rate(http_client_request_d
 # Consumers: messages per second by outcome (ack, retry, poison)
 sum by (job, outcome) (rate({__name__=~"inventory_messages_total|orders_messages_total|payments_messages_total"}[1m]))
 
+# Payments on the provider's page by who found them: `check` growing means webhooks are being lost
+sum by (by) (increase(payments_settled_total[1h]))
+
 # Rate limiter: 429s per second by class
 sum by (class) (rate(gateway_ratelimit_rejected_total[1m]))
 
