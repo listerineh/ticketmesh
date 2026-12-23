@@ -38,4 +38,7 @@ Until now `payments` decided the result itself, from the `paymentToken` the clie
 - A tenth image to build and scan.
 - The stand-in can be wrong about Stripe. Slice (d) records real webhooks as fixtures and compares them with what it sends; until then, "works with Stripe" is not claimed.
 - Delayed or failed refunds and slow webhooks are not imitated yet.
-- Until `payments` has its webhook route (tasks a3 and a4), nothing calls the stand-in and the gateway answers its webhooks with 404.
+- **`payments` writes before it calls** (task a3): the payment is stored as `pending`, then the session is opened with the payment's id as the idempotency key, then its reference and the link's message are stored together. A crash at any point ends in the same session, and a webhook always finds its payment, even one that beats our last write.
+- **The webhook believes nothing early:** the signature over the raw body and its age come before any parsing and before the database. An event that fits no payment, or has another session, amount or currency, is a 500, so the provider sends it again and the log shows it. A live event is refused.
+- **The session outlives the hold by 31 minutes,** the shortest the provider allows plus one for clocks. Until slice (b) closes it when the order ends, a buyer can still pay a lapsed order in that window, and the saga's `hold_lapsed` refund returns the money.
+- Until `orders` sends a `checkout` and the gateway has the webhook's route (task a4), nothing in the stack opens a session.
