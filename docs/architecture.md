@@ -15,7 +15,7 @@ Each view is also exported to [`docs/c4/`](c4/) as SVG and PNG, beside its Merma
 | Level 3: notifier | [mmd](c4/05-notifier-components.mmd) | [svg](c4/05-notifier-components.svg) | [png](c4/05-notifier-components.png) |
 | Dynamic: hold → paid | [mmd](c4/06-hold-to-paid.mmd) | [svg](c4/06-hold-to-paid.svg) | [png](c4/06-hold-to-paid.png) |
 
-The `.mmd` sources match this file as of 2026-12-23 (phase 17 a4: payments has a sidecar, and the lines to `psp-sandbox` are built, in `02-containers-calls-and-data`; before that 2026-12-22, phase 16 d4: `reporting` reads every dead letter and sends one again, in both container views; before that the same day, d3: the gateway reaches `reporting`, in `02-containers-calls-and-data`; before that the same day, d2: `reporting` in both container views, and catalog's three messages in `03-containers-events`, which still showed one; before that the same day, phase 13 c4: orders hears a cancelled event and refunds its paid orders, in `03-containers-events` and `04-orders-components`; before that 2026-12-21, b5a: orders reads the event an order names from catalog, in `02-containers-calls-and-data` and `04-orders-components`; before that 2026-12-16, phase 15 c3: orders prices an order with a referral code; checkpoint (d): `promotions` drawn in both container views, which it had been missing since slice a). The orders components view (`04-orders-components`) and both container views (`02`, `03`) changed then and wait for the owner to export them again. The calls-and-data view (`02-containers-calls-and-data`) was rendered again with Mermaid 11 on 2026-12-14 (owner); the other exports date from 2026-12-11 or 2026-12-09. The diagrams in this file are the source of truth, so an edit to one must also update its `.mmd` and be exported again (for example with `npx @mermaid-js/mermaid-cli -i docs/c4/<view>.mmd -o docs/c4/<view>.svg`, and `-s 3` for the PNG).
+The `.mmd` sources match this file as of 2026-12-23 (phase 17's checkpoint (a): the provider's page in `01-context` and `06-hold-to-paid`, which still paid with a sample card; the SVG and PNG exports of both are older; before that the same day, a4: payments has a sidecar, and the lines to `psp-sandbox` are built, in `02-containers-calls-and-data`; before that 2026-12-22, phase 16 d4: `reporting` reads every dead letter and sends one again, in both container views; before that the same day, d3: the gateway reaches `reporting`, in `02-containers-calls-and-data`; before that the same day, d2: `reporting` in both container views, and catalog's three messages in `03-containers-events`, which still showed one; before that the same day, phase 13 c4: orders hears a cancelled event and refunds its paid orders, in `03-containers-events` and `04-orders-components`; before that 2026-12-21, b5a: orders reads the event an order names from catalog, in `02-containers-calls-and-data` and `04-orders-components`; before that 2026-12-16, phase 15 c3: orders prices an order with a referral code; checkpoint (d): `promotions` drawn in both container views, which it had been missing since slice a). The orders components view (`04-orders-components`) and both container views (`02`, `03`) changed then and wait for the owner to export them again. The calls-and-data view (`02-containers-calls-and-data`) was rendered again with Mermaid 11 on 2026-12-14 (owner); the other exports date from 2026-12-11 or 2026-12-09. The diagrams in this file are the source of truth, so an edit to one must also update its `.mmd` and be exported again (for example with `npx @mermaid-js/mermaid-cli -i docs/c4/<view>.mmd -o docs/c4/<view>.svg`, and `-s 3` for the PNG).
 
 In every view, a solid arrow is a call the caller waits for, and a dotted arrow is asynchronous or in the background: an event, a token fetch, a JWKS refresh. Each arrow names its protocol.
 
@@ -30,7 +30,7 @@ C4Context
   Person(admin, "Admin", "Creates business accounts (phase 11); unpublishes and cancels events (phase 13)")
   System_Ext(studio, "TicketStudio", "SvelteKit storefront and studio; its server is the BFF that holds the session")
   System(tm, "ticketmesh", "Catalog, seat and zone inventory, orders, the payment saga, notifications")
-  System_Ext(psp, "Payment provider", "Simulated inside payments today, chosen by paymentToken; Stripe in test mode in phase 17, with psp-sandbox standing in for it locally (ADR 0016)")
+  System_Ext(psp, "Payment provider", "Its own page takes the payment: Stripe in test mode, with psp-sandbox standing in for it locally and in CI (ADR 0016)")
   Person(operator, "Operator", "Runs the stack, reads traces and metrics, plans Terraform")
 
   Rel(buyer, studio, "Uses", "HTTPS")
@@ -38,7 +38,9 @@ C4Context
   Rel(admin, studio, "Uses the admin console", "HTTPS")
   Rel(studio, tm, "Calls the API with the user's token", "HTTPS, JSON")
   Rel(buyer, tm, "Order status, an event's live seat map", "WebSocket")
-  Rel(tm, psp, "Charges and refunds", "in process")
+  Rel(buyer, psp, "Pays on its page", "HTTPS")
+  Rel(tm, psp, "Opens payment sessions, refunds", "HTTPS")
+  Rel(psp, tm, "Says what was paid", "signed webhook")
   Rel(operator, tm, "Runs and observes", "Compose, Grafana, Jaeger")
 
   UpdateLayoutConfig($c4ShapeInRow="3", $c4BoundaryInRow="1")
@@ -244,7 +246,7 @@ Locally the consumer records a notification once, then publishes it on core NATS
 
 ### Dynamic view: hold → order → payment → paid
 
-A buyer on TicketStudio holds two seats, pays with the approved sample card and sees "Paid" without a reload (C4, C5 and the order socket). The steps are numbered as in a C4 dynamic diagram.
+A buyer on TicketStudio holds two seats, pays on the provider's page and comes back to an order that turns "Paid" without a reload (C4, C27, C28 and the order socket). The provider's answer and the buyer's return race each other; only the signed webhook moves the money's state. The steps are numbered as in a C4 dynamic diagram.
 
 ```mermaid
 sequenceDiagram
@@ -255,7 +257,8 @@ sequenceDiagram
     participant I as inventory<br/>(via its sidecar)
     participant O as orders<br/>(via its sidecar)
     participant N as nats
-    participant P as payments
+    participant P as payments<br/>(via its sidecar)
+    participant X as payment provider<br/>(psp-sandbox locally)
     participant W as notifier<br/>(via its sidecar)
 
     B->>S: Hold 2 (form action)
@@ -264,20 +267,30 @@ sequenceDiagram
     I-->>N: core: inventory.availability.changed
     I->>G: 201 hold, expiresAt
     G->>S: 201
-    B->>S: Pay with the sample card
-    S->>G: POST /v1/orders {holdId, paymentToken}, Idempotency-Key
+    B->>S: Pay (form action)
+    S->>G: POST /v1/orders {holdId, checkout}, Idempotency-Key
     G->>O: HTTP
     O->>I: gRPC GetHold, service token
     O-->>N: outbox: orders.order.placed
     O->>S: 201 awaiting_payment
-    S->>B: the order page
+    N-->>P: orders.order.placed
+    P->>X: open a session, idempotency key = payment id
+    X->>P: its page's link
+    P-->>N: outbox: payments.payment.action_required
+    N-->>O: payments.payment.action_required
+    S->>G: GET /v1/orders/{id}, until it has the link (3 s at most)
+    G->>S: payment.url, for its buyer alone
+    S->>B: 303 to the provider's page
+    B->>X: approve
+    X->>B: 303 to the order page (a hint, never a proof)
+    X-->>G: signed webhook, sent again until it is taken
+    G->>P: POST /v1/payments/webhooks/stripe
     B->>S: POST /orders/ws-ticket
     S->>G: POST /v1/notifications/ws-ticket
     G->>W: HTTP
     W->>B: single-use ticket, through the BFF
     B->>G: GET /v1/notifications/ws?ticket=…, WebSocket
     G->>W: upgrade, ticket redeemed once
-    N-->>P: orders.order.placed
     P-->>N: outbox: payments.payment.succeeded
     N-->>O: payments.payment.succeeded
     O->>I: gRPC ConfirmHold
@@ -300,7 +313,7 @@ sequenceDiagram
 | `reporting` | Go | Postgres (a log of the messages it reads, without the buyer's id; events, blocks, orders and failed payments counted from it) | What the platform sells and what went wrong (phase 16, [ADR 0015](adr/0015-reporting-service.md)). It only listens: `catalog.event.published`, `orders.order.paid` and `refunded`, `orders.refund.requested`, `payments.payment.failed`, from each stream's start. Each message is logged and counted once in one transaction, whatever the order they arrive in, and `reporting rebuild` counts the log again. Its reads (C26): `GET /v1/admin/reports/revenue`, by day or by business, for admins, and `GET /v1/business/events/{id}/sales`, per block, for the event's own business (404 for any other). Each is read in one snapshot, in Ecuador's days. It also reads the whole `DLQ` stream (`reporting-dead-letters`): `GET /v1/admin/reports/problems` lists the refunds not finished after 10 minutes and the dead letters, with the payments refused in the last 7 days; `POST /v1/admin/reports/problems/{id}/retry` sends a dead letter to its own subject again, once, with an audit row (`GET /v1/admin/audit/retries`, C24) |
 | `orders` | Python 3.12, FastAPI, SQLAlchemy 2, Alembic | Postgres | Orders with `Idempotency-Key`, holding seats over gRPC with a service token. Owns the order state machine of the payment saga (choreography, ADR 0007): confirm, release, refund request, expiry. From phase 13 (b5a) each order keeps a snapshot of its event (name, date, venue, city) in a JSONB column, read at placement from catalog's public `GET /v1/events/{id}` with a 1 s deadline, so an order still names an event that was unpublished later; a slow or failing catalog leaves the snapshot null and never blocks a sale. An order for a hold may ask for the provider's page with a `checkout` instead of a `paymentToken` (phase 17, C27): `payments` answers with the link, which the order keeps (`payment_url`) and shows to its buyer alone, only while it waits for payment and its hold lasts. The list says `payable` and never carries the link, a link that comes after the order ended is dropped, and a second attempt on the hold gets the waiting order's id. A total of 1 to 49 cents is refused, as the provider cannot charge it. When an admin cancels an event, a worker refunds its paid orders and an admin can count them (C23, c4). |
 | `payments` | Python 3.12, FastAPI (health and the provider's webhook, on loopback) | Postgres | Charges on `orders.order.placed`, refunds on `orders.refund.requested`, for a lapsed hold or a cancelled event. Two ways to pay (phase 17, [ADR 0016](adr/0016-one-provider-adapter-and-a-stand-in.md)): a `checkout` in the message writes the payment as `pending`, opens a session at the provider with the payment's id as the idempotency key, and emits `payments.payment.action_required` with the link; the signed webhook (`POST /v1/payments/webhooks/stripe`, C28) then moves it to `succeeded` once. A `paymentToken` is charged at once by the simulated provider, only where `PAYMENTS_ALLOW_TOKENS` is on. A live key stops the service at start. Idempotent per `order_id` and per payment |
-| `psp-sandbox` | Go (stdlib) | none (memory) | Local and CI only ([ADR 0016](adr/0016-one-provider-adapter-and-a-stand-in.md)). Stands in for the payment provider: the four Stripe calls `payments` will make (create, read and expire a Checkout Session, refund), a payment page in English and Spanish on `localhost:8090`, and signed webhooks sent again until taken |
+| `psp-sandbox` | Go (stdlib) | none (memory) | Local and CI only ([ADR 0016](adr/0016-one-provider-adapter-and-a-stand-in.md)). Stands in for the payment provider: the Stripe calls `payments` makes, and the two that phase 17's slice (b) needs (create, read and expire a Checkout Session, refund), a payment page in English and Spanish on `localhost:8090`, and signed webhooks sent again until taken |
 | `notifier` | Node 22 + TypeScript (Fastify) | MongoDB API | Consumes `orders.order.{paid,cancelled,expired,refunded}` and stores each notification once (its `_id` is the event id); a refund's says why, with the admin's reason when the event was cancelled (C25). Fans out on core NATS to every replica and pushes over WebSocket after a single-use ticket handshake (ADR 0008). Also sends inventory's availability changes to each event's public channel (C3) |
 
 ## The sidecar

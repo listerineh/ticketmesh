@@ -6,7 +6,7 @@ C4Context
   Person(admin, "Admin", "Creates business accounts (phase 11); unpublishes and cancels events (phase 13)")
   System_Ext(studio, "TicketStudio", "SvelteKit storefront and studio; its server is the BFF that holds the session")
   System(tm, "ticketmesh", "Catalog, seat and zone inventory, orders, the payment saga, notifications")
-  System_Ext(psp, "Payment provider", "Simulated inside payments today, chosen by paymentToken; Stripe in test mode in phase 17, with psp-sandbox standing in for it locally (ADR 0016)")
+  System_Ext(psp, "Payment provider", "Its own page takes the payment: Stripe in test mode, with psp-sandbox standing in for it locally and in CI (ADR 0016)")
   Person(operator, "Operator", "Runs the stack, reads traces and metrics, plans Terraform")
 
   Rel(buyer, studio, "Uses", "HTTPS")
@@ -14,7 +14,9 @@ C4Context
   Rel(admin, studio, "Uses the admin console", "HTTPS")
   Rel(studio, tm, "Calls the API with the user's token", "HTTPS, JSON")
   Rel(buyer, tm, "Order status, an event's live seat map", "WebSocket")
-  Rel(tm, psp, "Charges and refunds", "in process")
+  Rel(buyer, psp, "Pays on its page", "HTTPS")
+  Rel(tm, psp, "Opens payment sessions, refunds", "HTTPS")
+  Rel(psp, tm, "Says what was paid", "signed webhook")
   Rel(operator, tm, "Runs and observes", "Compose, Grafana, Jaeger")
 
   UpdateLayoutConfig($c4ShapeInRow="3", $c4BoundaryInRow="1")

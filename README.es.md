@@ -15,16 +15,19 @@ Backend distribuido de venta de entradas para **flash sales**: miles de comprado
 
 Es un proyecto de aprendizaje y portfolio, construido desde cero en slices verticales delgados. El gateway, el servicio de auth y su sidecar, los eventos y las sagas y el pipeline de observabilidad se construyen aquí, sin frameworks que escondan cómo funcionan. Cada fase corre de punta a punta en Docker Compose y trae tests contra dependencias reales.
 
-> **Estado:** las fases 0 a 9, la 11, la 12, la 14 y la 15 están listas. El stack tiene:
+> **Estado:** las fases 0 a 9 y 11 a 16 están listas, y la fase 17, pagos reales, está en curso. El stack tiene:
 > - un gateway con rate limiting, circuit breakers y deadlines;
 > - el catálogo, auth y observabilidad;
 > - roles y cuentas de negocio: un admin crea un negocio, solo sus miembros publican y listan sus eventos (los borradores son privados del negocio), y las sesiones se renuevan con refresh tokens que rotan (fase 11);
 > - flujos asíncronos sobre NATS JetStream;
 > - holds de asientos con la no sobreventa probada por tests;
 > - órdenes idempotentes por gRPC con identidad de servicio, y una saga de pagos con compensaciones;
+> - pago en la página del propio proveedor, con un webhook firmado: Stripe en modo de prueba, y un doble local para que todo corra sin cuenta ni claves (fase 17, en curso);
 > - notificaciones en vivo por WebSocket, probadas con k6;
 > - códigos de referido con descuento: visitas por enlace, órdenes con el precio del código (también gratis), resultados por código (fase 15);
 > - Terraform para GCP, probado con providers mock pero todavía sin aplicar.
+>
+> 2026-12-23: fase 17, slice (a), con F7 de TicketStudio: un comprador paga en la página del proveedor y vuelve a una orden que pasa a "Pagado". `payments` abre la sesión, la orden muestra el enlace solo a su comprador, y solo un webhook con firma válida cierra el pago. `psp-sandbox` responde las llamadas de Stripe en un portátil y en CI, así que el código que hablará con Stripe es el que se prueba ([ADR 0016](docs/adr/0016-one-provider-adapter-and-a-stand-in.md)). `make e2e` pasó en 91.8 s, y el e2e de TicketStudio pasó contra este stack, 232 tests: Pagar → la página de pago en 863 ms en el p95 (objetivo 2 s), aprobar → "Pagado" en pantalla en 876 ms (objetivo 1.5 s; [hechos verificados de TicketStudio](https://github.com/listerineh/ticketstudio/blob/main/docs/verified-facts.md)). Todavía no se ha probado contra Stripe: eso es el slice (d). Sigue el slice (b): webhooks que se repiten, mienten o nunca llegan.
 >
 > 2026-12-23: las fases 13 y 16 están listas, con F6 de TicketStudio, la consola de admin. El servicio nuevo `reporting` cuenta lo que vende la plataforma a partir de los mensajes de los otros servicios, y ningún servicio lo espera ([ADR 0015](docs/adr/0015-reporting-service.md)). Los admins leen los ingresos por día o por negocio, y un negocio lee las ventas de su evento por bloque. Los admins también ven lo que falló y envían de nuevo un mensaje muerto, una sola vez, con un motivo; el registro de auditoría ahora tiene también los negocios nuevos y los reintentos (C24, C26). `make e2e` pasó en 87.7 s, con una venta en los números de su negocio 768 ms después en el p95 (objetivo 5 s), y el e2e de TicketStudio pasó contra este stack, 229 tests ([hechos verificados](docs/verified-facts.md)). Sigue en la hoja de ruta: la fase 17, una pasarela de pagos real; la fase 10, el primer apply en GCP, sigue abierta.
 >
@@ -111,7 +114,7 @@ flowchart LR
     end
     paydb[(Postgres<br/><sub>pagos, inbox, outbox</sub>)]
     pay --- paydb
-    psp[[proveedor simulado<br/><sub>según paymentToken</sub>]]
+    psp[[tokens de prueba<br/><sub>paymentToken, para los tests e2e y de carga</sub>]]
     pay -.- psp
     pspbox[psp-sandbox<br/><sub>Go · :8090 · doble local del proveedor</sub>]
     pay -->|sesiones, reembolsos| pspbox
@@ -307,7 +310,7 @@ sequenceDiagram
 
 ### El pago: una saga sobre eventos, con compensaciones
 
-Después de la orden nada es síncrono. Orders, payments e inventory son dueños de su propio estado y se ponen de acuerdo con eventos y una llamada gRPC. Una orden de un hold puede pedir la página del proveedor (`checkout`, C27): `payments` abre ahí una sesión, la orden muestra el enlace solo a su comprador y el webhook firmado del proveedor cierra el pago. Con un token de prueba, en cambio, el proveedor simulado decide según el `paymentToken` del cliente: `tok_ok` aprueba, `tok_declined` rechaza y `tok_flaky` falla dos veces y luego aprueba. Cada consumidor tiene inbox, outbox, reintentos con backoff y un subject de dead-letter. El [ADR 0007](docs/adr/0007-payment-saga-by-events.md) registra el diseño y lo que cuesta.
+Después de la orden nada es síncrono. Orders, payments e inventory son dueños de su propio estado y se ponen de acuerdo con eventos y una llamada gRPC. Una orden de un hold puede pedir la página del proveedor (`checkout`, C27): `payments` abre ahí una sesión, la orden muestra el enlace solo a su comprador y el webhook firmado del proveedor cierra el pago. Un token de prueba, en cambio, recibe respuesta al instante, solo donde `PAYMENTS_ALLOW_TOKENS` está activo (Compose y CI): `tok_ok` aprueba, `tok_declined` rechaza y `tok_flaky` falla dos veces y luego aprueba. Cada consumidor tiene inbox, outbox, reintentos con backoff y un subject de dead-letter. El [ADR 0007](docs/adr/0007-payment-saga-by-events.md) registra el diseño y lo que cuesta.
 
 ```mermaid
 sequenceDiagram
@@ -315,17 +318,22 @@ sequenceDiagram
     participant O as orders
     participant N as NATS
     participant P as payments
-    participant X as proveedor (simulado)
+    participant X as proveedor
     participant I as inventory (gRPC)
 
     O-)N: orders.order.placed (outbox)
     N->>P: entrega (durable payments-charges)
-    P->>X: cobro, clave de idempotencia = id de la orden (fuera de la transacción)
-    alt transitorio (tok_flaky)
-        X-->>P: timeout
-        P--)N: nak, se reentrega tras 1 s y luego 5 s
-    else aprobado o rechazado
-        X-->>P: decisión
+    alt la página del proveedor (checkout, C27)
+        P->>P: escribe el pago como pending
+        P->>X: abre una sesión, clave de idempotencia = id del pago
+        P-)N: payments.payment.action_required → orders guarda el enlace
+        Note over X: el comprador paga allí, o sale y vuelve
+        X->>P: webhook firmado (C28), reenviado hasta que se acepta
+        P->>P: comprueba la firma y luego una tx: inbox + pending → succeeded + outbox
+        P-)N: payments.payment.succeeded
+    else un token de prueba
+        P->>X: cobro, clave de idempotencia = id de la orden (fuera de la transacción)
+        Note over P,X: tok_flaky da timeout dos veces: nak, se reentrega tras 1 s y luego 5 s
         P->>P: una tx: inbox + pago (UNIQUE order_id) + outbox
         P-)N: payments.payment.succeeded / failed
     end
@@ -567,7 +575,8 @@ Las validaciones de Terraform rechazan una región de pago, un disco que pase lo
   - Payments cobra fuera de su transacción y registra el resultado con inbox: 50 entregas simultáneas hacen un solo pago.
   - Orders aplica cada evento de pago en una transacción con la fila de la orden bloqueada: 20 entregas simultáneas confirman una vez, y el barrido de expiración (`SKIP LOCKED`) nunca compite con un pago.
   - El dinero cobrado por asientos perdidos, o por un evento cancelado después, se reembolsa con `orders.refund.requested`.
-  - El e2e cubre aprobado, rechazado, sin token y proveedor inestable ([ADR 0007](docs/adr/0007-payment-saga-by-events.md)).
+  - Un comprador paga en la página del proveedor: al webhook se le cree solo después de comprobar su firma y su antigüedad, y 20 a la vez hacen un solo pago ([ADR 0016](docs/adr/0016-one-provider-adapter-and-a-stand-in.md)).
+  - El e2e cubre la página del proveedor, aprobado, rechazado, sin token y proveedor inestable ([ADR 0007](docs/adr/0007-payment-saga-by-events.md)).
 - **Aguantar la carga.**
   - Rate limit por IP (presupuestos separados para escrituras, lecturas y visitas de referidos, que llegan todas desde el BFF de TicketStudio), un circuit breaker por upstream que deja de llamar a un servicio que falla, y un deadline que respetan el sidecar y orders.
   - k6 sobre los holds: 500 compradores sobre 100 asientos → exactamente 100 holds; 200 holds/s con p99 de 3,59 ms; 600 holds/s sostenidos ([ADR 0008](docs/adr/0008-notifier-and-gateway-resilience.md), [ADR 0005](docs/adr/0005-seat-holds-in-postgres.md)).
@@ -711,7 +720,7 @@ docs/         spec, arquitectura, plan, ADRs, hechos verificados
 | 14 | Descubrimiento: por ciudad y por distancia, datos públicos del evento cacheados en el borde | ✅ lista (F4 de TicketStudio, 2026-12-14): listas por ciudad y ciudades a la venta, un pin en locales y eventos (C15), cerca de un punto (C14), cabeceras de caché con ETag en las lecturas públicas; p95 bajo 6 ms a 200 lecturas/s |
 | 15 | Referidos y descuentos, fijos o porcentuales, incluidas entradas gratis (servicio nuevo `promotions`) | ✅ lista (F5 de TicketStudio, 2026-12-16): códigos por evento (C16), las visitas del enlace (C17), el descuento que pone `orders`, con órdenes gratis (C18), resultados por código (C19); [ADR 0013](docs/adr/0013-promotions-service.md) |
 | 16 | Reportería: ventas, ocupación, referidos, ingresos de la plataforma (servicio nuevo `reporting`) | ✅ lista (F6 de TicketStudio, 2026-12-23): un servicio que guarda los mensajes y los cuenta ([ADR 0015](docs/adr/0015-reporting-service.md)) responde ventas, ingresos y problemas, con el reintento de un mensaje muerto; TicketStudio tiene sus páginas |
-| 17 | Una pasarela de pagos real (checkout alojado, webhooks firmados, 3-D Secure) detrás de un puerto de proveedor | 🚧 en curso con F7 de TicketStudio: Stripe en modo de prueba; una orden ya se puede pagar en la página del proveedor con el doble local ([ADR 0016](docs/adr/0016-one-provider-adapter-and-a-stand-in.md)); sigue el checkout de TicketStudio |
+| 17 | Una pasarela de pagos real (checkout alojado, webhooks firmados, 3-D Secure) detrás de un puerto de proveedor | 🚧 en curso con F7 de TicketStudio: Stripe en modo de prueba; una orden ya se puede pagar en la página del proveedor con el doble local ([ADR 0016](docs/adr/0016-one-provider-adapter-and-a-stand-in.md)); slice (a), pagar allí y volver, listo el 2026-12-23 con el checkout de TicketStudio; siguen los webhooks que se repiten, mienten o nunca llegan |
 | 18 | Modelo de datos y analítica: contratos de datos, modelo dimensional, DuckDB / BigQuery, reglas de datos personales | 🗓 planificada |
 | 19 | Entradas y transferencia: una orden pagada emite entradas de una cuenta; un comprador entrega una entrada a otra cuenta | 🗓 planificada |
 
@@ -733,7 +742,12 @@ Plan completo: [docs/plan.md](docs/plan.md).
   - [0008](docs/adr/0008-notifier-and-gateway-resilience.md) notificaciones por WebSocket con tickets de un solo uso, y el rate limit, los breakers y los deadlines del gateway;
   - [0009](docs/adr/0009-gcp-cloud-run-and-pubsub.md) GCP: Cloud Run que escala a cero, push de Pub/Sub en vez de NATS, la tabla de costos y las limitaciones conocidas;
   - [0010](docs/adr/0010-business-accounts-and-refresh-tokens.md) cuentas de negocio y roles, un miembro por negocio en v1, refresh tokens que rotan con detección de reúso.
-  - [0011](docs/adr/0011-a-lost-refresh-answer.md) un refresh token gastado cuyo sucesor no se ha usado es una respuesta perdida, no un robo.
+  - [0011](docs/adr/0011-a-lost-refresh-answer.md) un refresh token gastado cuyo sucesor no se ha usado es una respuesta perdida, no un robo;
+  - [0012](docs/adr/0012-container-images-smaller-faster-hardened.md) imágenes de contenedor: más pequeñas, más rápidas de construir y endurecidas;
+  - [0013](docs/adr/0013-promotions-service.md) códigos de referido y descuentos en su propio servicio;
+  - [0014](docs/adr/0014-unpublish-and-the-audit-log.md) volver un evento a borrador, y el registro de auditoría en la misma transacción;
+  - [0015](docs/adr/0015-reporting-service.md) reportes contados desde un registro de mensajes, en un servicio que nadie espera;
+  - [0016](docs/adr/0016-one-provider-adapter-and-a-stand-in.md) un solo adaptador para el proveedor de pagos, y un doble local de su servidor.
 - [Hechos verificados](docs/verified-facts.md): solo resultados medidos
 
 ## Licencia

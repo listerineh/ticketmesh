@@ -15,16 +15,19 @@ A distributed ticketing backend for **flash sales**: thousands of buyers compete
 
 It is a learning and portfolio project, built from scratch one thin vertical slice at a time. The gateway, the auth service and sidecar, events and sagas, and the observability pipeline are all built here, without frameworks that hide how they work. Every phase runs end to end in Docker Compose and ships with tests against real dependencies.
 
-> **Status:** phases 0–9, 11, 12, 14 and 15 are done. The stack has:
+> **Status:** phases 0–9 and 11–16 are done, and phase 17, real payments, is under way. The stack has:
 > - a gateway with rate limiting, circuit breakers and deadlines;
 > - the catalog, auth, and observability;
 > - roles and business accounts: an admin creates a business, its members alone publish and list its events (drafts stay private to the business), and sessions renew with rotating refresh tokens (phase 11);
 > - asynchronous flows over NATS JetStream;
 > - seat holds with a tested no-oversell guarantee;
 > - idempotent orders over gRPC with service identity, and a payment saga with compensations;
+> - payment on the provider's own page, with a signed webhook: Stripe in test mode, and a local stand-in so it all runs with no account and no key (phase 17, in progress);
 > - live notifications over WebSocket, load-tested with k6;
 > - referral codes with discounts: visits per link, orders priced with the code (free ones included), results per code (phase 15);
 > - Terraform for GCP, tested on mock providers but not yet applied.
+>
+> 2026-12-23: phase 17, slice (a), with TicketStudio's F7: a buyer pays on the provider's page and comes back to an order that turns "Paid". `payments` opens the session, the order shows the link to its buyer alone, and only a webhook with a valid signature settles it. `psp-sandbox` answers Stripe's calls on a laptop and in CI, so the code that will talk to Stripe is the code under test ([ADR 0016](docs/adr/0016-one-provider-adapter-and-a-stand-in.md)). `make e2e` passed in 91.8 s, and TicketStudio's e2e passed against this stack, 232 tests: Pay → the payment page in 863 ms at p95 (target 2 s), approve → "Paid" on screen in 876 ms (target 1.5 s; [TicketStudio's verified facts](https://github.com/listerineh/ticketstudio/blob/main/docs/verified-facts.md)). Not run against Stripe yet: that is slice (d). Next, slice (b): webhooks that repeat, lie or never come.
 >
 > 2026-12-23: phases 13 and 16 are done, with TicketStudio's F6, the admin console. The new `reporting` service counts what the platform sells from the messages of the other services, and no service waits for it ([ADR 0015](docs/adr/0015-reporting-service.md)). Admins read the revenue by day or business, and a business reads its event's sales per block. Admins also see what went wrong and send a dead letter again, once, with a reason; the audit log now has new businesses and retries too (C24, C26). `make e2e` passed in 87.7 s, with a sale in its business's numbers 768 ms later at p95 (target 5 s), and TicketStudio's e2e passed against this stack, 229 tests ([verified facts](docs/verified-facts.md)). Next in the roadmap: phase 17, a real payment gateway; phase 10, the first apply on GCP, is still open.
 >
@@ -111,7 +114,7 @@ flowchart LR
     end
     paydb[(Postgres<br/><sub>payments, inbox, outbox</sub>)]
     pay --- paydb
-    psp[[simulated provider<br/><sub>by paymentToken</sub>]]
+    psp[[test tokens<br/><sub>paymentToken, for the e2e and load tests</sub>]]
     pay -.- psp
     pspbox[psp-sandbox<br/><sub>Go · :8090 · stand-in for the provider</sub>]
     pay -->|sessions, refunds| pspbox
@@ -307,7 +310,7 @@ sequenceDiagram
 
 ### Paying: a saga on events, with compensations
 
-Nothing after the order is synchronous. Orders, payments and inventory each own their state, and they agree through events plus one gRPC call. An order for a hold can ask for the provider's page (`checkout`, C27): `payments` opens a session there, the order shows its buyer alone the link, and the provider's signed webhook settles the payment. With a test token instead, the simulated provider decides by the client's `paymentToken`: `tok_ok` approves, `tok_declined` declines, `tok_flaky` fails twice and then approves. Every consumer has an inbox, an outbox, retries with backoff and a dead-letter subject. [ADR 0007](docs/adr/0007-payment-saga-by-events.md) records the design and what it costs.
+Nothing after the order is synchronous. Orders, payments and inventory each own their state, and they agree through events plus one gRPC call. An order for a hold can ask for the provider's page (`checkout`, C27): `payments` opens a session there, the order shows its buyer alone the link, and the provider's signed webhook settles the payment. A test token instead is answered at once, only where `PAYMENTS_ALLOW_TOKENS` is on (Compose and CI): `tok_ok` approves, `tok_declined` declines, `tok_flaky` fails twice and then approves. Every consumer has an inbox, an outbox, retries with backoff and a dead-letter subject. [ADR 0007](docs/adr/0007-payment-saga-by-events.md) records the design and what it costs.
 
 ```mermaid
 sequenceDiagram
@@ -315,17 +318,22 @@ sequenceDiagram
     participant O as orders
     participant N as NATS
     participant P as payments
-    participant X as provider (simulated)
+    participant X as provider
     participant I as inventory (gRPC)
 
     O-)N: orders.order.placed (outbox)
     N->>P: deliver (durable payments-charges)
-    P->>X: charge, idempotency key = order id (outside the transaction)
-    alt transient (tok_flaky)
-        X-->>P: timeout
-        P--)N: nak, redelivered after 1 s, then 5 s
-    else approved or declined
-        X-->>P: decision
+    alt the provider's page (checkout, C27)
+        P->>P: write the payment as pending
+        P->>X: open a session, idempotency key = payment id
+        P-)N: payments.payment.action_required → orders keeps the link
+        Note over X: the buyer pays there, or leaves and comes back
+        X->>P: signed webhook (C28), sent again until it is taken
+        P->>P: check the signature, then one tx: inbox + pending → succeeded + outbox
+        P-)N: payments.payment.succeeded
+    else a test token
+        P->>X: charge, idempotency key = order id (outside the transaction)
+        Note over P,X: tok_flaky times out twice: nak, redelivered after 1 s, then 5 s
         P->>P: one tx: inbox + payment (UNIQUE order_id) + outbox
         P-)N: payments.payment.succeeded / failed
     end
@@ -567,7 +575,8 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
   - Payments charges outside its transaction and records the result with an inbox, so 50 concurrent deliveries make one payment.
   - Orders applies each payment event in one transaction holding the order row lock, so 20 concurrent deliveries confirm once, and the expiry sweeper (`SKIP LOCKED`) never races a payment.
   - Money taken for lost seats, or for an event cancelled later, is refunded through `orders.refund.requested`.
-  - E2E covers approved, declined, no token and a flaky provider ([ADR 0007](docs/adr/0007-payment-saga-by-events.md)).
+  - A buyer pays on the provider's page: the webhook is believed only after its signature and age check out, and 20 at once make one payment ([ADR 0016](docs/adr/0016-one-provider-adapter-and-a-stand-in.md)).
+  - E2E covers the provider's page, approved, declined, no token and a flaky provider ([ADR 0007](docs/adr/0007-payment-saga-by-events.md)).
 - **Holding up under load.**
   - Per-IP rate limit (separate budgets for writes, reads and referral visits, which all come from TicketStudio's BFF), a circuit breaker per upstream that stops calling a failing service, and a deadline that the sidecar and orders honour.
   - k6 on the hold path: 500 buyers on 100 seats → exactly 100 holds; 200 holds/s at p99 3.59 ms; 600 holds/s sustained ([ADR 0008](docs/adr/0008-notifier-and-gateway-resilience.md), [ADR 0005](docs/adr/0005-seat-holds-in-postgres.md)).
@@ -711,7 +720,7 @@ docs/         spec, architecture, plan, ADRs, verified facts
 | 14 | Discovery: by city and by distance, public event data cached at the edge | ✅ done (TicketStudio's F4, 2026-12-14): lists by city and the cities on sale, a pin on venues and events (C15), near a point (C14), edge cache headers with ETag on the public reads; p95 under 6 ms at 200 reads/s |
 | 15 | Referrals and discounts, fixed or percentage, free tickets included (new `promotions` service) | ✅ done (TicketStudio's F5, 2026-12-16): codes per event (C16), the link's visits (C17), the discount priced by `orders` with free orders (C18), results per code (C19); [ADR 0013](docs/adr/0013-promotions-service.md) |
 | 16 | Reporting: sales, occupancy, referrals, platform revenue (new `reporting` service) | ✅ done (TicketStudio's F6, 2026-12-23): a service that keeps the messages and counts them ([ADR 0015](docs/adr/0015-reporting-service.md)) answers sales, revenue and problems, with the retry of a dead letter; TicketStudio has their pages |
-| 17 | A real payment gateway (hosted checkout, signed webhooks, 3-D Secure) behind a provider port | 🚧 in progress with TicketStudio's F7: Stripe in test mode; an order can be paid on the provider's page through the local stand-in ([ADR 0016](docs/adr/0016-one-provider-adapter-and-a-stand-in.md)); TicketStudio's checkout is next |
+| 17 | A real payment gateway (hosted checkout, signed webhooks, 3-D Secure) behind a provider port | 🚧 in progress with TicketStudio's F7: Stripe in test mode; an order can be paid on the provider's page through the local stand-in ([ADR 0016](docs/adr/0016-one-provider-adapter-and-a-stand-in.md)); slice (a), pay there and come back, done 2026-12-23 with TicketStudio's checkout; webhooks that repeat, lie or never come are next |
 | 18 | Data model and analytics: data contracts, a dimensional model, DuckDB / BigQuery, PII rules | 🗓 planned |
 | 19 | Tickets and transfer: a paid order issues tickets owned by an account; a buyer gives a ticket to another account | 🗓 planned |
 
@@ -733,7 +742,12 @@ Full plan: [docs/plan.md](docs/plan.md).
   - [0008](docs/adr/0008-notifier-and-gateway-resilience.md) notifications over WebSocket with single-use tickets, and the gateway's rate limit, breakers and deadlines;
   - [0009](docs/adr/0009-gcp-cloud-run-and-pubsub.md) GCP: Cloud Run that scales to zero, Pub/Sub push instead of NATS, the cost table and the known gaps;
   - [0010](docs/adr/0010-business-accounts-and-refresh-tokens.md) business accounts and roles, one member per business in v1, rotating refresh tokens with reuse detection.
-  - [0011](docs/adr/0011-a-lost-refresh-answer.md) a spent refresh token whose successor is unused is a lost answer, not a theft.
+  - [0011](docs/adr/0011-a-lost-refresh-answer.md) a spent refresh token whose successor is unused is a lost answer, not a theft;
+  - [0012](docs/adr/0012-container-images-smaller-faster-hardened.md) container images: smaller, faster to build, hardened;
+  - [0013](docs/adr/0013-promotions-service.md) referral codes and discounts in their own service;
+  - [0014](docs/adr/0014-unpublish-and-the-audit-log.md) unpublishing an event, and the audit log in the same transaction;
+  - [0015](docs/adr/0015-reporting-service.md) reports counted from a log of messages, in a service nobody waits for;
+  - [0016](docs/adr/0016-one-provider-adapter-and-a-stand-in.md) one adapter for the payment provider, and a local stand-in for its server.
 - [Verified facts](docs/verified-facts.md): measured results only
 
 ## License

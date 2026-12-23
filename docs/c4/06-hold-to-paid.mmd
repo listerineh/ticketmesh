@@ -6,7 +6,8 @@ sequenceDiagram
     participant I as inventory<br/>(via its sidecar)
     participant O as orders<br/>(via its sidecar)
     participant N as nats
-    participant P as payments
+    participant P as payments<br/>(via its sidecar)
+    participant X as payment provider<br/>(psp-sandbox locally)
     participant W as notifier<br/>(via its sidecar)
 
     B->>S: Hold 2 (form action)
@@ -15,20 +16,30 @@ sequenceDiagram
     I-->>N: core: inventory.availability.changed
     I->>G: 201 hold, expiresAt
     G->>S: 201
-    B->>S: Pay with the sample card
-    S->>G: POST /v1/orders {holdId, paymentToken}, Idempotency-Key
+    B->>S: Pay (form action)
+    S->>G: POST /v1/orders {holdId, checkout}, Idempotency-Key
     G->>O: HTTP
     O->>I: gRPC GetHold, service token
     O-->>N: outbox: orders.order.placed
     O->>S: 201 awaiting_payment
-    S->>B: the order page
+    N-->>P: orders.order.placed
+    P->>X: open a session, idempotency key = payment id
+    X->>P: its page's link
+    P-->>N: outbox: payments.payment.action_required
+    N-->>O: payments.payment.action_required
+    S->>G: GET /v1/orders/{id}, until it has the link (3 s at most)
+    G->>S: payment.url, for its buyer alone
+    S->>B: 303 to the provider's page
+    B->>X: approve
+    X->>B: 303 to the order page (a hint, never a proof)
+    X-->>G: signed webhook, sent again until it is taken
+    G->>P: POST /v1/payments/webhooks/stripe
     B->>S: POST /orders/ws-ticket
     S->>G: POST /v1/notifications/ws-ticket
     G->>W: HTTP
     W->>B: single-use ticket, through the BFF
     B->>G: GET /v1/notifications/ws?ticket=…, WebSocket
     G->>W: upgrade, ticket redeemed once
-    N-->>P: orders.order.placed
     P-->>N: outbox: payments.payment.succeeded
     N-->>O: payments.payment.succeeded
     O->>I: gRPC ConfirmHold
