@@ -1,6 +1,6 @@
 // Package psp is a stand-in for the few Stripe calls ticketmesh's payments
-// service makes (ADR 0016): create, read and expire a Checkout Session, and
-// refund its payment. Shapes and error codes follow docs.stripe.com, read on
+// service makes (ADR 0016): create, read and expire a Checkout Session, refund
+// its payment and read the refund. Shapes and error codes follow docs.stripe.com, read on
 // 2026-12-23; anything payments does not send is refused rather than ignored,
 // so a call the stand-in cannot imitate fails here and not against Stripe.
 package psp
@@ -27,11 +27,12 @@ type Sandbox struct {
 	now    func() time.Time
 	store  *store
 	hooks  *hooks
+	settle time.Duration // see settleAfter
 }
 
 // New builds a sandbox with no payments.
 func New(cfg Config, logger *slog.Logger) *Sandbox {
-	return &Sandbox{cfg: cfg, logger: logger, now: time.Now, store: newStore(), hooks: newHooks(cfg, logger)}
+	return &Sandbox{cfg: cfg, logger: logger, now: time.Now, store: newStore(), hooks: newHooks(cfg, logger), settle: settleAfter}
 }
 
 // Close stops the webhook retries.
@@ -46,7 +47,8 @@ func (sb *Sandbox) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/checkout/sessions", sb.api(sb.createSession))
 	mux.HandleFunc("GET /v1/checkout/sessions/{id}", sb.api(sb.readSession))
 	mux.HandleFunc("POST /v1/checkout/sessions/{id}/expire", sb.api(sb.expireSession))
-	mux.HandleFunc("POST /v1/refunds", sb.api(sb.refund))
+	mux.HandleFunc("POST /v1/refunds", sb.api(sb.createRefund))
+	mux.HandleFunc("GET /v1/refunds/{id}", sb.api(sb.readRefund))
 	mux.HandleFunc("GET /pay/{id}", sb.showPage)
 	mux.HandleFunc("POST /pay/{id}", sb.act)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -133,7 +135,7 @@ func (sb *Sandbox) view(s *session) sessionJSON {
 		Metadata: s.Metadata, Mode: "payment", PaymentIntent: orNull(s.PaymentIntent),
 		PaymentStatus: "unpaid", Status: s.status(sb.now()),
 	}
-	if s.PaymentIntent != "" {
+	if s.Paid {
 		out.PaymentStatus = "paid"
 	}
 	if out.Status == statusOpen {
@@ -143,14 +145,15 @@ func (sb *Sandbox) view(s *session) sessionJSON {
 }
 
 var (
-	metadataRe = regexp.MustCompile(`^metadata\[([A-Za-z0-9_]{1,40})\]$`)
+	// The session's own metadata, or its payment's: Stripe does not copy one to the other.
+	metadataRe = regexp.MustCompile(`^(payment_intent_data\[metadata\]|metadata)\[([A-Za-z0-9_]{1,40})\]$`)
 	currencyRe = regexp.MustCompile(`^[a-z]{3}$`)
 )
 
 // sessionFrom reads the create call's form; what it does not know, it refuses.
 func sessionFrom(form url.Values, now time.Time) (*session, *apiError) {
 	const price = "line_items[0][price_data]"
-	s := &session{Metadata: map[string]string{}, Status: statusOpen, Locale: "en", Created: now, ExpiresAt: now.Add(defaultTTL)}
+	s := &session{Metadata: map[string]string{}, IntentMetadata: map[string]string{}, Status: statusOpen, Locale: "en", Created: now, ExpiresAt: now.Add(defaultTTL)}
 	for name, values := range form {
 		v := values[0]
 		switch name {
@@ -203,7 +206,11 @@ func sessionFrom(form url.Values, now time.Time) (*session, *apiError) {
 				return nil, &apiError{status: http.StatusBadRequest, Type: "invalid_request_error", Code: "parameter_unknown",
 					Param: name, Message: "Received unknown parameter: " + name}
 			}
-			s.Metadata[m[1]] = v
+			if m[1] == "metadata" {
+				s.Metadata[m[2]] = v
+			} else {
+				s.IntentMetadata[m[2]] = v
+			}
 		}
 	}
 	for _, name := range []string{"mode", "line_items[0][quantity]"} {
@@ -297,47 +304,4 @@ func (sb *Sandbox) expireSession(r *http.Request) (any, *apiError) {
 	view := sb.view(s)
 	sb.hooks.send("checkout.session.expired", view, sb.now())
 	return view, nil
-}
-
-type refundJSON struct {
-	ID            string `json:"id"`
-	Object        string `json:"object"`
-	Amount        int64  `json:"amount"`
-	Currency      string `json:"currency"`
-	PaymentIntent string `json:"payment_intent"`
-	Status        string `json:"status"`
-}
-
-// refund gives a payment back in full, the only refund ticketmesh makes.
-func (sb *Sandbox) refund(r *http.Request) (any, *apiError) {
-	for name := range r.PostForm {
-		if name != "payment_intent" && name != "amount" {
-			return nil, &apiError{status: http.StatusBadRequest, Type: "invalid_request_error", Code: "parameter_unknown",
-				Param: name, Message: "Received unknown parameter: " + name}
-		}
-	}
-	sb.store.mu.Lock()
-	defer sb.store.mu.Unlock()
-	now := sb.now()
-	id, remember, fail := sb.once(r, now)
-	if fail != nil {
-		return nil, fail
-	}
-	intent := r.PostForm.Get("payment_intent")
-	s, ok := sb.store.byIntent[intent]
-	if !ok {
-		return nil, missing("payment_intent", intent)
-	}
-	if id == "" {
-		if s.Refund != "" {
-			return nil, &apiError{status: http.StatusBadRequest, Type: "invalid_request_error", Code: "charge_already_refunded",
-				Message: "The payment has already been refunded."}
-		}
-		if amount := r.PostForm.Get("amount"); amount != "" && amount != strconv.FormatInt(s.Amount, 10) {
-			return nil, invalid("amount", "The sandbox only refunds a payment in full.")
-		}
-		s.Refund = newID("re_")
-		remember(s.Refund)
-	}
-	return refundJSON{ID: s.Refund, Object: "refund", Amount: s.Amount, Currency: s.Currency, PaymentIntent: intent, Status: "succeeded"}, nil
 }

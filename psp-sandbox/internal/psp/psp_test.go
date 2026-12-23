@@ -333,7 +333,8 @@ func TestRefuseAndBankKeepThePaymentOpen(t *testing.T) {
 	if resp, _ := f.press(id, "steal"); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("unknown action: %d", resp.StatusCode)
 	}
-	f.quiet()
+	f.event("payment_intent.payment_failed")
+	f.quiet() // neither the bank nor an unknown action says anything
 	if resp, _ := f.press(id, "approve"); resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("approve: %d", resp.StatusCode)
 	}

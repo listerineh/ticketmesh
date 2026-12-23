@@ -25,20 +25,23 @@ const (
 
 // session is one checkout: what the caller asked for and what became of it.
 type session struct {
-	ID            string
-	Amount        int64
-	Currency      string // lower case, as Stripe writes it
-	Name          string
-	Locale        string
-	SuccessURL    string
-	CancelURL     string
-	Reference     string
-	Metadata      map[string]string
-	Created       time.Time
-	ExpiresAt     time.Time
-	Status        string
-	PaymentIntent string // empty until paid
-	Refund        string // empty until refunded
+	ID             string
+	Amount         int64
+	Currency       string // lower case, as Stripe writes it
+	Name           string
+	Locale         string
+	SuccessURL     string
+	CancelURL      string
+	Reference      string
+	Metadata       map[string]string
+	IntentMetadata map[string]string
+	Created        time.Time
+	ExpiresAt      time.Time
+	Status         string
+	PaymentIntent  string // empty until a card is tried
+	Paid           bool
+	Refunds        refundCourse // what a refund will do, chosen when it is paid
+	Refund         *refund      // the last one; nil until refunded
 }
 
 // status is the session's status now: an open one past its time has expired.
@@ -61,11 +64,12 @@ type store struct {
 	mu       sync.Mutex
 	sessions map[string]*session
 	byIntent map[string]*session
+	refunds  map[string]*refund
 	keys     map[string]replay
 }
 
 func newStore() *store {
-	return &store{sessions: map[string]*session{}, byIntent: map[string]*session{}, keys: map[string]replay{}}
+	return &store{sessions: map[string]*session{}, byIntent: map[string]*session{}, refunds: map[string]*refund{}, keys: map[string]replay{}}
 }
 
 // sweep forgets what is older than a day. Called with the lock held.
@@ -74,6 +78,11 @@ func (st *store) sweep(now time.Time) {
 		if now.Sub(s.Created) > keep+defaultTTL {
 			delete(st.sessions, id)
 			delete(st.byIntent, s.PaymentIntent)
+		}
+	}
+	for id, r := range st.refunds {
+		if st.sessions[r.of.ID] == nil && now.Sub(r.Created) > keep {
+			delete(st.refunds, id)
 		}
 	}
 	for k, r := range st.keys {

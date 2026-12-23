@@ -159,9 +159,23 @@ func (sb *Sandbox) showPage(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// approveSilently pays like approve and sends no webhook, as if every try had
-// been lost. No button shows it: only a test can send it.
+// approval is what paying does besides taking the money.
+type approval struct {
+	tell    bool // send the webhook
+	refunds refundCourse
+}
+
+// approveSilently loses its webhook, as if every try had failed.
 const approveSilently = "approve_silently"
+
+// approvals are the form's actions that pay. The page only shows approve: the
+// others are for tests, which send them.
+var approvals = map[string]approval{
+	"approve":              {tell: true, refunds: refundsAtOnce},
+	approveSilently:        {tell: false, refunds: refundsAtOnce},
+	"approve_refund_waits": {tell: true, refunds: refundWaits},
+	"approve_refund_fails": {tell: true, refunds: refundFails},
+}
 
 func (sb *Sandbox) act(w http.ResponseWriter, r *http.Request) {
 	s, found, open := sb.open(r.PathValue("id"))
@@ -170,36 +184,83 @@ func (sb *Sandbox) act(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	action := r.PostFormValue("action")
+	how, pays := approvals[action]
 	switch {
-	case action != "approve" && action != "refuse" && action != "bank" && action != approveSilently:
+	case !pays && action != "refuse" && action != "bank":
 		http.Error(w, "Unknown action.", http.StatusBadRequest)
 	case !open:
 		sb.render(w, http.StatusGone, s, viewClosed)
-	case action == "refuse":
-		sb.render(w, http.StatusOK, s, viewRefused)
 	case action == "bank":
 		sb.render(w, http.StatusOK, s, viewBank)
-	case !sb.pay(s.ID, action != approveSilently):
-		sb.render(w, http.StatusGone, s, viewClosed) // another tab paid it first
-	default:
+	case pays && sb.pay(s.ID, how):
 		http.Redirect(w, r, s.SuccessURL, http.StatusSeeOther)
+	case !pays && sb.refuse(s.ID):
+		sb.render(w, http.StatusOK, s, viewRefused)
+	default:
+		sb.render(w, http.StatusGone, s, viewClosed) // another tab paid it first
 	}
 }
 
-// pay completes an open session once and, with tell, sends the webhook; false when it is closed.
-func (sb *Sandbox) pay(id string, tell bool) bool {
+// try finds an open session to try a card on, with the payment behind it: one
+// however many cards it takes. Nil when it is closed. Called with the lock held.
+func (sb *Sandbox) try(id string) *session {
+	s := sb.store.sessions[id]
+	if s == nil || s.status(sb.now()) != statusOpen {
+		return nil
+	}
+	if s.PaymentIntent == "" {
+		s.PaymentIntent = newID("pi_")
+		sb.store.byIntent[s.PaymentIntent] = s
+	}
+	return s
+}
+
+// pay completes an open session once; false when it is closed.
+func (sb *Sandbox) pay(id string, how approval) bool {
 	sb.store.mu.Lock()
 	defer sb.store.mu.Unlock()
-	now := sb.now()
-	s := sb.store.sessions[id]
-	if s == nil || s.status(now) != statusOpen {
+	s := sb.try(id)
+	if s == nil {
 		return false
 	}
-	s.Status = statusComplete
-	s.PaymentIntent = newID("pi_")
-	sb.store.byIntent[s.PaymentIntent] = s
-	if tell {
-		sb.hooks.send("checkout.session.completed", sb.view(s), now)
+	s.Status, s.Paid, s.Refunds = statusComplete, true, how.refunds
+	if how.tell {
+		sb.hooks.send("checkout.session.completed", sb.view(s), sb.now())
 	}
+	return true
+}
+
+// intentJSON is the part of a PaymentIntent that a refused card is told with.
+type intentJSON struct {
+	ID               string            `json:"id"`
+	Object           string            `json:"object"`
+	Amount           int64             `json:"amount"`
+	Currency         string            `json:"currency"`
+	LastPaymentError cardError         `json:"last_payment_error"`
+	Livemode         bool              `json:"livemode"`
+	Metadata         map[string]string `json:"metadata"`
+	Status           string            `json:"status"`
+}
+
+type cardError struct {
+	Type        string `json:"type"`
+	Code        string `json:"code"`
+	DeclineCode string `json:"decline_code"`
+	Message     string `json:"message"`
+}
+
+// refuse turns one card down and leaves the session open; false when it is closed.
+func (sb *Sandbox) refuse(id string) bool {
+	sb.store.mu.Lock()
+	defer sb.store.mu.Unlock()
+	s := sb.try(id)
+	if s == nil {
+		return false
+	}
+	sb.hooks.send("payment_intent.payment_failed", intentJSON{
+		ID: s.PaymentIntent, Object: "payment_intent", Amount: s.Amount, Currency: s.Currency,
+		LastPaymentError: cardError{Type: "card_error", Code: "card_declined", DeclineCode: "generic_decline", Message: "Your card was declined."},
+		Metadata:         s.IntentMetadata, Status: "requires_payment_method",
+	}, sb.now())
 	return true
 }

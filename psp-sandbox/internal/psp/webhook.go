@@ -79,6 +79,17 @@ func (h *hooks) send(kind string, object any, now time.Time) {
 	h.wg.Go(func() { h.deliver(ev.ID, kind, body) })
 }
 
+// after runs do later, unless the sandbox closes first.
+func (h *hooks) after(wait time.Duration, do func()) {
+	h.wg.Go(func() {
+		select {
+		case <-h.ctx.Done():
+		case <-time.After(wait):
+			do()
+		}
+	})
+}
+
 func (h *hooks) deliver(id, kind string, body []byte) {
 	for attempt := 1; ; attempt++ {
 		status, err := h.post(body)
