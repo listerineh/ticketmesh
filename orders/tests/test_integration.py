@@ -602,8 +602,9 @@ async def test_a_checkout_waits_without_a_token(sessions: async_sessionmaker[Asy
         await svc.place_from_hold(from_hold(hold, key="pay-page-01"))
 
 
-@pytest.mark.parametrize(("off", "refused"), [(9999, True), (9951, True), (9950, False), (10000, False)])
+@pytest.mark.parametrize(("off", "refused"), [(4999, True), (4976, True), (4975, False), (5000, False)])
 async def test_the_providers_floor(sessions: async_sessionmaker[AsyncSession], off: int, refused: bool) -> None:
+    # Off each of two tickets at 5000: totals of 2, 48, 50 and 0 cents.
     inv, promo = FakeInventory(), FakePromotions(Discount("fixed", amount_cents=off))
     svc = OrderService(sessions, inv, promotions=promo)
     req = with_code(inv.add_hold(), payment_token=None, checkout=CHECKOUT)
@@ -613,5 +614,6 @@ async def test_the_providers_floor(sessions: async_sessionmaker[AsyncSession], o
         assert promo.reserved == {} and await count(sessions, Order) == 0
     else:
         placed = await svc.place_from_hold(req)
+        assert placed.order.total_cents == 2 * (5000 - off)
         free = placed.order.total_cents == 0
         assert placed.order.status == (OrderStatus.PAID if free else OrderStatus.AWAITING_PAYMENT)
