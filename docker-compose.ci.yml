@@ -49,3 +49,8 @@ services:
       context: ./reporting
       cache_from: ["type=gha,scope=reporting"]
       cache_to: ["type=gha,scope=reporting,mode=max,ignore-error=true"]
+  psp-sandbox:
+    build:
+      context: ./psp-sandbox
+      cache_from: ["type=gha,scope=psp-sandbox"]
+      cache_to: ["type=gha,scope=psp-sandbox,mode=max,ignore-error=true"]

@@ -245,6 +245,26 @@ services:
       timeout: 5s
       retries: 20
 
+  # The payment provider's stand-in (ADR 0016): local and CI only, never deployed. The buyer's
+  # browser opens its payment page, so it has a port on this machine, on loopback. The key and
+  # the secret below are made up and work nowhere else.
+  psp-sandbox:
+    <<: *hardened
+    build: ./psp-sandbox
+    environment:
+      PSP_ADDR: ":8090"
+      PSP_PUBLIC_URL: "http://localhost:8090"
+      PSP_SECRET_KEY: sk_test_local_sandbox
+      PSP_WEBHOOK_URL: "http://gateway:8080/v1/payments/webhooks/stripe"
+      PSP_WEBHOOK_SECRET: whsec_local_sandbox
+    ports: ["127.0.0.1:8090:8090"]
+    healthcheck:
+      test: ["CMD", "/psp-sandbox", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 20s
+
   # --- notifier -------------------------------------------------------------
 
   notifier:

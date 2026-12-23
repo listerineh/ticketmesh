@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-promotions test-promotions-it test-reporting test-reporting-it test-orderstest-orders-it test-payments test-payments-it test-notifier test-notifier-it gen-python up down e2e load load-availability load-orders load-live load-studio load-discovery logs rotate-keys tf-init tf-check image-report scan-images
+.PHONY: test test-gateway test-identity test-identity-it test-catalog test-catalog-it test-inventory test-inventory-it test-promotions test-promotions-it test-reporting test-reporting-it test-orderstest-orders-it test-payments test-payments-it test-psp-sandbox test-notifier test-notifier-it gen-python up down e2e load load-availability load-orders load-live load-studio load-discovery logs rotate-keys tf-init tf-check image-report scan-images
 
 MONGO_IT_IMAGE := mongo:8.0.4
 K6_IMAGE       := grafana/k6:1.8.2
@@ -26,10 +26,13 @@ ORD_PG_PORT    := 5435
 PAY_PG_NAME    := ticketmesh-payments-pg-it
 PAY_PG_PORT    := 5436
 
-test: test-gateway test-identity test-catalog test-inventory test-promotions test-reporting test-orders test-payments test-notifier
+test: test-gateway test-identity test-catalog test-inventory test-promotions test-reporting test-orders test-payments test-psp-sandbox test-notifier
 
 test-gateway:
 	cd gateway && go vet ./... && go test -race -count=1 ./...
+
+test-psp-sandbox:
+	cd psp-sandbox && go vet ./... && go test -race -count=1 ./...
 
 # Unit tests only, unless IDENTITY_TEST_DATABASE_URL points at a real Postgres.
 test-identity:

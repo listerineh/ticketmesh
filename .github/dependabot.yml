@@ -16,6 +16,7 @@ updates:
       - /orders
       - /payments
       - /promotions
+      - /psp-sandbox
       - /reporting
     schedule:
       interval: weekly

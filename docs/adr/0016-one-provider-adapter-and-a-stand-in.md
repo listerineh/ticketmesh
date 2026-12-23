@@ -1,0 +1,41 @@
+# ADR 0016 — One adapter for the payment provider, and a local stand-in for its server
+
+- Status: accepted (TicketStudio's F7 spec and slice a, decisions confirmed by the owner on 2026-12-23)
+- Date: 2026-12-23
+
+## Context
+
+Phase 17 moves the payment to a real provider's hosted page: Stripe, in test mode only. The buyer leaves checkout, pays on the provider's site and comes back, and a signed webhook says what happened.
+
+Three facts make that hard to test against Stripe itself:
+
+- Its hosted page blocks automated tests, so no e2e can press Pay there.
+- CI and a new laptop would need keys. Keys belong to the owner and are never in the repo.
+- Webhooks come from the internet, and a local stack has no public address.
+
+Until now `payments` decided the result itself, from the `paymentToken` the client sent. A second, simulated adapter beside the real one would leave the real one untested in CI.
+
+## Decision
+
+**`payments` gets one adapter that speaks Stripe's API, and `psp-sandbox` answers it on a laptop and in CI.** Only the address and the keys change between the two.
+
+- **It imitates four calls and nothing else:** create, read and expire a Checkout Session, and refund a payment in full. The shapes and error codes were read on docs.stripe.com on 2026-12-23. A parameter it does not know is refused, so an adapter that starts to send something new fails in CI until the stand-in learns it.
+- **It keeps the rules the saga leans on:** an idempotency key returns the first answer, and is refused with other parameters; only an open session can be paid or expired; a second refund is `charge_already_refunded`; a total under 0.50 is `amount_too_small`; a session cannot be asked to end in less than 30 minutes, so ending it with the 10-minute hold is `payments`' job.
+- **Its page asks how the payment goes, not for a card:** Approve, Refuse, Ask my bank, Leave, in English and Spanish. TicketStudio's mock serves the same page with the same words, so one e2e suite drives both.
+- **Its webhooks are signed as Stripe's are** (HMAC-SHA256 of `timestamp.body`, in `Stripe-Signature`) and sent again, with the same body and a new signature, until the answer is 2xx: after 1, 2, 5, 15 and 30 s. Stripe's sandbox waits hours; seconds let a test see a retry.
+- **It is small:** Go, the standard library only, no database. A restart forgets every payment.
+- **It never leaves local and CI.** Compose publishes it on `127.0.0.1:8090`, because the buyer's browser opens its page. It has no Terraform, and it does not start with a key that is not `sk_test_…`.
+
+## Alternatives
+
+- **`stripe-mock`,** Stripe's own test server. It checks requests against the API's schema but keeps no state, has no payment page and sends no webhooks.
+- **Stripe's sandbox in CI.** It needs a secret in CI, a tunnel for the webhooks and a page that refuses robots. The owner's manual run in slice (d) covers it instead.
+- **Two adapters, a simulated one and the real one.** Less to build, but CI would never run the code that talks to Stripe.
+- **Serving the page from `payments`.** One image fewer, but test-only code would ship in the service that handles money.
+
+## Consequences
+
+- A tenth image to build and scan.
+- The stand-in can be wrong about Stripe. Slice (d) records real webhooks as fixtures and compares them with what it sends; until then, "works with Stripe" is not claimed.
+- Delayed or failed refunds and slow webhooks are not imitated yet.
+- Until `payments` has its webhook route (tasks a3 and a4), nothing calls the stand-in and the gateway answers its webhooks with 404.
