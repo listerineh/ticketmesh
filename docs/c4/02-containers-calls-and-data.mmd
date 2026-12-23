@@ -24,7 +24,7 @@ flowchart TB
         end
         auth["<b>auth</b><br/><sub>[Container: Go]<br/>users, businesses, RS256 tokens,<br/>refresh tokens, JWKS</sub>"]
         keygen["<b>auth-keygen</b><br/><sub>[Container: Go, one-shot]<br/>first signing key</sub>"]
-        pay["<b>payments</b><br/><sub>[Container: Python]<br/>charges, refunds;<br/>events, the provider's webhook</sub>"]
+        paysc["<b>payments-sidecar</b><br/><sub>[Container: Go]</sub>"] --> pay["<b>payments</b><br/><sub>[Container: Python]<br/>charges, refunds;<br/>events, the provider's webhook</sub>"]
         psp["<b>psp-sandbox</b><br/><sub>[Container: Go, local and CI only]<br/>stands in for the payment provider:<br/>its page, signed webhooks</sub>"]
         authdb[("<b>auth-db</b><br/><sub>[Postgres]</sub>")]
         invdb[("<b>inventory-db</b><br/><sub>[Postgres]</sub>")]
@@ -43,7 +43,7 @@ flowchart TB
     studio -->|HTTPS, JSON, bearer token| gw
     browser -->|WebSocket| gw
     gw -->|HTTP| auth
-    gw -->|HTTP, WebSocket| catsc & invsc & ordsc & notsc & promosc & repsc
+    gw -->|HTTP, WebSocket| catsc & invsc & ordsc & notsc & promosc & repsc & paysc
     ord -->|gRPC h2c, service token| invsc
     ord -->|HTTP, service token:<br/>quote, redeem, release| promosc
     ord -->|HTTP, public read:<br/>the event an order names| catsc
@@ -53,9 +53,9 @@ flowchart TB
     inv -->|SQL| invdb
     ord -->|SQL| orddb
     pay -->|SQL| paydb
-    browser -.->|payment page, F7| psp
-    pay -.->|sessions, refunds: F7| psp
-    psp -.->|signed webhook, F7| gw
+    browser -->|payment page| psp
+    pay -->|sessions, refunds| psp
+    psp -->|signed webhook| gw
     promo -->|SQL| promodb
     rep -->|SQL| repdb
     cat & notif -->|MongoDB wire| mongo
