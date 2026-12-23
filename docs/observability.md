@@ -26,7 +26,7 @@ Grafana → **Dashboards → ticketmesh**. They are provisioned from [`observabi
 
 **ticketmesh · Services**
 
-- *At the gateway*: requests per second, the share of 5xx, p95 latency, and requests refused by the rate limiter. By route: request rate by status, p50 and p95 latency. How long the gateway waited on each upstream (a sidecar), and 429s by class (`read`, `write`).
+- *At the gateway*: requests per second, the share of 5xx, p95 latency, and requests refused by the rate limiter. By route: request rate by status, p50 and p95 latency. How long the gateway waited on each upstream (a sidecar), and 429s by class (`read`, `write`, `visit`, `webhook`).
 - *Per service* (pick services at the top; sidecars are left out of the list): requests per second, 5xx and 4xx per second, p95 and p99 latency, p95 by route. A 4xx is usually the product working, such as a seat taken, a limit reached or a missing token. A 5xx is a failure. Clicking a series offers **Search these traces in Jaeger** for that service.
 - *Traces*: the latest 20 traces through the gateway. Click a trace ID to open it.
 

@@ -445,7 +445,7 @@ El gateway rechaza lo que no puede atender antes de que cueste algo más abajo. 
 
 ```mermaid
 flowchart LR
-    req([petición]) --> rl{rate limit<br/><sub>token bucket por IP<br/>escrituras estricto, lecturas holgado,<br/>visitas de referidos aparte</sub>}
+    req([petición]) --> rl{rate limit<br/><sub>token bucket por IP<br/>escrituras estricto, lecturas holgado,<br/>visitas de referidos y<br/>webhooks de pago aparte</sub>}
     rl -->|sin presupuesto| r429[429 + Retry-After]
     rl -->|ok| dl[deadline<br/><sub>X-Request-Deadline = ahora + 10 s</sub>]
     dl --> cb{circuit breaker<br/><sub>por upstream</sub>}
@@ -578,7 +578,7 @@ Las validaciones de Terraform rechazan una región de pago, un disco que pase lo
   - Un comprador paga en la página del proveedor: al webhook se le cree solo después de comprobar su firma y su antigüedad, y 20 a la vez hacen un solo pago ([ADR 0016](docs/adr/0016-one-provider-adapter-and-a-stand-in.md)).
   - El e2e cubre la página del proveedor, aprobado, rechazado, sin token y proveedor inestable ([ADR 0007](docs/adr/0007-payment-saga-by-events.md)).
 - **Aguantar la carga.**
-  - Rate limit por IP (presupuestos separados para escrituras, lecturas y visitas de referidos, que llegan todas desde el BFF de TicketStudio), un circuit breaker por upstream que deja de llamar a un servicio que falla, y un deadline que respetan el sidecar y orders.
+  - Rate limit por IP (presupuestos separados para escrituras, lecturas, visitas de referidos, que llegan todas desde el BFF de TicketStudio, y webhooks del proveedor de pagos), un circuit breaker por upstream que deja de llamar a un servicio que falla, y un deadline que respetan el sidecar y orders.
   - k6 sobre los holds: 500 compradores sobre 100 asientos → exactamente 100 holds; 200 holds/s con p99 de 3,59 ms; 600 holds/s sostenidos ([ADR 0008](docs/adr/0008-notifier-and-gateway-resilience.md), [ADR 0005](docs/adr/0005-seat-holds-in-postgres.md)).
 - **Entrega al menos una vez, efectos una sola vez.**
   - Outbox transaccional en el productor.

@@ -445,7 +445,7 @@ The gateway refuses what it cannot serve before it costs anything downstream. Th
 
 ```mermaid
 flowchart LR
-    req([request]) --> rl{rate limit<br/><sub>token bucket per IP<br/>writes strict, reads lenient,<br/>referral visits their own</sub>}
+    req([request]) --> rl{rate limit<br/><sub>token bucket per IP<br/>writes strict, reads lenient,<br/>referral visits and<br/>payment webhooks their own</sub>}
     rl -->|over budget| r429[429 + Retry-After]
     rl -->|ok| dl[deadline<br/><sub>X-Request-Deadline = now + 10 s</sub>]
     dl --> cb{circuit breaker<br/><sub>per upstream</sub>}
@@ -578,7 +578,7 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
   - A buyer pays on the provider's page: the webhook is believed only after its signature and age check out, and 20 at once make one payment ([ADR 0016](docs/adr/0016-one-provider-adapter-and-a-stand-in.md)).
   - E2E covers the provider's page, approved, declined, no token and a flaky provider ([ADR 0007](docs/adr/0007-payment-saga-by-events.md)).
 - **Holding up under load.**
-  - Per-IP rate limit (separate budgets for writes, reads and referral visits, which all come from TicketStudio's BFF), a circuit breaker per upstream that stops calling a failing service, and a deadline that the sidecar and orders honour.
+  - Per-IP rate limit (separate budgets for writes, reads, referral visits, which all come from TicketStudio's BFF, and the payment provider's webhooks), a circuit breaker per upstream that stops calling a failing service, and a deadline that the sidecar and orders honour.
   - k6 on the hold path: 500 buyers on 100 seats → exactly 100 holds; 200 holds/s at p99 3.59 ms; 600 holds/s sustained ([ADR 0008](docs/adr/0008-notifier-and-gateway-resilience.md), [ADR 0005](docs/adr/0005-seat-holds-in-postgres.md)).
 - **At-least-once delivery, exactly-once effects.**
   - Transactional outbox in the producer.
