@@ -21,8 +21,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from payments import db
 from payments.models import InboxMessage, OutboxMessage, Payment, PaymentStatus
 from payments.outbox import Relay
-from payments.processor import Outcome, PaidSession, Processor, WebhookMismatchError, payment_id_for
-from payments.providers import ProviderUnavailableError, Session, SessionRequest
+from payments.processor import Outcome, PaidEvent, Processor, WebhookMismatchError, payment_id_for
+from payments.providers import (
+    PaidSession,
+    ProviderUnavailableError,
+    Session,
+    SessionRequest,
+    SessionStatus,
+    SessionView,
+)
 from payments.providers.tokens import SimulatedProvider
 
 URL = os.environ.get("PAYMENTS_TEST_DATABASE_URL")
@@ -30,6 +37,7 @@ pytestmark = pytest.mark.skipif(not URL, reason="PAYMENTS_TEST_DATABASE_URL not 
 
 ROOT = Path(__file__).resolve().parents[1]
 PLACED = "orders.order.placed"
+EXPIRED = "orders.order.expired"
 REFUND = "orders.refund.requested"
 
 
@@ -71,6 +79,19 @@ def placed(order_id: uuid.UUID, token: str | None = "tok_ok", msg_id: uuid.UUID 
             "source": "/orders",
             "time": "2027-01-01T12:00:00Z",
             "data": data,
+        }
+    ).encode()
+
+
+def expired(order_id: uuid.UUID) -> bytes:
+    return json.dumps(
+        {
+            "specversion": "1.0",
+            "id": str(uuid.uuid4()),
+            "type": "ticketmesh.orders.order.expired.v1",
+            "source": "/orders",
+            "time": "2027-01-01T12:10:05Z",
+            "data": {"orderId": str(order_id)},
         }
     ).encode()
 
@@ -233,6 +254,8 @@ class FakeHosted:
     def __init__(self) -> None:
         self.requests: list[SessionRequest] = []
         self.refunds: list[str] = []
+        self.closed: list[str] = []
+        self.ended: dict[str, SessionView] = {}  # by session: how it ended, once it has
         self.down = False
 
     async def open_session(self, request: SessionRequest) -> Session:
@@ -241,6 +264,21 @@ class FakeHosted:
         if self.down:
             raise ProviderUnavailableError("timeout")
         return Session(ref=f"cs_{request.payment_id}", url=f"http://psp.test/pay/{request.payment_id}")
+
+    def buyer_pays(self, order_id: uuid.UUID) -> bool:
+        paid = PaidSession(**{k: v for k, v in paid_fields(order_id).items() if not k.startswith("event_")})
+        view = self.ended.setdefault(paid.session_ref, SessionView(SessionStatus.PAID, paid))
+        return view.status == SessionStatus.PAID
+
+    async def read_session(self, ref: str) -> SessionView:
+        return self.ended.get(ref, SessionView(SessionStatus.OPEN))
+
+    async def close_session(self, ref: str) -> SessionView:
+        self.closed.append(ref)
+        await asyncio.sleep(0)
+        if self.down:
+            raise ProviderUnavailableError("timeout")
+        return self.ended.setdefault(ref, SessionView(SessionStatus.EXPIRED))
 
     async def refund(self, *, idempotency_key: str, charge_ref: str, amount_cents: int) -> str:
         self.refunds.append(charge_ref)
@@ -253,9 +291,9 @@ def hosted_processor(
     return Processor(sessions, None, hosted=provider, return_origins=["http://localhost:5173"], clock=lambda: now)
 
 
-def paid_session(order_id: uuid.UUID, event_id: str = "evt_1", **change: Any) -> PaidSession:
+def paid_fields(order_id: uuid.UUID, event_id: str = "evt_1") -> dict[str, Any]:
     payment_id = payment_id_for(order_id)
-    fields = {
+    return {
         "event_id": event_id,
         "event_type": "checkout.session.completed",
         "session_ref": f"cs_{payment_id}",
@@ -264,7 +302,10 @@ def paid_session(order_id: uuid.UUID, event_id: str = "evt_1", **change: Any) ->
         "amount_cents": 5000,
         "currency": "USD",
     }
-    return PaidSession(**{**fields, **change})
+
+
+def paid_session(order_id: uuid.UUID, event_id: str = "evt_1", **change: Any) -> PaidEvent:
+    return PaidEvent(**{**paid_fields(order_id, event_id), **change})
 
 
 async def test_checkout_opens_one_session_and_waits(sessions: async_sessionmaker[AsyncSession]) -> None:
@@ -399,3 +440,105 @@ async def test_a_hosted_payment_is_refunded_where_it_was_paid(sessions: async_se
     assert (await p.process(REFUND, msg)).duplicate
     assert provider.refunds == ["pi_1"]
     assert (await stored(sessions, order)).status == PaymentStatus.REFUNDED
+
+
+async def subjects(sessions: async_sessionmaker[AsyncSession]) -> list[str]:
+    return [m.subject.removeprefix("payments.payment.") for m in await outbox(sessions)]
+
+
+async def test_an_expired_order_closes_its_page_once(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider, order = FakeHosted(), uuid.uuid4()
+    p = hosted_processor(sessions, provider)
+    await p.process(PLACED, placed(order, None, checkout=CHECKOUT))
+    msg = expired(order)
+    provider.down = True
+    assert (await p.process(EXPIRED, msg)).outcome == Outcome.RETRY
+    assert (await stored(sessions, order)).status == PaymentStatus.PENDING, "the page may still be open"
+    provider.down = False
+    first = await p.process(EXPIRED, msg, attempt=2)
+    assert first.outcome == Outcome.ACK and not first.duplicate
+    assert (await p.process(EXPIRED, msg)).duplicate
+    assert (await p.process(EXPIRED, expired(order))).outcome == Outcome.ACK, "another message, same order"
+    assert len(provider.closed) == 2, "one try that failed and one that closed it"
+    assert (await stored(sessions, order)).status == PaymentStatus.EXPIRED
+    assert await subjects(sessions) == ["action_required"], "the order has already expired: nobody needs to hear"
+    assert (await p.process(REFUND, refund(order))).outcome == Outcome.POISON, "nobody paid"
+
+
+async def test_a_buyer_who_paid_first_is_settled_and_can_be_refunded(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    provider, order = FakeHosted(), uuid.uuid4()
+    p = hosted_processor(sessions, provider)
+    await p.process(PLACED, placed(order, None, checkout=CHECKOUT))
+    provider.buyer_pays(order)
+    assert (await p.process(EXPIRED, expired(order))).outcome == Outcome.ACK
+    assert (await stored(sessions, order)).status == PaymentStatus.SUCCEEDED
+    assert not await p.settle(paid_session(order)), "its webhook, late, has nothing left to do"
+    assert await subjects(sessions) == ["action_required", "succeeded"]
+    assert (await p.process(REFUND, refund(order))).outcome == Outcome.ACK and provider.refunds == ["pi_1"]
+
+
+async def test_money_for_an_expired_payment_still_counts(sessions: async_sessionmaker[AsyncSession]) -> None:
+    order = uuid.uuid4()
+    p = hosted_processor(sessions, FakeHosted())
+    await p.process(PLACED, placed(order, None, checkout=CHECKOUT))
+    await p.process(EXPIRED, expired(order))
+    assert await p.settle(paid_session(order))
+    assert (await stored(sessions, order)).status == PaymentStatus.SUCCEEDED
+    assert await subjects(sessions) == ["action_required", "succeeded"]
+
+
+async def test_twenty_times_a_close_races_a_webhook(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider = FakeHosted()
+    p = hosted_processor(sessions, provider)
+
+    async def buyer(order: uuid.UUID, late: int) -> None:
+        for _ in range(late):
+            await asyncio.sleep(0.001)
+        if provider.buyer_pays(order):
+            await p.settle(paid_session(order, f"evt_{order}"))
+
+    orders = [uuid.uuid4() for _ in range(20)]
+    for i, order in enumerate(orders):
+        await p.process(PLACED, placed(order, None, checkout=CHECKOUT))
+        res, _ = await asyncio.gather(p.process(EXPIRED, expired(order)), buyer(order, i % 10))
+        assert res.outcome == Outcome.ACK
+        paid = provider.ended[f"cs_{payment_id_for(order)}"].status == SessionStatus.PAID
+        want = PaymentStatus.SUCCEEDED if paid else PaymentStatus.EXPIRED
+        assert (await stored(sessions, order)).status == want, "we say what the provider says"
+        sent = [m for m in await outbox(sessions) if m.payload["data"]["orderId"] == str(order)]
+        assert sum(m.subject == "payments.payment.succeeded" for m in sent) == int(paid)
+
+
+async def test_an_order_that_expires_before_it_has_a_page(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider = FakeHosted()
+    p = hosted_processor(sessions, provider)
+    # No payment at all: a free order, or a message that overtook its order's.
+    assert (await p.process(EXPIRED, expired(uuid.uuid4()))).outcome == Outcome.ACK
+
+    # The provider never answered, so no session was saved.
+    order = uuid.uuid4()
+    msg = placed(order, None, checkout=CHECKOUT)
+    provider.down = True
+    assert (await p.process(PLACED, msg)).outcome == Outcome.RETRY
+    assert (await p.process(EXPIRED, expired(order))).outcome == Outcome.ACK
+    assert (await stored(sessions, order)).status == PaymentStatus.EXPIRED and provider.closed == []
+    provider.down = False
+    assert (await p.process(PLACED, msg, attempt=2)).duplicate
+    assert await subjects(sessions) == [], "no link to an order that is over"
+
+
+async def test_an_order_that_expires_while_its_page_opens(sessions: async_sessionmaker[AsyncSession]) -> None:
+    order = uuid.uuid4()
+
+    class Slow(FakeHosted):
+        async def open_session(self, request: SessionRequest) -> Session:
+            session = await super().open_session(request)
+            assert (await p.process(EXPIRED, expired(order))).outcome == Outcome.ACK
+            return session
+
+    p = hosted_processor(sessions, Slow())
+    assert (await p.process(PLACED, placed(order, None, checkout=CHECKOUT))).duplicate
+    assert (await stored(sessions, order)).status == PaymentStatus.EXPIRED
+    assert await subjects(sessions) == [], "the link reached nobody"

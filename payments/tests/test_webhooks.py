@@ -10,7 +10,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from payments.processor import PaidSession, WebhookMismatchError
+from payments.processor import PaidEvent, WebhookMismatchError
 from payments.webhooks import MAX_BODY, router
 
 SECRET = "whsec_unit"
@@ -21,9 +21,9 @@ FIXTURE = Path(__file__).parent / "fixtures" / "checkout.session.completed.json"
 
 class Store:
     def __init__(self, answer: bool | Exception = True) -> None:
-        self.answer, self.seen, self.drained = answer, list[PaidSession](), 0
+        self.answer, self.seen, self.drained = answer, list[PaidEvent](), 0
 
-    async def settle(self, paid: PaidSession) -> bool:
+    async def settle(self, paid: PaidEvent) -> bool:
         self.seen.append(paid)
         if isinstance(self.answer, Exception):
             raise self.answer
@@ -54,7 +54,7 @@ async def test_a_paid_session_is_settled() -> None:
     assert await post(store, ev) == 200
     session = ev["data"]["object"]
     assert store.seen == [
-        PaidSession(
+        PaidEvent(
             event_id=ev["id"],
             event_type="checkout.session.completed",
             session_ref=session["id"],

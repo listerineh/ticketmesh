@@ -21,6 +21,8 @@ def _add_trace_ids(_: Any, __: str, event: MutableMapping[str, Any]) -> MutableM
 def setup_logging(level: str = "info") -> None:
     """JSON logs on stdout with service, trace_id and span_id."""
     logging.basicConfig(level=level.upper(), format="%(message)s")
+    # httpx logs every URL at INFO, and a session's id leads to a page where its order can be paid.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     structlog.configure(
         processors=[
             structlog.contextvars.merge_contextvars,

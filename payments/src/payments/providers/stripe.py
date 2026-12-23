@@ -1,15 +1,25 @@
 """Stripe's Checkout over its REST API: the calls we use and the webhook's
 signature (docs.stripe.com, read 2026-12-23). No SDK: httpx is already here,
-and this is two calls and one HMAC. psp-sandbox answers the same calls
+and this is four calls and one HMAC. psp-sandbox answers the same calls
 locally and in CI (ADR 0016); only the address and the keys differ."""
 
 import hashlib
 import hmac
-from typing import Any
+from typing import Annotated, Any
+from urllib.parse import quote
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from payments.providers import ProviderRefusedError, ProviderUnavailableError, Session, SessionRequest
+from payments.providers import (
+    PaidSession,
+    ProviderRefusedError,
+    ProviderUnavailableError,
+    Session,
+    SessionRequest,
+    SessionStatus,
+    SessionView,
+)
 
 API_VERSION = "2026-12-16.endive"
 TIMEOUT_S = 10.0
@@ -17,6 +27,34 @@ TIMEOUT_S = 10.0
 TOLERANCE_S = 300
 # Another request with the same idempotency key is still running, or we are asked to slow down.
 TRANSIENT = {409, 429}
+SESSIONS = "/v1/checkout/sessions"
+
+
+class CheckoutSession(BaseModel):
+    """A Checkout Session: the same object in an answer and in a webhook."""
+
+    # An error names the field, never the value: the body describes a payment.
+    model_config = ConfigDict(extra="ignore", frozen=True, hide_input_in_errors=True)
+
+    id: str
+    client_reference_id: str | None
+    payment_status: str
+    payment_intent: str | None
+    amount_total: Annotated[int, Field(strict=True)]
+    currency: str
+    status: str | None = None
+
+    def view(self) -> SessionView:
+        if self.payment_status == "paid" and self.payment_intent:
+            paid = PaidSession(
+                session_ref=self.id,
+                payment_id=self.client_reference_id or "",
+                payment_ref=self.payment_intent,
+                amount_cents=self.amount_total,
+                currency=self.currency.upper(),
+            )
+            return SessionView(SessionStatus.PAID, paid)
+        return SessionView(SessionStatus.EXPIRED if self.status == "expired" else SessionStatus.OPEN)
 
 
 class StripeProvider:
@@ -26,7 +64,7 @@ class StripeProvider:
     async def open_session(self, request: SessionRequest) -> Session:
         price = "line_items[0][price_data]"
         body = await self._post(
-            "/v1/checkout/sessions",
+            SESSIONS,
             {
                 "mode": "payment",
                 "payment_method_types[0]": "card",
@@ -48,6 +86,22 @@ class StripeProvider:
             raise ProviderRefusedError("the session has no payment page")
         return Session(ref=ref, url=url)
 
+    async def read_session(self, ref: str) -> SessionView:
+        return _view(await self._call("GET", f"{SESSIONS}/{quote(ref, safe='')}", name="read session"))
+
+    async def close_session(self, ref: str) -> SessionView:
+        # No idempotency key: closing twice is harmless, and with a key the
+        # provider would repeat a first failure for a day.
+        path = f"{SESSIONS}/{quote(ref, safe='')}/expire"
+        try:
+            return _view(await self._call("POST", path, name="close session"))
+        except ProviderRefusedError:
+            # Only an open session can be closed, so this one ended by itself: ask how.
+            view = await self.read_session(ref)
+            if view.status == SessionStatus.OPEN:
+                raise
+            return view
+
     async def refund(self, *, idempotency_key: str, charge_ref: str, amount_cents: int) -> str:
         try:
             body = await self._post(
@@ -63,40 +117,54 @@ class StripeProvider:
         return str(body.get("id"))
 
     async def _post(self, path: str, form: dict[str, str], *, idempotency_key: str) -> dict[str, Any]:
+        return await self._call("POST", path, name=path, form=form, idempotency_key=idempotency_key)
+
+    async def _call(
+        self,
+        method: str,
+        path: str,
+        *,
+        name: str,
+        form: dict[str, str] | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """`name` is what an error says: a path may hold a session's id, and
+        with psp-sandbox that is all it takes to open the payment page."""
+        headers = {"Authorization": f"Bearer {self._key}", "Stripe-Version": API_VERSION}
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
         try:
-            resp = await self._http.post(
-                self._url + path,
-                data=form,
-                headers={
-                    "Authorization": f"Bearer {self._key}",
-                    "Stripe-Version": API_VERSION,
-                    "Idempotency-Key": idempotency_key,
-                },
-                timeout=TIMEOUT_S,
-            )
+            resp = await self._http.request(method, self._url + path, data=form, headers=headers, timeout=TIMEOUT_S)
         except httpx.HTTPError as e:
-            raise ProviderUnavailableError(f"{path}: {type(e).__name__}") from e
+            raise ProviderUnavailableError(f"{name}: {type(e).__name__}") from e
         try:
             body = resp.json()
         except ValueError:
             body = None
         if resp.status_code >= 500 or resp.status_code in TRANSIENT:
-            raise ProviderUnavailableError(f"{path}: {resp.status_code}")
+            raise ProviderUnavailableError(f"{name}: {resp.status_code}")
         if not isinstance(body, dict):
-            raise ProviderUnavailableError(f"{path}: {resp.status_code} without a JSON object")
+            raise ProviderUnavailableError(f"{name}: {resp.status_code} without a JSON object")
         if resp.status_code != 200:
             raw = body.get("error")
             error = raw if isinstance(raw, dict) else {}
             if error.get("code") == "charge_already_refunded":
-                raise AlreadyRefundedError(path)
+                raise AlreadyRefundedError(name)
             # Its message is left out: it can repeat what we sent, and part of the key.
             detail = " ".join(str(error[k]) for k in ("type", "code", "param") if error.get(k))
-            raise ProviderRefusedError(f"{path}: {resp.status_code} {detail}".rstrip())
+            raise ProviderRefusedError(f"{name}: {resp.status_code} {detail}".rstrip())
         return body
 
 
 class AlreadyRefundedError(ProviderRefusedError):
     pass
+
+
+def _view(body: dict[str, Any]) -> SessionView:
+    try:
+        return CheckoutSession.model_validate(body).view()
+    except ValidationError as e:
+        raise ProviderUnavailableError("the provider's session is not one we can read") from e
 
 
 def signed_by_stripe(header: str, body: bytes, *, secret: str, now: float) -> bool:

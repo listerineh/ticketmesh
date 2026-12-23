@@ -19,6 +19,7 @@ class PaymentStatus(StrEnum):
     PENDING = "pending"  # the buyer is, or will be, on the provider's page
     SUCCEEDED = "succeeded"
     FAILED = "failed"  # terminal: declined or no usable token
+    EXPIRED = "expired"  # nobody paid and the page is closed; if money still arrives, the money wins
     REFUNDED = "refunded"  # was succeeded; money returned
 
 

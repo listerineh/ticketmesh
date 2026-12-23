@@ -15,6 +15,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 from pydantic import ValidationError
 
 from payments.events import (
+    OrderExpired,
     OrderPlaced,
     RefundRequested,
     payment_action_required,
@@ -48,7 +49,10 @@ def payment(status: str = PaymentStatus.SUCCEEDED, reason: str | None = None) ->
     )
 
 
-@pytest.mark.parametrize("name", ["orders.order.placed", "orders.refund.requested", "payments.payment.action_required"])
+@pytest.mark.parametrize(
+    "name",
+    ["orders.order.placed", "orders.order.expired", "orders.refund.requested", "payments.payment.action_required"],
+)
 def test_shared_examples_are_valid(name: str) -> None:
     assert list(validator(name).iter_errors(example(name))) == []
 
@@ -56,6 +60,11 @@ def test_shared_examples_are_valid(name: str) -> None:
 def test_order_placed_example_parses() -> None:
     ev = OrderPlaced.model_validate_json(json.dumps(example("orders.order.placed")))
     assert ev.data.total_cents == 10000 and ev.data.currency == "USD" and ev.data.payment_token == "tok_ok"
+
+
+def test_order_expired_example_parses() -> None:
+    ev = example("orders.order.expired")
+    assert str(OrderExpired.model_validate_json(json.dumps(ev)).data.order_id) == ev["data"]["orderId"]
 
 
 def test_refund_requested_example_parses() -> None:

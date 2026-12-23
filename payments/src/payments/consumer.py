@@ -1,5 +1,6 @@
-"""JetStream consumers: orders.order.placed (charges) and
-orders.refund.requested (refunds), one durable pull consumer each.
+"""JetStream consumers: orders.order.placed (charges), orders.order.expired
+(closes the payment page) and orders.refund.requested (refunds), one durable
+pull consumer each.
 
 Same policy as every ticketmesh consumer: explicit acks, MaxDeliver 5 with
 backoff between attempts, and anything that cannot succeed goes to the DLQ
@@ -15,7 +16,7 @@ import structlog
 from opentelemetry import metrics, propagate, trace
 from opentelemetry.trace import SpanKind, StatusCode
 
-from payments.events import ORDER_PLACED_SUBJECT, REFUND_REQUESTED_SUBJECT
+from payments.events import ORDER_EXPIRED_SUBJECT, ORDER_PLACED_SUBJECT, REFUND_REQUESTED_SUBJECT
 from payments.processor import Outcome, Result
 
 log = structlog.get_logger("payments.consumer")
@@ -39,6 +40,7 @@ class Subscription:
 
 SUBSCRIPTIONS = [
     Subscription("payments-charges", ORDER_PLACED_SUBJECT),
+    Subscription("payments-expiries", ORDER_EXPIRED_SUBJECT),
     Subscription("payments-refunds", REFUND_REQUESTED_SUBJECT),
 ]
 

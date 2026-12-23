@@ -28,7 +28,7 @@ from payments import db, pubsub, webhooks
 from payments.config import Settings, settings
 from payments.consumer import Runner
 from payments.outbox import JetStreamPublisher, Relay, ensure_stream
-from payments.processor import PaidSession, Processor
+from payments.processor import PaidEvent, Processor
 from payments.providers.stripe import StripeProvider
 from payments.providers.tokens import SimulatedProvider
 from payments.telemetry import setup_logging, setup_tracing
@@ -115,7 +115,7 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
 
     if cfg.stripe_webhook_secret is not None:
 
-        async def settle(paid: PaidSession) -> bool:
+        async def settle(paid: PaidEvent) -> bool:
             assert st.processor is not None
             return await st.processor.settle(paid)
 

@@ -53,6 +53,29 @@ class Session:
     url: str = field(repr=False)
 
 
+@dataclass(frozen=True)
+class PaidSession:
+    """A session the buyer paid, as the provider tells it."""
+
+    session_ref: str
+    payment_id: str  # what we sent as the session's reference; not ours to trust
+    payment_ref: str  # what a refund will name
+    amount_cents: int
+    currency: str
+
+
+class SessionStatus(StrEnum):
+    OPEN = "open"  # it can still be paid
+    EXPIRED = "expired"  # closed unpaid: it can never be paid
+    PAID = "paid"
+
+
+@dataclass(frozen=True)
+class SessionView:
+    status: SessionStatus
+    paid: PaidSession | None = None  # set when, and only when, the status is PAID
+
+
 class Refunds(Protocol):
     async def refund(self, *, idempotency_key: str, charge_ref: str, amount_cents: int) -> str: ...
 
@@ -66,4 +89,11 @@ class TokenProvider(Refunds, Protocol):
 class HostedProvider(Refunds, Protocol):
     async def open_session(self, request: SessionRequest) -> Session:
         """The same payment id always answers with the same session."""
+        ...
+
+    async def read_session(self, ref: str) -> SessionView: ...
+
+    async def close_session(self, ref: str) -> SessionView:
+        """No one can pay it from here on: EXPIRED, or PAID when the buyer got
+        there first. Never OPEN: that raises. Closing it again answers the same."""
         ...

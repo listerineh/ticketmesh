@@ -14,6 +14,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from payments.models import Payment
 
 ORDER_PLACED_SUBJECT = "orders.order.placed"
+ORDER_EXPIRED_SUBJECT = "orders.order.expired"
 REFUND_REQUESTED_SUBJECT = "orders.refund.requested"
 
 SUCCEEDED_SUBJECT = "payments.payment.succeeded"
@@ -58,6 +59,10 @@ class RefundRequestedData(_In):
     reason: Literal["hold_lapsed", "event_cancelled"]
 
 
+class OrderExpiredData(_In):
+    order_id: uuid.UUID = Field(alias="orderId")
+
+
 class OrderPlaced(_In):
     specversion: Literal["1.0"]
     id: uuid.UUID
@@ -70,6 +75,13 @@ class RefundRequested(_In):
     id: uuid.UUID
     type: Literal["ticketmesh.orders.refund.requested.v1"]
     data: RefundRequestedData
+
+
+class OrderExpired(_In):
+    specversion: Literal["1.0"]
+    id: uuid.UUID
+    type: Literal["ticketmesh.orders.order.expired.v1"]
+    data: OrderExpiredData
 
 
 def _iso(dt: datetime) -> str:

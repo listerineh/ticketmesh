@@ -10,6 +10,7 @@ body, and nothing reaches the database before that. Answers:
 
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import asdict
 from typing import Annotated, Any, Literal
 
 import structlog
@@ -17,8 +18,8 @@ from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from payments.processor import PaidSession, WebhookMismatchError
-from payments.providers.stripe import signed_by_stripe
+from payments.processor import PaidEvent, WebhookMismatchError
+from payments.providers.stripe import CheckoutSession, signed_by_stripe
 
 log = structlog.get_logger("payments.webhooks")
 
@@ -26,12 +27,10 @@ MAX_BODY = 256 * 1024
 COMPLETED = "checkout.session.completed"
 
 
-class _In(BaseModel):
+class Event(BaseModel):
     # An error names the field, never the value: the body describes a payment.
     model_config = ConfigDict(extra="ignore", frozen=True, hide_input_in_errors=True)
 
-
-class Event(_In):
     id: Annotated[str, Field(min_length=1, max_length=255)]
     type: str
     # F7 is test mode only: a live event is refused whatever it says.
@@ -39,21 +38,12 @@ class Event(_In):
     data: dict[str, Any]
 
 
-class CheckoutSession(_In):
-    id: str
-    client_reference_id: str | None
-    payment_status: str
-    payment_intent: str | None
-    amount_total: Annotated[int, Field(strict=True)]
-    currency: str
-
-
 def _error(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
 
 
 def router(
-    settle: Callable[[PaidSession], Awaitable[bool]],
+    settle: Callable[[PaidEvent], Awaitable[bool]],
     *,
     secret: str,
     after: Callable[[], Awaitable[Any]] | None = None,
@@ -75,23 +65,14 @@ def router(
             event = Event.model_validate_json(body)
             if event.type != COMPLETED:
                 return JSONResponse({"received": True})
-            session = CheckoutSession.model_validate(event.data.get("object"))
+            paid = CheckoutSession.model_validate(event.data.get("object")).view().paid
         except ValidationError as e:
             log.error("webhook refused: not an event we can read", err=str(e))
             return _error(400, "invalid_event", "not a test-mode event we can read")
-        if session.payment_status != "paid" or not session.payment_intent:
+        if paid is None:
             return JSONResponse({"received": True})  # finished without the money: nothing to settle
-        paid = PaidSession(
-            event_id=event.id,
-            event_type=event.type,
-            session_ref=session.id,
-            payment_id=session.client_reference_id or "",
-            payment_ref=session.payment_intent,
-            amount_cents=session.amount_total,
-            currency=session.currency.upper(),
-        )
         try:
-            settled = await settle(paid)
+            settled = await settle(PaidEvent(**asdict(paid), event_id=event.id, event_type=event.type))
         except WebhookMismatchError as e:
             log.error("webhook not applied", event_id=event.id, err=str(e))
             return _error(500, "payment_mismatch", "no such payment here yet")

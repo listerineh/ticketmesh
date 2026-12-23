@@ -11,6 +11,9 @@ For a charge (orders.order.placed):
 An order that asks for the provider's page (`checkout`, C27) is charged later
 instead: see _open_session for the page and settle for the webhook that ends it.
 
+An expired order (orders.order.expired) closes its page: see _expire. The buyer
+may have paid first, so the provider's answer decides, never our clock.
+
 A refund (orders.refund.requested) follows the same shape, keyed by the
 payment id, and only moves a payment from succeeded to refunded.
 """
@@ -33,11 +36,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from payments.events import (
     ACTION_REQUIRED_SUBJECT,
     FAILED_SUBJECT,
+    ORDER_EXPIRED_SUBJECT,
     ORDER_PLACED_SUBJECT,
     REFUND_REQUESTED_SUBJECT,
     REFUNDED_SUBJECT,
     SUCCEEDED_SUBJECT,
     Checkout,
+    OrderExpired,
     OrderPlaced,
     RefundRequested,
     payment_action_required,
@@ -46,7 +51,16 @@ from payments.events import (
     payment_succeeded,
 )
 from payments.models import InboxMessage, OutboxMessage, Payment, PaymentStatus
-from payments.providers import Charge, Decision, HostedProvider, ProviderRefusedError, SessionRequest, TokenProvider
+from payments.providers import (
+    Charge,
+    Decision,
+    HostedProvider,
+    PaidSession,
+    ProviderRefusedError,
+    ProviderUnavailableError,
+    SessionRequest,
+    TokenProvider,
+)
 
 # Payment ids derive from the order id: every retry computes the same one.
 PAYMENT_NAMESPACE = uuid.UUID("2f1d6c1e-6b0a-4c4e-9a7e-5d3b8f0e1a42")
@@ -54,7 +68,7 @@ PAYMENT_NAMESPACE = uuid.UUID("2f1d6c1e-6b0a-4c4e-9a7e-5d3b8f0e1a42")
 # The provider's own floor for a charge, in the currency's cents (C27); orders refuses it first.
 MIN_CHARGE_CENTS = 50
 # A session cannot be asked to end in under 30 minutes, longer than a hold lasts. The spare
-# minute covers our clocks; closing it when the order ends comes with F7's slice (b).
+# minute covers our clocks. _expire closes it long before that, when the order expires.
 SESSION_OUTLIVES_HOLD = timedelta(minutes=31)
 # What the page says is being bought when the message does not name the event.
 DESCRIPTION = {"en": "Tickets", "es": "Entradas"}
@@ -83,20 +97,23 @@ class WebhookMismatchError(Exception):
 
 
 @dataclass(frozen=True)
-class PaidSession:
+class PaidEvent(PaidSession):
     """What a verified webhook says: this session was paid."""
 
     event_id: str
     event_type: str
-    session_ref: str
-    payment_id: str  # what we sent as the session's reference; not ours to trust
-    payment_ref: str  # what a refund will name
-    amount_cents: int
-    currency: str
 
 
 def payment_id_for(order_id: uuid.UUID) -> uuid.UUID:
     return uuid.uuid5(PAYMENT_NAMESPACE, str(order_id))
+
+
+def _must_fit(payment: Payment, paid: PaidSession) -> None:
+    # No session yet is fine: the buyer was faster than our own second write.
+    if payment.session_ref is not None and payment.session_ref != paid.session_ref:
+        raise WebhookMismatchError(f"payment {payment.id} has another session")
+    if (payment.amount_cents, payment.currency) != (paid.amount_cents, paid.currency):
+        raise WebhookMismatchError(f"payment {payment.id} is for another amount")
 
 
 def _origin(url: str) -> str:
@@ -140,6 +157,8 @@ class Processor:
                 if ev.data.checkout is not None:
                     return await self._open_session(ev, ev.data.checkout)
                 return await self._charge(ev, attempt)
+            if subject == ORDER_EXPIRED_SUBJECT:
+                return await self._expire(OrderExpired.model_validate_json(data))
             if subject == REFUND_REQUESTED_SUBJECT:
                 return await self._refund(RefundRequested.model_validate_json(data))
             raise PoisonMessageError(f"unexpected subject {subject}")
@@ -313,9 +332,52 @@ class Processor:
             )
         return Result(Outcome.ACK, msg_id)
 
-    async def settle(self, paid: PaidSession) -> bool:
-        """A paid session moves its payment from pending to succeeded, once.
-        False when there was nothing left to do."""
+    async def _expire(self, ev: OrderExpired) -> Result:
+        """The order ended unpaid, so its page must stop taking money. If the
+        buyer paid first, the payment is settled as a webhook would settle it,
+        and orders asks for the refund: the seats are gone."""
+        msg_id, order_id = str(ev.id), ev.data.order_id
+        async with self._sessions() as s:
+            if await self._seen(s, ev.id):
+                return Result(Outcome.ACK, msg_id, duplicate=True)
+            payment = (await s.execute(select(Payment).where(Payment.order_id == order_id))).scalar_one_or_none()
+
+        # No session yet: its link reached nobody, and _open_session drops it once the payment is not pending.
+        view = None
+        if payment is not None and payment.status == PaymentStatus.PENDING and payment.session_ref is not None:
+            if self._hosted is None:
+                raise PoisonMessageError("no hosted payment provider is configured")
+            view = await self._hosted.close_session(payment.session_ref)
+
+        async with self._sessions.begin() as s:
+            if not await self._record(s, ev.id, ORDER_EXPIRED_SUBJECT):
+                return Result(Outcome.ACK, msg_id, duplicate=True)
+            if payment is None:
+                return Result(Outcome.ACK, msg_id)  # a free order, or a message older than its order's
+            locked = await s.get(Payment, payment.id, with_for_update=True)
+            if locked is None or locked.status != PaymentStatus.PENDING:
+                return Result(Outcome.ACK, msg_id)  # it has already ended, perhaps by its webhook just now
+            if view is None and locked.session_ref is not None:
+                # Saved while we looked. Raising rolls the inbox row back too, so the next try closes it.
+                raise ProviderUnavailableError("the session was opened meanwhile")
+            if view is not None and view.paid is not None:
+                _must_fit(locked, view.paid)
+                self._pay(s, locked, view.paid)
+            else:
+                locked.status = PaymentStatus.EXPIRED
+        return Result(Outcome.ACK, msg_id)
+
+    def _pay(self, s: AsyncSession, payment: Payment, paid: PaidSession) -> None:
+        """Called with the payment's row locked."""
+        payment.status = PaymentStatus.SUCCEEDED
+        payment.session_ref = paid.session_ref
+        payment.provider_ref = paid.payment_ref
+        self._emit(s, SUCCEEDED_SUBJECT, payment_succeeded(payment, self._clock()))
+
+    async def settle(self, paid: PaidEvent) -> bool:
+        """A paid session moves its payment to succeeded, once. An expired one
+        too: the provider has the money, and only a payment that succeeded can
+        be refunded. False when there was nothing left to do."""
         try:
             payment_id = uuid.UUID(paid.payment_id)
         except ValueError as e:
@@ -328,17 +390,10 @@ class Processor:
             payment = await s.get(Payment, payment_id, with_for_update=True)
             if payment is None:
                 raise WebhookMismatchError(f"no payment {payment_id}")
-            # No session yet is fine: the buyer was faster than our own second write.
-            if payment.session_ref is not None and payment.session_ref != paid.session_ref:
-                raise WebhookMismatchError(f"payment {payment_id} has another session")
-            if (payment.amount_cents, payment.currency) != (paid.amount_cents, paid.currency):
-                raise WebhookMismatchError(f"payment {payment_id} is for another amount")
-            if payment.status != PaymentStatus.PENDING:
+            _must_fit(payment, paid)
+            if payment.status not in (PaymentStatus.PENDING, PaymentStatus.EXPIRED):
                 return False
-            payment.status = PaymentStatus.SUCCEEDED
-            payment.session_ref = paid.session_ref
-            payment.provider_ref = paid.payment_ref
-            self._emit(s, SUCCEEDED_SUBJECT, payment_succeeded(payment, self._clock()))
+            self._pay(s, payment, paid)
         return True
 
     async def _refund(self, ev: RefundRequested) -> Result:
@@ -351,7 +406,7 @@ class Processor:
             raise PoisonMessageError(f"no payment {d.payment_id} for order {d.order_id}")
         if (payment.amount_cents, payment.currency) != (d.amount_cents, d.currency):
             raise PoisonMessageError("refund amount does not match the payment")
-        if payment.status in (PaymentStatus.FAILED, PaymentStatus.PENDING):
+        if payment.status in (PaymentStatus.FAILED, PaymentStatus.PENDING, PaymentStatus.EXPIRED):
             raise PoisonMessageError(f"a {payment.status} payment has nothing to refund")
 
         if payment.status == PaymentStatus.SUCCEEDED:

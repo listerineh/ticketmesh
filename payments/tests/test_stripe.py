@@ -9,7 +9,13 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 
-from payments.providers import ProviderRefusedError, ProviderUnavailableError, SessionRequest
+from payments.providers import (
+    PaidSession,
+    ProviderRefusedError,
+    ProviderUnavailableError,
+    SessionRequest,
+    SessionStatus,
+)
 from payments.providers.stripe import StripeProvider, signed_by_stripe
 
 KEY = "sk_test_unit"
@@ -92,6 +98,80 @@ async def test_a_refusal_says_why_without_the_providers_own_words() -> None:
 async def test_a_session_without_a_page_is_refused() -> None:
     with pytest.raises(ProviderRefusedError):
         await provider(200, {"id": "cs_1", "url": None, "status": "expired"}).open_session(REQUEST)
+
+
+def checkout_session(status: str, *, paid: bool = False) -> dict[str, object]:
+    return {
+        "id": "cs_1",
+        "client_reference_id": str(PAYMENT),
+        "payment_status": "paid" if paid else "unpaid",
+        "payment_intent": "pi_1" if paid else None,
+        "amount_total": 3500,
+        "currency": "usd",
+        "status": status,
+    }
+
+
+PAID = PaidSession(session_ref="cs_1", payment_id=str(PAYMENT), payment_ref="pi_1", amount_cents=3500, currency="USD")
+NOT_OPEN = {"error": {"type": "invalid_request_error", "message": "Only open sessions can be expired: cs_1"}}
+
+
+@pytest.mark.parametrize(
+    ("body", "status", "paid"),
+    [
+        (checkout_session("open"), SessionStatus.OPEN, None),
+        (checkout_session("expired"), SessionStatus.EXPIRED, None),
+        (checkout_session("complete", paid=True), SessionStatus.PAID, PAID),
+        # Finished, but the money is not here: not paid, and not over either.
+        (checkout_session("complete"), SessionStatus.OPEN, None),
+    ],
+)
+async def test_reads_a_session(body: object, status: SessionStatus, paid: PaidSession | None) -> None:
+    seen: list[httpx.Request] = []
+    view = await provider(200, body, seen).read_session("cs_1")
+    assert (view.status, view.paid) == (status, paid)
+    assert (seen[0].method, str(seen[0].url)) == ("GET", "http://psp.test/v1/checkout/sessions/cs_1")
+
+
+async def test_closes_an_open_session() -> None:
+    seen: list[httpx.Request] = []
+    view = await provider(200, checkout_session("expired"), seen).close_session("cs_1")
+    assert view.status == SessionStatus.EXPIRED
+    [sent] = seen
+    assert (sent.method, sent.url.path) == ("POST", "/v1/checkout/sessions/cs_1/expire")
+    assert "idempotency-key" not in sent.headers, "a key would repeat a first failure for a day"
+
+
+def refuses_to_close(session: dict[str, object]) -> StripeProvider:
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(400, json=NOT_OPEN)
+        return httpx.Response(200, json=session)
+
+    return StripeProvider(
+        httpx.AsyncClient(transport=httpx.MockTransport(answer)), api_url="http://psp.test", secret_key=KEY
+    )
+
+
+async def test_closing_a_session_that_ended_says_how_it_ended() -> None:
+    assert (await refuses_to_close(checkout_session("complete", paid=True)).close_session("cs_1")).paid == PAID
+    assert (await refuses_to_close(checkout_session("expired")).close_session("cs_1")).status == SessionStatus.EXPIRED
+    with pytest.raises(ProviderRefusedError):
+        await refuses_to_close(checkout_session("open")).close_session("cs_1")
+
+
+@pytest.mark.parametrize("status", [404, 503])
+async def test_an_error_about_a_session_does_not_name_it(status: int) -> None:
+    """With psp-sandbox the id is all it takes to open the payment page."""
+    for call in ("read_session", "close_session"):
+        with pytest.raises((ProviderRefusedError, ProviderUnavailableError)) as e:
+            await getattr(provider(status, {"error": {"type": "x", "message": "No such session: cs_1"}}), call)("cs_1")
+        assert "cs_1" not in str(e.value)
+
+
+async def test_a_session_we_cannot_read_is_asked_for_again() -> None:
+    with pytest.raises(ProviderUnavailableError):
+        await provider(200, {"id": "cs_1"}).read_session("cs_1")
 
 
 async def test_refunds_the_payment_behind_the_session() -> None:
