@@ -430,6 +430,35 @@ sequenceDiagram
 
 The worker also runs every 5 s (on GCP, with each tick), which finds an order whose payment landed after the cancel. `GET /v1/admin/events/{id}/refunds` counts them: paid orders, refunded, in progress. The gateway sends that one path to orders and the rest of `/v1/admin/events` to catalog.
 
+### How a payment on the provider's page ends
+
+The order's states are the next section's. The payment has its own, in `payments`, and they move only on the provider's word: a signed webhook, or its answer when `payments` asks. Never on the buyer's return, and never on our clock (phase 17, slices (a) and (b), [ADR 0016](adr/0016-one-provider-adapter-and-a-stand-in.md)).
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> pending: orders.order.placed<br/>with a checkout
+    pending --> succeeded: signed webhook,<br/>or found by asking
+    pending --> expired: the order expired and<br/>the provider closed the page
+    expired --> succeeded: money that still arrived
+    succeeded --> refunded: orders.refund.requested
+    refunded --> [*]
+```
+
+| What goes wrong | What catches it | What the buyer gets |
+| --- | --- | --- |
+| The webhook comes 20 times, or in the wrong order | The inbox row and the payment's row lock: one payment, one message | Their tickets, once |
+| It is forged, altered or over 5 minutes old | The signature over the raw body, before any parsing or database | Nothing changes |
+| A flood of them | Their own budget at the gateway, so buyers' writes keep theirs | Nothing changes |
+| It never comes | The check asks the provider about payments that waited over 60 s: every 30 s, or with the 5-minute tick on GCP (20 s and 5 s in Compose) | Their tickets if the hold still lasts, else a refund |
+| The buyer pays as the hold runs out | `payments` closes the page when the order expires. If they were first, the provider says so, the payment is settled and the saga refunds it | A refund that says why |
+| The seats were given back before the money came | `ConfirmHold` says no | A refund that says why |
+| The provider is down | The message is retried, then dead-lettered into the admin's Problems; the check still ends the payment | The same, later |
+
+`payments_settled_total` counts each payment by who found it: `webhook`, `check` or `close`. Nearly all should be `webhook`; a share of the others that grows means webhooks are not arriving.
+
+Two gaps are known, and are slice (c)'s work. A refund the provider still holds as `pending` is reported as done. And a cancelled event's payment pages stay open until their holds run out, so a buyer can still pay for it and is then refunded.
+
 ### The payment saga (choreography, ADR 0007)
 
 ```mermaid
