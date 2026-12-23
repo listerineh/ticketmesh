@@ -59,6 +59,8 @@ Order states: `awaiting_payment` → `paid` | `cancelled` | `expired` | `refundi
 
 **Expiry:** a sweeper expires `awaiting_payment` orders past `hold_expires_at` plus a grace period (5 s, for clock skew with inventory) and releases their holds. Releasing is a courtesy: inventory frees lapsed holds by itself. A payment that succeeds after expiry is refunded.
 
+*Update (phase 17, 2026-12-23): `payments` consumes `orders.order.expired` too, to close the provider's page ([ADR 0016](0016-one-provider-adapter-and-a-stand-in.md)).*
+
 ## Alternatives considered
 
 - **A central orchestrator service** (Temporal, or a hand-written saga runner). It gives one place to read the flow, but it is one more stateful component to run and to pay for. With three participants and one compensation, choreography plus the state machine in orders stays readable.

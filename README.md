@@ -157,7 +157,7 @@ flowchart LR
     inv -.->|inventory.availability.changed · core NATS| nats
     nats -.->|inventory.availability.changed| notif
     ord ==>|outbox relay| nats
-    nats ==>|orders.order.placed · orders.refund.requested| pay
+    nats ==>|orders.order.placed · expired<br/>orders.refund.requested| pay
     pay ==>|outbox relay| nats
     nats ==>|payments.payment.* · catalog.event.cancelled| ord
     nats ==>|orders.order.paid · cancelled · expired · refunded| notif
@@ -310,7 +310,7 @@ sequenceDiagram
 
 ### Paying: a saga on events, with compensations
 
-Nothing after the order is synchronous. Orders, payments and inventory each own their state, and they agree through events plus one gRPC call. An order for a hold can ask for the provider's page (`checkout`, C27): `payments` opens a session there, the order shows its buyer alone the link, and the provider's signed webhook settles the payment. A test token instead is answered at once, only where `PAYMENTS_ALLOW_TOKENS` is on (Compose and CI): `tok_ok` approves, `tok_declined` declines, `tok_flaky` fails twice and then approves. Every consumer has an inbox, an outbox, retries with backoff and a dead-letter subject. [ADR 0007](docs/adr/0007-payment-saga-by-events.md) records the design and what it costs.
+Nothing after the order is synchronous. Orders, payments and inventory each own their state, and they agree through events plus one gRPC call. An order for a hold can ask for the provider's page (`checkout`, C27): `payments` opens a session there, the order shows its buyer alone the link, and the provider's signed webhook settles the payment. When the order expires, `payments` closes that page; a buyer who paid just before is refunded. A test token instead is answered at once, only where `PAYMENTS_ALLOW_TOKENS` is on (Compose and CI): `tok_ok` approves, `tok_declined` declines, `tok_flaky` fails twice and then approves. Every consumer has an inbox, an outbox, retries with backoff and a dead-letter subject. [ADR 0007](docs/adr/0007-payment-saga-by-events.md) records the design and what it costs.
 
 ```mermaid
 sequenceDiagram

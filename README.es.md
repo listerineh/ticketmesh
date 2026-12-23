@@ -157,7 +157,7 @@ flowchart LR
     inv -.->|inventory.availability.changed · core NATS| nats
     nats -.->|inventory.availability.changed| notif
     ord ==>|relay del outbox| nats
-    nats ==>|orders.order.placed · orders.refund.requested| pay
+    nats ==>|orders.order.placed · expired<br/>orders.refund.requested| pay
     pay ==>|relay del outbox| nats
     nats ==>|payments.payment.* · catalog.event.cancelled| ord
     nats ==>|orders.order.paid · cancelled · expired · refunded| notif
@@ -310,7 +310,7 @@ sequenceDiagram
 
 ### El pago: una saga sobre eventos, con compensaciones
 
-Después de la orden nada es síncrono. Orders, payments e inventory son dueños de su propio estado y se ponen de acuerdo con eventos y una llamada gRPC. Una orden de un hold puede pedir la página del proveedor (`checkout`, C27): `payments` abre ahí una sesión, la orden muestra el enlace solo a su comprador y el webhook firmado del proveedor cierra el pago. Un token de prueba, en cambio, recibe respuesta al instante, solo donde `PAYMENTS_ALLOW_TOKENS` está activo (Compose y CI): `tok_ok` aprueba, `tok_declined` rechaza y `tok_flaky` falla dos veces y luego aprueba. Cada consumidor tiene inbox, outbox, reintentos con backoff y un subject de dead-letter. El [ADR 0007](docs/adr/0007-payment-saga-by-events.md) registra el diseño y lo que cuesta.
+Después de la orden nada es síncrono. Orders, payments e inventory son dueños de su propio estado y se ponen de acuerdo con eventos y una llamada gRPC. Una orden de un hold puede pedir la página del proveedor (`checkout`, C27): `payments` abre ahí una sesión, la orden muestra el enlace solo a su comprador y el webhook firmado del proveedor cierra el pago. Cuando la orden vence, `payments` cierra esa página; a un comprador que pagó justo antes se le reembolsa. Un token de prueba, en cambio, recibe respuesta al instante, solo donde `PAYMENTS_ALLOW_TOKENS` está activo (Compose y CI): `tok_ok` aprueba, `tok_declined` rechaza y `tok_flaky` falla dos veces y luego aprueba. Cada consumidor tiene inbox, outbox, reintentos con backoff y un subject de dead-letter. El [ADR 0007](docs/adr/0007-payment-saga-by-events.md) registra el diseño y lo que cuesta.
 
 ```mermaid
 sequenceDiagram

@@ -15,7 +15,7 @@ flowchart LR
     nats -.->|catalog.event.published| inv & promo & rep
     nats -.->|catalog.event.unpublished,<br/>catalog.event.cancelled| inv
     nats -.->|payments.payment.*,<br/>catalog.event.cancelled| ord
-    nats -.->|orders.order.placed,<br/>orders.refund.requested| pay
+    nats -.->|orders.order.placed, expired,<br/>orders.refund.requested| pay
     nats -.->|orders.order.paid, cancelled,<br/>expired, refunded;<br/>core: inventory.availability.changed| notif
     nats -.->|orders.order.paid, cancelled,<br/>expired| promo
     nats -.->|orders.order.paid, refunded,<br/>orders.refund.requested,<br/>payments.payment.failed,<br/>every dead letter| rep
