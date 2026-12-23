@@ -25,6 +25,7 @@ flowchart TB
         auth["<b>auth</b><br/><sub>[Container: Go]<br/>users, businesses, RS256 tokens,<br/>refresh tokens, JWKS</sub>"]
         keygen["<b>auth-keygen</b><br/><sub>[Container: Go, one-shot]<br/>first signing key</sub>"]
         pay["<b>payments</b><br/><sub>[Container: Python]<br/>charges, refunds;<br/>events only, no HTTP API</sub>"]
+        psp["<b>psp-sandbox</b><br/><sub>[Container: Go, local and CI only]<br/>stands in for the payment provider:<br/>its page, signed webhooks</sub>"]
         authdb[("<b>auth-db</b><br/><sub>[Postgres]</sub>")]
         invdb[("<b>inventory-db</b><br/><sub>[Postgres]</sub>")]
         orddb[("<b>orders-db</b><br/><sub>[Postgres]</sub>")]
@@ -52,6 +53,9 @@ flowchart TB
     inv -->|SQL| invdb
     ord -->|SQL| orddb
     pay -->|SQL| paydb
+    browser -.->|payment page, F7| psp
+    pay -.->|sessions, refunds: F7| psp
+    psp -.->|signed webhook, F7| gw
     promo -->|SQL| promodb
     rep -->|SQL| repdb
     cat & notif -->|MongoDB wire| mongo

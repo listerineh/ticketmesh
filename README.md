@@ -109,6 +109,9 @@ flowchart LR
     pay --- paydb
     psp[[simulated provider<br/><sub>by paymentToken</sub>]]
     pay -.- psp
+    pspbox[psp-sandbox<br/><sub>Go · :8090 · stand-in for the provider</sub>]
+    pay -.->|F7| pspbox
+    pspbox -.->|webhook, F7| gw
 
     subgraph notifierpod[notifier · shared network namespace]
         nsc[sidecar<br/><sub>Go · :4000</sub>]
@@ -530,6 +533,7 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
 | [`reporting`](reporting/) | Go | Postgres | What the platform sells, counted from the messages of catalog, orders and payments ([ADR 0015](docs/adr/0015-reporting-service.md)). Keeps its own log of them, without the buyer's id, counts each once whatever order they arrive in, and can count the whole log again (`reporting rebuild`). It only listens: no service waits for it. Admins read the revenue by day or business, and a business its event's sales per block. It also lists what went wrong in any service (payments refused, refunds not finished, dead letters), and an admin can send a dead letter again, once, with a reason the audit log keeps. | done |
 | [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Idempotent order placement (`Idempotency-Key`) over gRPC seat holds, service token, outbox → NATS. The payment saga: confirm, release, refund, expiry. Orders from the buyer's own hold (C5, phase 12). The buyer's orders, newest first, by an opaque keyset cursor (`GET /v1/orders`, C6). An order priced with a referral code: a quote, a frozen price, free orders paid with no payment (C18, phase 15, in progress). When an event is cancelled, every paid order of it refunded once, and the counts for admins (C23, phase 13). | done |
 | [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Charges and refunds from order events, idempotent by order and payment id. Simulated provider chosen by token, with transient failures. | done |
+| [`psp-sandbox`](psp-sandbox/) | Go (stdlib) | none | Local and CI only, never deployed: stands in for the payment provider ([ADR 0016](docs/adr/0016-one-provider-adapter-and-a-stand-in.md)). The Stripe calls `payments` will make, a payment page at `localhost:8090`, signed webhooks with retries. | built; `payments` uses it next |
 | [`notifier`](notifier/) | Node 22 · TypeScript · Fastify | MongoDB API | Order outcomes to the buyer over WebSocket (single-use ticket), history API, fan-out across replicas on core NATS. | done |
 | [`infra/terraform`](infra/terraform/) | Terraform | GCS state | GCP: network, Postgres VM, seven Cloud Run services with sidecars, Pub/Sub routing, Scheduler, Firestore, secrets. `terraform test` on mock providers. | written, not applied |
 
@@ -584,7 +588,7 @@ Terraform validations refuse a paid region, a disk over the free 30 GB and a fou
   - CI keeps a per-service layer cache: build plus start 80 s warm, against 169 s before.
 - **Supply chain:**
   - `govulncheck`, `npm audit` and `pip-audit` (on a hashed lock export) run in CI;
-  - Trivy scans every image (nine with reporting) and their Dockerfiles in CI and fails on any fixable HIGH or CRITICAL; a CycloneDX SBOM per image is kept as an artifact;
+  - Trivy scans every image (ten with psp-sandbox) and their Dockerfiles in CI and fails on any fixable HIGH or CRITICAL; a CycloneDX SBOM per image is kept as an artifact;
   - Dependabot proposes base-image, Compose and CI-action patches weekly, after a 14-day cooldown;
   - lockfiles are verified;
   - signing keys live in volumes or Secret Manager, never in the repo.
@@ -645,6 +649,7 @@ Then open the trace in **Jaeger** at <http://localhost:16686>. **Prometheus** is
 | `make test-reporting-it` | Reporting integration tests on a throwaway Postgres and NATS JetStream |
 | `make test-orders-it` | Orders tests (unit, integration, saga, gRPC wire) on a throwaway Postgres |
 | `make test-payments-it` | Payments tests (unit, contract, integration) on a throwaway Postgres |
+| `make test-psp-sandbox` | The payment provider's stand-in: unit tests with `-race` |
 | `make test-notifier-it` | Notifier tests (unit, contract, real WebSockets, MongoDB) on a throwaway MongoDB |
 | `make load` | k6 load test of the seat-hold path; results in `load/results/` |
 | `make load-orders` | k6 load test of the buyer's order list (`GET /v1/orders`, first page); results in `load/results/` |
@@ -670,6 +675,7 @@ promotions/   Go referral codes, visits, redemptions and results (C16–C19): NA
 reporting/    Go sales and problems for admins and businesses: a log of messages and the numbers counted from it
 orders/       Python orders service (FastAPI, uv): idempotent placement, payment saga, outbox
 payments/     Python payments service (uv): simulated provider, inbox, outbox
+psp-sandbox/  Go stand-in for the payment provider (Stripe's calls, page and webhooks), local and CI only
 notifier/     Node/TS notifications: JetStream consumer, WebSocket with single-use tickets
 load/         k6 load test of the hold path and its Compose override
 contracts/    versioned event schemas, and the HTTP contract TicketStudio reads
@@ -700,7 +706,7 @@ docs/         spec, architecture, plan, ADRs, verified facts
 | 14 | Discovery: by city and by distance, public event data cached at the edge | ✅ done (TicketStudio's F4, 2026-12-14): lists by city and the cities on sale, a pin on venues and events (C15), near a point (C14), edge cache headers with ETag on the public reads; p95 under 6 ms at 200 reads/s |
 | 15 | Referrals and discounts, fixed or percentage, free tickets included (new `promotions` service) | ✅ done (TicketStudio's F5, 2026-12-16): codes per event (C16), the link's visits (C17), the discount priced by `orders` with free orders (C18), results per code (C19); [ADR 0013](docs/adr/0013-promotions-service.md) |
 | 16 | Reporting: sales, occupancy, referrals, platform revenue (new `reporting` service) | ✅ done (TicketStudio's F6, 2026-12-23): a service that keeps the messages and counts them ([ADR 0015](docs/adr/0015-reporting-service.md)) answers sales, revenue and problems, with the retry of a dead letter; TicketStudio has their pages |
-| 17 | A real payment gateway (hosted checkout, signed webhooks, 3-D Secure) behind a provider port | 🗓 planned |
+| 17 | A real payment gateway (hosted checkout, signed webhooks, 3-D Secure) behind a provider port | 🚧 in progress with TicketStudio's F7: Stripe in test mode; the local stand-in for its server is built ([ADR 0016](docs/adr/0016-one-provider-adapter-and-a-stand-in.md)), `payments` and `orders` are next |
 | 18 | Data model and analytics: data contracts, a dimensional model, DuckDB / BigQuery, PII rules | 🗓 planned |
 | 19 | Tickets and transfer: a paid order issues tickets owned by an account; a buyer gives a ticket to another account | 🗓 planned |
 

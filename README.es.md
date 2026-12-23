@@ -109,6 +109,9 @@ flowchart LR
     pay --- paydb
     psp[[proveedor simulado<br/><sub>según paymentToken</sub>]]
     pay -.- psp
+    pspbox[psp-sandbox<br/><sub>Go · :8090 · doble local del proveedor</sub>]
+    pay -.->|F7| pspbox
+    pspbox -.->|webhook, F7| gw
 
     subgraph notifierpod[notifier · namespace de red compartido]
         nsc[sidecar<br/><sub>Go · :4000</sub>]
@@ -530,6 +533,7 @@ Las validaciones de Terraform rechazan una región de pago, un disco que pase lo
 | [`reporting`](reporting/) | Go | Postgres | Lo que vende la plataforma, contado a partir de los mensajes de catalog, orders y payments ([ADR 0015](docs/adr/0015-reporting-service.md)). Guarda su propio registro de esos mensajes, sin el id del comprador, cuenta cada uno una sola vez en el orden en que lleguen y puede volver a contar el registro entero (`reporting rebuild`). Solo escucha: ningún servicio lo espera. Los admins leen los ingresos por día o por negocio, y cada negocio las ventas de su evento por bloque. También lista lo que salió mal en cualquier servicio (pagos rechazados, reembolsos sin terminar, mensajes muertos), y un admin puede reenviar un mensaje muerto una vez, con un motivo que guarda el registro de auditoría. | listo |
 | [`orders`](orders/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Colocación idempotente de órdenes (`Idempotency-Key`) sobre holds por gRPC, token de servicio, outbox → NATS. La saga de pagos: confirmar, liberar, reembolsar, expirar. Órdenes desde el hold del propio comprador (C5, fase 12). Las órdenes del comprador, de la más nueva a la más vieja, con un cursor keyset opaco (`GET /v1/orders`, C6). Una orden con precio de código de referido: una cotización, un precio congelado, órdenes gratis pagadas sin pago (C18, fase 15, en curso). Cuando se cancela un evento, reembolsa una vez cada orden pagada y da los conteos a los admins (C23, fase 13). | listo |
 | [`payments`](payments/) | Python 3.12 · FastAPI · SQLAlchemy 2 | Postgres | Cobros y reembolsos a partir de eventos de órdenes, idempotentes por orden y por pago. Proveedor simulado elegido por token, con fallos transitorios. | listo |
+| [`psp-sandbox`](psp-sandbox/) | Go (stdlib) | ninguno | Solo en local y CI, nunca se despliega: hace de proveedor de pagos ([ADR 0016](docs/adr/0016-one-provider-adapter-and-a-stand-in.md)). Las llamadas de Stripe que hará `payments`, una página de pago en `localhost:8090` y webhooks firmados con reintentos. | construido; `payments` lo usará a continuación |
 | [`notifier`](notifier/) | Node 22 · TypeScript · Fastify | API de MongoDB | El resultado de cada orden al comprador por WebSocket (ticket de un solo uso), API de historial, reparto entre réplicas por NATS core. | listo |
 | [`infra/terraform`](infra/terraform/) | Terraform | state en GCS | GCP: red, VM con Postgres, siete servicios en Cloud Run con sidecars, ruteo de Pub/Sub, Scheduler, Firestore, secretos. `terraform test` con providers simulados. | escrito, sin aplicar |
 
@@ -584,7 +588,7 @@ Las validaciones de Terraform rechazan una región de pago, un disco que pase lo
   - CI guarda una caché de capas por servicio: construir y arrancar toma 80 s con caché, contra 169 s antes.
 - **Cadena de suministro:**
   - `govulncheck`, `npm audit` y `pip-audit` (sobre un export del lock con hashes) corren en CI;
-  - Trivy escanea todas las imágenes (nueve con reporting) y sus Dockerfiles en CI y falla ante cualquier HIGH o CRITICAL con arreglo; se guarda un SBOM CycloneDX por imagen como artefacto;
+  - Trivy escanea todas las imágenes (diez con psp-sandbox) y sus Dockerfiles en CI y falla ante cualquier HIGH o CRITICAL con arreglo; se guarda un SBOM CycloneDX por imagen como artefacto;
   - Dependabot propone cada semana parches de las imágenes base, de Compose y de las acciones de CI, tras 14 días de espera;
   - los lockfiles se verifican;
   - las llaves de firma viven en volúmenes o Secret Manager, nunca en el repo.
@@ -645,6 +649,7 @@ Después abre la traza en **Jaeger**, en <http://localhost:16686>. **Prometheus*
 | `make test-reporting-it` | Integración de reporting con un Postgres y un NATS JetStream desechables |
 | `make test-orders-it` | Tests de orders (unitarios, integración, saga, gRPC real) con un Postgres desechable |
 | `make test-payments-it` | Tests de payments (unitarios, contrato, integración) con un Postgres desechable |
+| `make test-psp-sandbox` | El doble local del proveedor de pagos: tests unitarios con `-race` |
 | `make test-notifier-it` | Tests del notifier (unitarios, contrato, WebSockets reales, MongoDB) con un MongoDB desechable |
 | `make load` | Prueba de carga con k6 sobre los holds; resultados en `load/results/` |
 | `make load-orders` | Prueba de carga con k6 de la lista de órdenes del comprador (`GET /v1/orders`, primera página); resultados en `load/results/` |
@@ -670,6 +675,7 @@ promotions/   códigos de referido, visitas, canjes y resultados en Go (C16–C1
 reporting/    ventas y problemas para admins y negocios en Go: un registro de mensajes y los números contados a partir de él
 orders/       servicio de órdenes en Python (FastAPI, uv): colocación idempotente, saga de pagos, outbox
 payments/     servicio de pagos en Python (uv): proveedor simulado, inbox, outbox
+psp-sandbox/  doble en Go del proveedor de pagos (llamadas, página y webhooks de Stripe), solo local y CI
 notifier/     notificaciones en Node/TS: consumidor de JetStream, WebSocket con tickets de un solo uso
 load/         prueba de carga k6 de los holds y su override de Compose
 contracts/    schemas de eventos versionados, y el contrato HTTP que lee TicketStudio
@@ -700,7 +706,7 @@ docs/         spec, arquitectura, plan, ADRs, hechos verificados
 | 14 | Descubrimiento: por ciudad y por distancia, datos públicos del evento cacheados en el borde | ✅ lista (F4 de TicketStudio, 2026-12-14): listas por ciudad y ciudades a la venta, un pin en locales y eventos (C15), cerca de un punto (C14), cabeceras de caché con ETag en las lecturas públicas; p95 bajo 6 ms a 200 lecturas/s |
 | 15 | Referidos y descuentos, fijos o porcentuales, incluidas entradas gratis (servicio nuevo `promotions`) | ✅ lista (F5 de TicketStudio, 2026-12-16): códigos por evento (C16), las visitas del enlace (C17), el descuento que pone `orders`, con órdenes gratis (C18), resultados por código (C19); [ADR 0013](docs/adr/0013-promotions-service.md) |
 | 16 | Reportería: ventas, ocupación, referidos, ingresos de la plataforma (servicio nuevo `reporting`) | ✅ lista (F6 de TicketStudio, 2026-12-23): un servicio que guarda los mensajes y los cuenta ([ADR 0015](docs/adr/0015-reporting-service.md)) responde ventas, ingresos y problemas, con el reintento de un mensaje muerto; TicketStudio tiene sus páginas |
-| 17 | Una pasarela de pagos real (checkout alojado, webhooks firmados, 3-D Secure) detrás de un puerto de proveedor | 🗓 planificada |
+| 17 | Una pasarela de pagos real (checkout alojado, webhooks firmados, 3-D Secure) detrás de un puerto de proveedor | 🚧 en curso con F7 de TicketStudio: Stripe en modo de prueba; el doble local de su servidor está construido ([ADR 0016](docs/adr/0016-one-provider-adapter-and-a-stand-in.md)), siguen `payments` y `orders` |
 | 18 | Modelo de datos y analítica: contratos de datos, modelo dimensional, DuckDB / BigQuery, reglas de datos personales | 🗓 planificada |
 | 19 | Entradas y transferencia: una orden pagada emite entradas de una cuenta; un comprador entrega una entrada a otra cuenta | 🗓 planificada |
 

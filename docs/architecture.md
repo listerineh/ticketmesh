@@ -30,7 +30,7 @@ C4Context
   Person(admin, "Admin", "Creates business accounts (phase 11); unpublishes and cancels events (phase 13)")
   System_Ext(studio, "TicketStudio", "SvelteKit storefront and studio; its server is the BFF that holds the session")
   System(tm, "ticketmesh", "Catalog, seat and zone inventory, orders, the payment saga, notifications")
-  System_Ext(psp, "Payment provider", "Simulated inside payments today, chosen by paymentToken; a real one in phase 17")
+  System_Ext(psp, "Payment provider", "Simulated inside payments today, chosen by paymentToken; Stripe in test mode in phase 17, with psp-sandbox standing in for it locally (ADR 0016)")
   Person(operator, "Operator", "Runs the stack, reads traces and metrics, plans Terraform")
 
   Rel(buyer, studio, "Uses", "HTTPS")
@@ -46,7 +46,7 @@ C4Context
 
 ### Level 2: containers (local, `docker-compose.yml`)
 
-Every container in `docker-compose.yml` appears once. Every service except the gateway, auth and payments sits behind its own **auth sidecar**:
+Every container in `docker-compose.yml` appears once. Dashed lines to `psp-sandbox` are planned: nothing calls it until phase 17's tasks a3 and a4. Every service except the gateway, auth, payments and psp-sandbox sits behind its own **auth sidecar**:
 - the service listens on `127.0.0.1` only, inside the sidecar's network namespace;
 - the sidecar is the only thing that can reach it, and the only thing that turns a credential into an identity (ADR 0004).
 
@@ -80,6 +80,7 @@ flowchart TB
         auth["<b>auth</b><br/><sub>[Container: Go]<br/>users, businesses, RS256 tokens,<br/>refresh tokens, JWKS</sub>"]
         keygen["<b>auth-keygen</b><br/><sub>[Container: Go, one-shot]<br/>first signing key</sub>"]
         pay["<b>payments</b><br/><sub>[Container: Python]<br/>charges, refunds;<br/>events only, no HTTP API</sub>"]
+        psp["<b>psp-sandbox</b><br/><sub>[Container: Go, local and CI only]<br/>stands in for the payment provider:<br/>its page, signed webhooks</sub>"]
         authdb[("<b>auth-db</b><br/><sub>[Postgres]</sub>")]
         invdb[("<b>inventory-db</b><br/><sub>[Postgres]</sub>")]
         orddb[("<b>orders-db</b><br/><sub>[Postgres]</sub>")]
@@ -107,6 +108,9 @@ flowchart TB
     inv -->|SQL| invdb
     ord -->|SQL| orddb
     pay -->|SQL| paydb
+    browser -.->|payment page, F7| psp
+    pay -.->|sessions, refunds: F7| psp
+    psp -.->|signed webhook, F7| gw
     promo -->|SQL| promodb
     rep -->|SQL| repdb
     cat & notif -->|MongoDB wire| mongo
@@ -149,6 +153,7 @@ flowchart LR
 | `auth`, `auth-keygen` | Cloud Run service `auth`; the signing key is a Secret Manager secret mounted as a file, so there is no keygen job |
 | `catalog` + `catalog-sidecar`, `inventory` + `inventory-sidecar`, `orders` + `orders-sidecar`, `notifier` + `notifier-sidecar` | one Cloud Run service each, with the sidecar as the ingress container and the app on loopback |
 | `payments` | Cloud Run service `payments`, with a sidecar there: Pub/Sub push and Scheduler ticks reach `/internal/*` through it |
+| `psp-sandbox` | never deployed: the real provider takes its place (ADR 0016) |
 | `auth-db`, `inventory-db`, `orders-db`, `payments-db` | one Postgres container on the free `e2-micro` VM, a database and role per service |
 | `mongo` | Firestore Enterprise with MongoDB compatibility, one database |
 | `nats` | Pub/Sub: one topic per stream plus `inventory`, one push subscription per consumer, a dead-letter topic; Cloud Scheduler ticks drain the outboxes |
@@ -295,6 +300,7 @@ sequenceDiagram
 | `reporting` | Go | Postgres (a log of the messages it reads, without the buyer's id; events, blocks, orders and failed payments counted from it) | What the platform sells and what went wrong (phase 16, [ADR 0015](adr/0015-reporting-service.md)). It only listens: `catalog.event.published`, `orders.order.paid` and `refunded`, `orders.refund.requested`, `payments.payment.failed`, from each stream's start. Each message is logged and counted once in one transaction, whatever the order they arrive in, and `reporting rebuild` counts the log again. Its reads (C26): `GET /v1/admin/reports/revenue`, by day or by business, for admins, and `GET /v1/business/events/{id}/sales`, per block, for the event's own business (404 for any other). Each is read in one snapshot, in Ecuador's days. It also reads the whole `DLQ` stream (`reporting-dead-letters`): `GET /v1/admin/reports/problems` lists the refunds not finished after 10 minutes and the dead letters, with the payments refused in the last 7 days; `POST /v1/admin/reports/problems/{id}/retry` sends a dead letter to its own subject again, once, with an audit row (`GET /v1/admin/audit/retries`, C24) |
 | `orders` | Python 3.12, FastAPI, SQLAlchemy 2, Alembic | Postgres | Orders with `Idempotency-Key`, holding seats over gRPC with a service token. Owns the order state machine of the payment saga (choreography, ADR 0007): confirm, release, refund request, expiry. From phase 13 (b5a) each order keeps a snapshot of its event (name, date, venue, city) in a JSONB column, read at placement from catalog's public `GET /v1/events/{id}` with a 1 s deadline, so an order still names an event that was unpublished later; a slow or failing catalog leaves the snapshot null and never blocks a sale. When an admin cancels an event, a worker refunds its paid orders and an admin can count them (C23, c4). |
 | `payments` | Python 3.12, FastAPI (health only locally) | Postgres | Charges on `orders.order.placed`, refunds on `orders.refund.requested`, for a lapsed hold or a cancelled event. Simulated provider chosen by the client's `paymentToken`. Idempotent per `order_id` and per payment |
+| `psp-sandbox` | Go (stdlib) | none (memory) | Local and CI only ([ADR 0016](adr/0016-one-provider-adapter-and-a-stand-in.md)). Stands in for the payment provider: the four Stripe calls `payments` will make (create, read and expire a Checkout Session, refund), a payment page in English and Spanish on `localhost:8090`, and signed webhooks sent again until taken |
 | `notifier` | Node 22 + TypeScript (Fastify) | MongoDB API | Consumes `orders.order.{paid,cancelled,expired,refunded}` and stores each notification once (its `_id` is the event id); a refund's says why, with the admin's reason when the event was cancelled (C25). Fans out on core NATS to every replica and pushes over WebSocket after a single-use ticket handshake (ADR 0008). Also sends inventory's availability changes to each event's public channel (C3) |
 
 ## The sidecar
@@ -465,7 +471,7 @@ The code is the same; configuration picks the platform. On GCP, nothing runs bet
   - Node: `pino`;
   - Python: `structlog`.
 - **Telemetry:** OpenTelemetry SDK in every service → OTel Collector → Jaeger (traces) and Prometheus (metrics) → Grafana.
-- **Images** ([ADR 0012](adr/0012-container-images-smaller-faster-hardened.md)): nine images for sixteen application containers (the auth image also runs auth-keygen and every sidecar); promotions joined in phase 15 and reporting in phase 16.
+- **Images** ([ADR 0012](adr/0012-container-images-smaller-faster-hardened.md)): ten images for seventeen application containers (the auth image also runs auth-keygen and every sidecar); promotions joined in phase 15, reporting in phase 16 and psp-sandbox, which is never deployed, in phase 17.
   - Go: `golang` build → `distroless/static-debian13:nonroot`. Node: `node:22.24.0` build and production dependencies → `distroless/nodejs22-debian13:nonroot`, the same Node version. Python: `uv` installs the locked venv in a deps stage, the compiled extensions are stripped, and the runtime (`python:3.12.16-slim`, `apt-get upgrade`d, pip and ensurepip removed) is flattened from `scratch`, the venv and the project as separate layers.
   - Every base is pinned by digest. Every application container runs read-only with a `/tmp` tmpfs, `cap_drop: ALL` and `no-new-privileges` (`x-hardened` in Compose).
   - `make up` ends with `scripts/check-images.sh`, which fails when a container still runs an older build of its image.
@@ -485,7 +491,7 @@ The code is the same; configuration picks the platform. On GCP, nothing runs bet
 ## Repository layout
 
 ```
-gateway/   identity/ (auth + sidecar)   catalog/   inventory/   orders/   payments/   notifier/
+gateway/   identity/ (auth + sidecar)   catalog/   inventory/   orders/   payments/   psp-sandbox/   notifier/
 contracts/ (event JSON Schemas, proto)   e2e/   load/   observability/   infra/terraform/   docs/
 docker-compose.yml   Makefile   commitlint.config.mjs   .github/workflows/
 ```

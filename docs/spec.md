@@ -44,7 +44,7 @@ A distributed ticketing backend for flash sales: many buyers compete for the sam
 
 ## Out of scope
 
-Real payment providers (the payments service simulates one, with injectable failures), a frontend, multi-region deployment, refunds a buyer asks for (an admin cancelling an event, with every paid order refunded, is phase 13), and a waiting room for flash sales (dropped in phase 8: the rate limit and breakers cover the overload cases measured).
+Taking real money (phase 17 adds Stripe in test mode only; until then the payments service simulates a provider, with injectable failures), a frontend, multi-region deployment, refunds a buyer asks for (an admin cancelling an event, with every paid order refunded, is phase 13), and a waiting room for flash sales (dropped in phase 8: the rate limit and breakers cover the overload cases measured).
 
 ## Conventions
 

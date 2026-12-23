@@ -6,7 +6,7 @@ C4Context
   Person(admin, "Admin", "Creates business accounts (phase 11); unpublishes and cancels events (phase 13)")
   System_Ext(studio, "TicketStudio", "SvelteKit storefront and studio; its server is the BFF that holds the session")
   System(tm, "ticketmesh", "Catalog, seat and zone inventory, orders, the payment saga, notifications")
-  System_Ext(psp, "Payment provider", "Simulated inside payments today, chosen by paymentToken; a real one in phase 17")
+  System_Ext(psp, "Payment provider", "Simulated inside payments today, chosen by paymentToken; Stripe in test mode in phase 17, with psp-sandbox standing in for it locally (ADR 0016)")
   Person(operator, "Operator", "Runs the stack, reads traces and metrics, plans Terraform")
 
   Rel(buyer, studio, "Uses", "HTTPS")
