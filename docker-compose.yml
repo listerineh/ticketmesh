@@ -216,11 +216,18 @@ services:
       # seconds, http.request.method, http.response.status_code), as every other service sends.
       OTEL_SEMCONV_STABILITY_OPT_IN: http
       OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
-      PAYMENTS_HOST: 127.0.0.1 # health endpoints only, inside the container
+      PAYMENTS_HOST: 127.0.0.1 # health and the provider's webhook, inside the container
       PAYMENTS_PORT: "8084"
       PAYMENTS_DATABASE_URL: "postgresql+asyncpg://payments:payments@payments-db:5432/payments"
       PAYMENTS_NATS_URL: "nats://nats:4222"
       PAYMENTS_DRAIN_DELAY_S: "1"
+      # The hosted payment page (C27): psp-sandbox stands in for Stripe (ADR 0016).
+      PAYMENTS_STRIPE_API_URL: "http://psp-sandbox:8090"
+      PAYMENTS_STRIPE_SECRET_KEY: sk_test_local_sandbox
+      PAYMENTS_STRIPE_WEBHOOK_SECRET: whsec_local_sandbox
+      # TicketStudio in development (5173) and in its e2e (4173).
+      PAYMENTS_RETURN_ORIGINS: "http://localhost:5173,http://localhost:4173"
+      PAYMENTS_ALLOW_TOKENS: "true" # tok_ok and the others: for the e2e and load tests only
     depends_on:
       payments-db: { condition: service_healthy }
       nats: { condition: service_healthy }

@@ -2,7 +2,8 @@
 
 import pytest
 
-from payments.provider import FLAKY_SUCCEEDS_ON_ATTEMPT, Decision, ProviderUnavailableError, SimulatedProvider
+from payments.providers import Decision, ProviderUnavailableError
+from payments.providers.tokens import FLAKY_SUCCEEDS_ON_ATTEMPT, SimulatedProvider
 
 
 async def charge(p: SimulatedProvider, token: str | None, key: str = "order-1", attempt: int = 1) -> Decision:

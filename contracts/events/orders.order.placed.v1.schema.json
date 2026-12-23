@@ -115,6 +115,26 @@
           "type": "string",
           "pattern": "^tok_[a-z0-9_]{1,32}$",
           "description": "Optional, added backward-compatibly. A payment-provider token created client-side (the card never reaches our backend). Test tokens: tok_ok approves, tok_declined declines, tok_flaky fails transiently before approving."
+        },
+        "checkout": {
+          "type": "object",
+          "description": "Optional, added backward-compatibly (phase 17, C27): the buyer pays on the provider's page. Never together with paymentToken.",
+          "additionalProperties": false,
+          "required": ["returnUrl", "locale"],
+          "properties": {
+            "returnUrl": {
+              "type": "string",
+              "maxLength": 300,
+              "pattern": "^https?:\\/\\/[A-Za-z0-9.-]+(:[0-9]{1,5})?\\/[^\\s{}?#]*\\{orderId\\}[^\\s{}?#]*$",
+              "description": "Where the provider sends the buyer back, with {orderId} where the id goes. payments checks its origin against its own list; one outside it is dead-lettered."
+            },
+            "locale": { "enum": ["en", "es"] }
+          }
+        },
+        "eventName": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional, added backward-compatibly (phase 17, C27): what the provider's page says is being bought."
         }
       }
     }

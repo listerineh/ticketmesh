@@ -9,7 +9,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from payments.models import Payment
 
@@ -19,13 +19,23 @@ REFUND_REQUESTED_SUBJECT = "orders.refund.requested"
 SUCCEEDED_SUBJECT = "payments.payment.succeeded"
 FAILED_SUBJECT = "payments.payment.failed"
 REFUNDED_SUBJECT = "payments.payment.refunded"
+ACTION_REQUIRED_SUBJECT = "payments.payment.action_required"
 
 Currency = Annotated[str, Field(pattern=r"^[A-Z]{3}$")]
+# A web address with the order's id in its path, and no query or fragment.
+RETURN_URL = r"^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[^\s{}?#]*\{orderId\}[^\s{}?#]*$"
 Cents = Annotated[int, Field(ge=0, strict=True)]
 
 
 class _In(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True, populate_by_name=True)
+
+
+class Checkout(_In):
+    """The buyer pays on the provider's page and comes back to return_url (C27)."""
+
+    return_url: str = Field(alias="returnUrl", max_length=300, pattern=RETURN_URL)
+    locale: Literal["en", "es"]
 
 
 class OrderPlacedData(_In):
@@ -34,6 +44,9 @@ class OrderPlacedData(_In):
     total_cents: Cents = Field(alias="totalCents")
     currency: Currency
     payment_token: str | None = Field(default=None, alias="paymentToken")
+    hold_expires_at: AwareDatetime = Field(alias="holdExpiresAt")
+    checkout: Checkout | None = None
+    event_name: str | None = Field(default=None, alias="eventName", min_length=1)
 
 
 class RefundRequestedData(_In):
@@ -96,3 +109,13 @@ def payment_failed(payment: Payment, now: datetime) -> dict[str, Any]:
 
 def payment_refunded(payment: Payment, now: datetime) -> dict[str, Any]:
     return _envelope(REFUNDED_SUBJECT, payment, now, _money(payment))
+
+
+def payment_action_required(payment: Payment, url: str, expires_at: datetime, now: datetime) -> dict[str, Any]:
+    """For orders alone: whoever holds the link can pay."""
+    return _envelope(
+        ACTION_REQUIRED_SUBJECT,
+        payment,
+        now,
+        {"paymentId": str(payment.id), "orderId": str(payment.order_id), "url": url, "expiresAt": _iso(expires_at)},
+    )

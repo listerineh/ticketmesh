@@ -16,6 +16,7 @@ class Base(DeclarativeBase):
 
 
 class PaymentStatus(StrEnum):
+    PENDING = "pending"  # the buyer is, or will be, on the provider's page
     SUCCEEDED = "succeeded"
     FAILED = "failed"  # terminal: declined or no usable token
     REFUNDED = "refunded"  # was succeeded; money returned
@@ -32,7 +33,10 @@ class Payment(Base):
     currency: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(Text)
     failure_reason: Mapped[str | None] = mapped_column(Text)
+    # The charge to refund: the token charge's id, or the payment behind a paid session.
     provider_ref: Mapped[str | None] = mapped_column(Text)
+    # The provider's checkout session (C27); null for a payment by test token.
+    session_ref: Mapped[str | None] = mapped_column(Text, unique=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

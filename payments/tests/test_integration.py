@@ -8,6 +8,7 @@ import json
 import os
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +21,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from payments import db
 from payments.models import InboxMessage, OutboxMessage, Payment, PaymentStatus
 from payments.outbox import Relay
-from payments.processor import Outcome, Processor, payment_id_for
-from payments.provider import SimulatedProvider
+from payments.processor import Outcome, PaidSession, Processor, WebhookMismatchError, payment_id_for
+from payments.providers import ProviderUnavailableError, Session, SessionRequest
+from payments.providers.tokens import SimulatedProvider
 
 URL = os.environ.get("PAYMENTS_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not URL, reason="PAYMENTS_TEST_DATABASE_URL not set")
@@ -47,7 +49,7 @@ async def sessions() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
     await engine.dispose()
 
 
-def placed(order_id: uuid.UUID, token: str | None = "tok_ok", msg_id: uuid.UUID | None = None) -> bytes:
+def placed(order_id: uuid.UUID, token: str | None = "tok_ok", msg_id: uuid.UUID | None = None, **more: Any) -> bytes:
     data: dict[str, Any] = {
         "orderId": str(order_id),
         "buyerId": "buyer-1",
@@ -60,6 +62,7 @@ def placed(order_id: uuid.UUID, token: str | None = "tok_ok", msg_id: uuid.UUID 
     }
     if token:
         data["paymentToken"] = token
+    data.update(more)
     return json.dumps(
         {
             "specversion": "1.0",
@@ -216,3 +219,183 @@ async def test_relay_publishes_payment_events(sessions: async_sessionmaker[Async
     assert await Relay(sessions, pub).run_once() == 3
     assert await Relay(sessions, pub).run_once() == 0
     assert sorted(pub.sent) == sorted(str(m.id) for m in await outbox(sessions))
+
+
+# --- The provider's own page (C27, C28) ---
+
+BEFORE_THE_HOLD_ENDS = datetime(2027, 1, 1, 12, 1, tzinfo=UTC)
+CHECKOUT = {"returnUrl": "http://localhost:5173/es/orders/{orderId}", "locale": "es"}
+
+
+class FakeHosted:
+    """One session per payment id, as the idempotency key makes it at the provider."""
+
+    def __init__(self) -> None:
+        self.requests: list[SessionRequest] = []
+        self.refunds: list[str] = []
+        self.down = False
+
+    async def open_session(self, request: SessionRequest) -> Session:
+        self.requests.append(request)
+        await asyncio.sleep(0)
+        if self.down:
+            raise ProviderUnavailableError("timeout")
+        return Session(ref=f"cs_{request.payment_id}", url=f"http://psp.test/pay/{request.payment_id}")
+
+    async def refund(self, *, idempotency_key: str, charge_ref: str, amount_cents: int) -> str:
+        self.refunds.append(charge_ref)
+        return "re_1"
+
+
+def hosted_processor(
+    sessions: async_sessionmaker[AsyncSession], provider: FakeHosted, now: datetime = BEFORE_THE_HOLD_ENDS
+) -> Processor:
+    return Processor(sessions, None, hosted=provider, return_origins=["http://localhost:5173"], clock=lambda: now)
+
+
+def paid_session(order_id: uuid.UUID, event_id: str = "evt_1", **change: Any) -> PaidSession:
+    payment_id = payment_id_for(order_id)
+    fields = {
+        "event_id": event_id,
+        "event_type": "checkout.session.completed",
+        "session_ref": f"cs_{payment_id}",
+        "payment_id": str(payment_id),
+        "payment_ref": "pi_1",
+        "amount_cents": 5000,
+        "currency": "USD",
+    }
+    return PaidSession(**{**fields, **change})
+
+
+async def test_checkout_opens_one_session_and_waits(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider, order = FakeHosted(), uuid.uuid4()
+    p = hosted_processor(sessions, provider)
+    msg = placed(order, None, checkout=CHECKOUT, eventName="Noche de jazz")
+    first = await p.process(PLACED, msg)
+    assert first.outcome == Outcome.ACK and not first.duplicate
+    assert (await p.process(PLACED, msg)).duplicate
+    assert (await p.process(PLACED, placed(order, None, checkout=CHECKOUT))).duplicate, "another message, same order"
+
+    [sent] = provider.requests
+    assert sent.description == "Noche de jazz" and sent.locale == "es" and sent.amount_cents == 5000
+    assert sent.cancel_url == f"http://localhost:5173/es/orders/{order}"
+    assert sent.success_url == sent.cancel_url + "?payment=done"
+    assert sent.expires_at == datetime(2027, 1, 1, 12, 41, tzinfo=UTC)
+
+    pay = await stored(sessions, order)
+    assert pay.status == PaymentStatus.PENDING and pay.session_ref == f"cs_{pay.id}" and pay.provider_ref is None
+    [ev] = await outbox(sessions)
+    assert ev.subject == "payments.payment.action_required"
+    assert ev.payload["data"]["url"] == f"http://psp.test/pay/{pay.id}"
+    assert ev.payload["data"]["expiresAt"] == "2027-01-01T12:10:00Z"
+
+
+async def test_twenty_deliveries_of_a_checkout_ask_for_one_link(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider, order = FakeHosted(), uuid.uuid4()
+    p = hosted_processor(sessions, provider)
+    msg = placed(order, None, checkout=CHECKOUT)
+    results = await asyncio.gather(*(p.process(PLACED, msg) for _ in range(20)))
+    assert {r.outcome for r in results} == {Outcome.ACK} and sum(not r.duplicate for r in results) == 1
+    assert len({r.payment_id for r in provider.requests}) == 1
+    assert await count(sessions, Payment) == 1 and await count(sessions, OutboxMessage) == 1
+
+
+async def test_a_provider_that_is_down_leaves_a_pending_payment_to_retry(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    provider, order = FakeHosted(), uuid.uuid4()
+    p, msg = hosted_processor(sessions, provider), placed(order, None, checkout=CHECKOUT)
+    provider.down = True
+    assert (await p.process(PLACED, msg)).outcome == Outcome.RETRY
+    assert (await stored(sessions, order)).status == PaymentStatus.PENDING
+    assert await count(sessions, InboxMessage) == 0
+    provider.down = False
+    again = await p.process(PLACED, msg, attempt=2)
+    assert again.outcome == Outcome.ACK and not again.duplicate
+    assert provider.requests[0] == provider.requests[1], "a retry must send the same request"
+
+
+async def test_what_never_reaches_the_provider(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider = FakeHosted()
+    p = hosted_processor(sessions, provider)
+    elsewhere = {**CHECKOUT, "returnUrl": "https://evil.example/{orderId}"}
+    assert (await p.process(PLACED, placed(uuid.uuid4(), None, checkout=elsewhere))).outcome == Outcome.POISON
+    small = placed(uuid.uuid4(), None, checkout=CHECKOUT, totalCents=49)
+    assert (await p.process(PLACED, small)).outcome == Outcome.POISON
+    unset = Processor(sessions, SimulatedProvider())
+    assert (await unset.process(PLACED, placed(uuid.uuid4(), None, checkout=CHECKOUT))).outcome == Outcome.POISON
+
+    late = hosted_processor(sessions, provider, now=datetime(2027, 1, 1, 12, 10, tzinfo=UTC))
+    assert (await late.process(PLACED, placed(uuid.uuid4(), None, checkout=CHECKOUT))).outcome == Outcome.ACK
+    assert provider.requests == [] and await count(sessions, Payment) == 0
+
+
+async def test_tokens_are_refused_when_they_are_off(sessions: async_sessionmaker[AsyncSession]) -> None:
+    order = uuid.uuid4()
+    assert (await hosted_processor(sessions, FakeHosted()).process(PLACED, placed(order))).outcome == Outcome.ACK
+    pay = await stored(sessions, order)
+    assert pay.status == PaymentStatus.FAILED and pay.failure_reason == "invalid_token" and pay.provider_ref is None
+
+
+async def test_twenty_webhooks_make_one_payment(sessions: async_sessionmaker[AsyncSession]) -> None:
+    order = uuid.uuid4()
+    p = hosted_processor(sessions, FakeHosted())
+    await p.process(PLACED, placed(order, None, checkout=CHECKOUT))
+    # The same event ten times, and ten other events about the same session.
+    ids = ["evt_1"] * 10 + [f"evt_other_{i}" for i in range(10)]
+    done = await asyncio.gather(*(p.settle(paid_session(order, i)) for i in ids))
+    assert done.count(True) == 1
+    pay = await stored(sessions, order)
+    assert pay.status == PaymentStatus.SUCCEEDED and pay.provider_ref == "pi_1"
+    assert [m.subject for m in await outbox(sessions)] == [
+        "payments.payment.action_required",
+        "payments.payment.succeeded",
+    ]
+
+
+async def test_a_webhook_before_the_session_is_saved(sessions: async_sessionmaker[AsyncSession]) -> None:
+    """The buyer pays between the provider's answer and our second write."""
+    order = uuid.uuid4()
+
+    class Fast(FakeHosted):
+        async def open_session(self, request: SessionRequest) -> Session:
+            session = await super().open_session(request)
+            assert await p.settle(paid_session(order))
+            return session
+
+    p = hosted_processor(sessions, Fast())
+    res = await p.process(PLACED, placed(order, None, checkout=CHECKOUT))
+    assert res.outcome == Outcome.ACK and res.duplicate
+    assert (await stored(sessions, order)).status == PaymentStatus.SUCCEEDED
+    assert [m.subject for m in await outbox(sessions)] == ["payments.payment.succeeded"], "no link to a paid page"
+
+
+async def test_a_webhook_that_does_not_fit_changes_nothing(sessions: async_sessionmaker[AsyncSession]) -> None:
+    order = uuid.uuid4()
+    p = hosted_processor(sessions, FakeHosted())
+    await p.process(PLACED, placed(order, None, checkout=CHECKOUT))
+    for wrong in (
+        paid_session(uuid.uuid4()),
+        paid_session(order, payment_id=""),
+        paid_session(order, session_ref="cs_other"),
+        paid_session(order, amount_cents=1),
+        paid_session(order, currency="EUR"),
+    ):
+        with pytest.raises(WebhookMismatchError):
+            await p.settle(wrong)
+    assert (await stored(sessions, order)).status == PaymentStatus.PENDING
+    assert await count(sessions, InboxMessage) == 1, "a refused webhook must be read again when it comes back"
+    assert await p.settle(paid_session(order)), "the same event id, now right"
+
+
+async def test_a_hosted_payment_is_refunded_where_it_was_paid(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider, order = FakeHosted(), uuid.uuid4()
+    p = hosted_processor(sessions, provider)
+    await p.process(PLACED, placed(order, None, checkout=CHECKOUT))
+    assert (await p.process(REFUND, refund(order))).outcome == Outcome.POISON, "nothing was paid yet"
+    await p.settle(paid_session(order))
+    msg = refund(order)
+    assert (await p.process(REFUND, msg)).outcome == Outcome.ACK
+    assert (await p.process(REFUND, msg)).duplicate
+    assert provider.refunds == ["pi_1"]
+    assert (await stored(sessions, order)).status == PaymentStatus.REFUNDED

@@ -24,12 +24,13 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from payments import db, pubsub
+from payments import db, pubsub, webhooks
 from payments.config import Settings, settings
 from payments.consumer import Runner
 from payments.outbox import JetStreamPublisher, Relay, ensure_stream
-from payments.processor import Processor
-from payments.provider import SimulatedProvider
+from payments.processor import PaidSession, Processor
+from payments.providers.stripe import StripeProvider
+from payments.providers.tokens import SimulatedProvider
 from payments.telemetry import setup_logging, setup_tracing
 
 log = structlog.get_logger("payments")
@@ -64,12 +65,22 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         st.engine = db.engine(cfg.database_url)
         sessions = db.sessions(st.engine)
-        st.processor = Processor(sessions, SimulatedProvider())
+        st.http = httpx.AsyncClient()
+        hosted = None
+        if cfg.stripe_secret_key is not None:
+            hosted = StripeProvider(
+                st.http, api_url=cfg.stripe_api_url, secret_key=cfg.stripe_secret_key.get_secret_value()
+            )
+        st.processor = Processor(
+            sessions,
+            SimulatedProvider() if cfg.allow_tokens else None,
+            hosted=hosted,
+            return_origins=cfg.allowed_return_origins,
+        )
         if cfg.bus == "pubsub":
             # Scale to zero: no connection, no loops. Pub/Sub pushes, the
             # scheduler ticks, and the relay drains inline (pubsub.py).
             assert cfg.pubsub_project
-            st.http = httpx.AsyncClient()
             publisher = pubsub.PubSubPublisher(st.http, cfg.pubsub_project, emulator_host=cfg.pubsub_emulator_host)
             st.relay = Relay(sessions, publisher)
         else:
@@ -80,7 +91,7 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
             st.tasks.append(asyncio.create_task(st.relay.run(), name="outbox-relay"))
             st.runner = Runner(js, st.processor)
             st.tasks.append(asyncio.create_task(st.runner.run(), name="consumer"))
-        log.info("started", bus=cfg.bus)
+        log.info("started", bus=cfg.bus, hosted=hosted is not None, tokens=cfg.allow_tokens)
         try:
             yield
         finally:
@@ -98,15 +109,30 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
 
     app = FastAPI(title="ticketmesh payments", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
+    async def drain_outbox() -> int:
+        assert st.relay is not None
+        return await pubsub.drain(st.relay.run_once)
+
+    if cfg.stripe_webhook_secret is not None:
+
+        async def settle(paid: PaidSession) -> bool:
+            assert st.processor is not None
+            return await st.processor.settle(paid)
+
+        app.include_router(
+            webhooks.router(
+                settle,
+                secret=cfg.stripe_webhook_secret.get_secret_value(),
+                # NATS has a relay running; scaled to zero, nothing else would publish it.
+                after=drain_outbox if cfg.bus == "pubsub" else None,
+            )
+        )
+
     if cfg.bus == "pubsub":
 
         async def process(subject: str, data: bytes, *, attempt: int = 1) -> Any:
             assert st.processor is not None
             return await st.processor.process(subject, data, attempt=attempt)
-
-        async def drain_outbox() -> int:
-            assert st.relay is not None
-            return await pubsub.drain(st.relay.run_once)
 
         async def tick() -> dict[str, int]:
             return {"published": await drain_outbox()}

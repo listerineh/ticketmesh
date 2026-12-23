@@ -1,7 +1,7 @@
 [project]
 name = "ticketmesh-payments"
 version = "0.1.0"
-description = "ticketmesh payments service: idempotent charges and refunds with a simulated provider"
+description = "ticketmesh payments service: idempotent charges and refunds through a provider port"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi",

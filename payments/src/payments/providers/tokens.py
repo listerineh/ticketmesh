@@ -1,7 +1,6 @@
-"""Simulated payment provider.
+"""Simulated charges by token, for ticketmesh's own e2e and load tests.
 
-Stands in for a real PSP (Stripe, Adyen...). The outcome comes from the
-client-side token, like a PSP's test tokens:
+The outcome comes from the token the client sends, like a PSP's test tokens:
 
   tok_ok        approved
   tok_declined  declined (terminal)
@@ -14,26 +13,10 @@ and moves money once.
 """
 
 import uuid
-from dataclasses import dataclass
-from enum import StrEnum
+
+from payments.providers import Charge, Decision, ProviderUnavailableError
 
 FLAKY_SUCCEEDS_ON_ATTEMPT = 3
-
-
-class Decision(StrEnum):
-    APPROVED = "approved"
-    DECLINED = "declined"
-    INVALID_TOKEN = "invalid_token"  # noqa: S105 - an outcome name, not a secret
-
-
-class ProviderUnavailableError(Exception):
-    """Transient: the same request may succeed later."""
-
-
-@dataclass(frozen=True)
-class Charge:
-    decision: Decision
-    ref: str  # the provider's charge id
 
 
 class SimulatedProvider:

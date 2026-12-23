@@ -1,0 +1,15 @@
+{
+  "specversion": "1.0",
+  "source": "/payments",
+  "subject": "9b2e4c6a-1d3f-4a5b-8c7d-0e1f2a3b4c5d",
+  "datacontenttype": "application/json",
+  "id": "7c2f4f0e-52d1-4f0b-9d55-0f6a3a1f7c27",
+  "type": "ticketmesh.payments.payment.action_required.v1",
+  "time": "2027-01-10T15:04:07Z",
+  "data": {
+    "paymentId": "6e3b2a1c-9d8f-5a4b-8c7d-1e2f3a4b5c6d",
+    "orderId": "9b2e4c6a-1d3f-4a5b-8c7d-0e1f2a3b4c5d",
+    "url": "http://localhost:8090/pay/cs_test_example",
+    "expiresAt": "2027-01-01T12:10:00Z"
+  }
+}

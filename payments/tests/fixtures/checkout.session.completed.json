@@ -1,0 +1,26 @@
+{
+  "id": "evt_8d03b593c4f9103d38d5130d35916abb",
+  "object": "event",
+  "api_version": "2026-12-16.endive",
+  "created": 1798010540,
+  "data": {
+    "object": {
+      "id": "cs_test_b393680fd0437fccb3e1a1d037d8f850",
+      "object": "checkout.session",
+      "amount_total": 3500,
+      "currency": "usd",
+      "client_reference_id": "7abc119d-64ac-4bae-8c68-0789b2c00ff6",
+      "created": 1798010540,
+      "expires_at": 1798013000,
+      "livemode": false,
+      "metadata": {},
+      "mode": "payment",
+      "payment_intent": "pi_53e7372582780e10a2224dc8d27a9189",
+      "payment_status": "paid",
+      "status": "complete",
+      "url": null
+    }
+  },
+  "livemode": false,
+  "type": "checkout.session.completed"
+}

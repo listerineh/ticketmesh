@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from payments.events import (
     OrderPlaced,
     RefundRequested,
+    payment_action_required,
     payment_failed,
     payment_refunded,
     payment_succeeded,
@@ -47,7 +48,7 @@ def payment(status: str = PaymentStatus.SUCCEEDED, reason: str | None = None) ->
     )
 
 
-@pytest.mark.parametrize("name", ["orders.order.placed", "orders.refund.requested"])
+@pytest.mark.parametrize("name", ["orders.order.placed", "orders.refund.requested", "payments.payment.action_required"])
 def test_shared_examples_are_valid(name: str) -> None:
     assert list(validator(name).iter_errors(example(name))) == []
 
@@ -112,3 +113,45 @@ def test_events_we_emit_validate(name: str, build: Any, p: Payment) -> None:
     env = build(p, datetime(2027, 1, 1, 12, 0, tzinfo=UTC))
     assert [e.message for e in validator(name).iter_errors(env)] == []
     assert env["subject"] == str(p.order_id) and env["time"] == "2027-01-01T12:00:00Z"
+
+
+RETURN = "http://localhost:5173/es/orders/{orderId}"
+
+
+@pytest.mark.parametrize(
+    ("checkout", "good"),
+    [
+        ({"returnUrl": RETURN, "locale": "es"}, True),
+        ({"returnUrl": "https://tickets.example/orders/{orderId}", "locale": "en"}, True),
+        ({"returnUrl": "http://localhost:5173/es/orders/1", "locale": "es"}, False),
+        ({"returnUrl": "http://user@localhost:5173/{orderId}", "locale": "es"}, False),
+        ({"returnUrl": "javascript:alert({orderId})", "locale": "es"}, False),
+        ({"returnUrl": RETURN + "?next=x", "locale": "es"}, False),
+        ({"returnUrl": RETURN + "{CHECKOUT_SESSION_ID}", "locale": "es"}, False),
+        ({"returnUrl": RETURN, "locale": "fr"}, False),
+    ],
+)
+def test_checkout_is_read_as_the_schema_says(checkout: dict[str, str], good: bool) -> None:
+    ev = example("orders.order.placed")
+    del ev["data"]["paymentToken"]
+    ev["data"].update(checkout=checkout, eventName="Noche de jazz")
+    assert (list(validator("orders.order.placed").iter_errors(ev)) == []) is good
+    if good:
+        data = OrderPlaced.model_validate_json(json.dumps(ev)).data
+        assert data.checkout is not None and data.checkout.return_url == checkout["returnUrl"]
+    else:
+        with pytest.raises(ValidationError):
+            OrderPlaced.model_validate(ev)
+
+
+def test_action_required_validates_and_carries_only_the_link() -> None:
+    now = datetime(2027, 1, 1, 12, 0, tzinfo=UTC)
+    p = payment(PaymentStatus.PENDING)
+    env = payment_action_required(p, "https://pay.example/cs_1", datetime(2027, 1, 1, 12, 10, tzinfo=UTC), now)
+    assert [e.message for e in validator("payments.payment.action_required").iter_errors(env)] == []
+    assert env["data"] == {
+        "paymentId": str(p.id),
+        "orderId": str(p.order_id),
+        "url": "https://pay.example/cs_1",
+        "expiresAt": "2027-01-01T12:10:00Z",
+    }
