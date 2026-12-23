@@ -68,6 +68,7 @@ class SessionStatus(StrEnum):
     OPEN = "open"  # it can still be paid
     EXPIRED = "expired"  # closed unpaid: it can never be paid
     PAID = "paid"
+    UNKNOWN = "unknown"  # the provider has no such session, so nobody can pay it either
 
 
 @dataclass(frozen=True)
@@ -94,6 +95,6 @@ class HostedProvider(Refunds, Protocol):
     async def read_session(self, ref: str) -> SessionView: ...
 
     async def close_session(self, ref: str) -> SessionView:
-        """No one can pay it from here on: EXPIRED, or PAID when the buyer got
-        there first. Never OPEN: that raises. Closing it again answers the same."""
+        """No one can pay it from here on: EXPIRED or UNKNOWN, or PAID when the
+        buyer got there first. Never OPEN: that raises. Closing it again answers the same."""
         ...

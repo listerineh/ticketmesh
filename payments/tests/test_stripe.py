@@ -169,6 +169,15 @@ async def test_an_error_about_a_session_does_not_name_it(status: int) -> None:
         assert "cs_1" not in str(e.value)
 
 
+async def test_a_session_the_provider_does_not_know() -> None:
+    missing = {"error": {"type": "invalid_request_error", "code": "resource_missing", "param": "checkout.session"}}
+    assert (await provider(404, missing).read_session("cs_1")).status == SessionStatus.UNKNOWN
+    assert (await provider(404, missing).close_session("cs_1")).status == SessionStatus.UNKNOWN
+    # Any other 404 may be a wrong address: it says nothing about the session.
+    with pytest.raises(ProviderRefusedError):
+        await provider(404, {"error": {"type": "invalid_request_error"}}).read_session("cs_1")
+
+
 async def test_a_session_we_cannot_read_is_asked_for_again() -> None:
     with pytest.raises(ProviderUnavailableError):
         await provider(200, {"id": "cs_1"}).read_session("cs_1")

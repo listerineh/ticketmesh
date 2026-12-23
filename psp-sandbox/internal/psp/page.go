@@ -159,6 +159,10 @@ func (sb *Sandbox) showPage(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// approveSilently pays like approve and sends no webhook, as if every try had
+// been lost. No button shows it: only a test can send it.
+const approveSilently = "approve_silently"
+
 func (sb *Sandbox) act(w http.ResponseWriter, r *http.Request) {
 	s, found, open := sb.open(r.PathValue("id"))
 	if !found {
@@ -167,7 +171,7 @@ func (sb *Sandbox) act(w http.ResponseWriter, r *http.Request) {
 	}
 	action := r.PostFormValue("action")
 	switch {
-	case action != "approve" && action != "refuse" && action != "bank":
+	case action != "approve" && action != "refuse" && action != "bank" && action != approveSilently:
 		http.Error(w, "Unknown action.", http.StatusBadRequest)
 	case !open:
 		sb.render(w, http.StatusGone, s, viewClosed)
@@ -175,15 +179,15 @@ func (sb *Sandbox) act(w http.ResponseWriter, r *http.Request) {
 		sb.render(w, http.StatusOK, s, viewRefused)
 	case action == "bank":
 		sb.render(w, http.StatusOK, s, viewBank)
-	case !sb.pay(s.ID):
+	case !sb.pay(s.ID, action != approveSilently):
 		sb.render(w, http.StatusGone, s, viewClosed) // another tab paid it first
 	default:
 		http.Redirect(w, r, s.SuccessURL, http.StatusSeeOther)
 	}
 }
 
-// pay completes an open session once and tells the webhook; false when it is closed.
-func (sb *Sandbox) pay(id string) bool {
+// pay completes an open session once and, with tell, sends the webhook; false when it is closed.
+func (sb *Sandbox) pay(id string, tell bool) bool {
 	sb.store.mu.Lock()
 	defer sb.store.mu.Unlock()
 	now := sb.now()
@@ -194,6 +198,8 @@ func (sb *Sandbox) pay(id string) bool {
 	s.Status = statusComplete
 	s.PaymentIntent = newID("pi_")
 	sb.store.byIntent[s.PaymentIntent] = s
-	sb.hooks.send("checkout.session.completed", sb.view(s), now)
+	if tell {
+		sb.hooks.send("checkout.session.completed", sb.view(s), now)
+	}
 	return true
 }

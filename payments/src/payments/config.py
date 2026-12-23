@@ -34,6 +34,11 @@ class Settings(BaseSettings):
     # tok_ok, tok_declined...: for ticketmesh's own tests, never for a deployment.
     allow_tokens: bool = False
 
+    # Payments whose webhook may be lost (checker.py): how long one waits before we ask the
+    # provider, and how often we ask. On GCP the scheduler's tick asks instead of a loop.
+    check_after_s: float = Field(default=60, gt=0)
+    check_interval_s: float = Field(default=30, gt=0)
+
     relay_interval_s: float = Field(default=0.25, gt=0)
     drain_delay_s: float = Field(default=0, ge=0)
     log_level: str = "info"

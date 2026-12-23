@@ -87,7 +87,10 @@ class StripeProvider:
         return Session(ref=ref, url=url)
 
     async def read_session(self, ref: str) -> SessionView:
-        return _view(await self._call("GET", f"{SESSIONS}/{quote(ref, safe='')}", name="read session"))
+        try:
+            return _view(await self._call("GET", f"{SESSIONS}/{quote(ref, safe='')}", name="read session"))
+        except NoSuchObjectError:
+            return SessionView(SessionStatus.UNKNOWN)
 
     async def close_session(self, ref: str) -> SessionView:
         # No idempotency key: closing twice is harmless, and with a key the
@@ -150,6 +153,8 @@ class StripeProvider:
             error = raw if isinstance(raw, dict) else {}
             if error.get("code") == "charge_already_refunded":
                 raise AlreadyRefundedError(name)
+            if resp.status_code == 404 and error.get("code") == "resource_missing":
+                raise NoSuchObjectError(f"{name}: no such object")
             # Its message is left out: it can repeat what we sent, and part of the key.
             detail = " ".join(str(error[k]) for k in ("type", "code", "param") if error.get(k))
             raise ProviderRefusedError(f"{name}: {resp.status_code} {detail}".rstrip())
@@ -157,6 +162,10 @@ class StripeProvider:
 
 
 class AlreadyRefundedError(ProviderRefusedError):
+    pass
+
+
+class NoSuchObjectError(ProviderRefusedError):
     pass
 
 

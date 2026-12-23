@@ -25,6 +25,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from payments import db, pubsub, webhooks
+from payments.checker import Checker
 from payments.config import Settings, settings
 from payments.consumer import Runner
 from payments.outbox import JetStreamPublisher, Relay, ensure_stream
@@ -55,6 +56,7 @@ class State:
     relay: Relay | None = None
     nc: Any = None
     processor: Processor | None = None
+    checker: Checker | None = None
     http: httpx.AsyncClient | None = None
 
 
@@ -77,6 +79,14 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
             hosted=hosted,
             return_origins=cfg.allowed_return_origins,
         )
+        if hosted is not None:
+            st.checker = Checker(
+                sessions,
+                hosted,
+                st.processor.conclude,
+                after_s=cfg.check_after_s,
+                every_s=cfg.check_interval_s,
+            )
         if cfg.bus == "pubsub":
             # Scale to zero: no connection, no loops. Pub/Sub pushes, the
             # scheduler ticks, and the relay drains inline (pubsub.py).
@@ -91,6 +101,8 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
             st.tasks.append(asyncio.create_task(st.relay.run(), name="outbox-relay"))
             st.runner = Runner(js, st.processor)
             st.tasks.append(asyncio.create_task(st.runner.run(), name="consumer"))
+            if st.checker is not None:
+                st.tasks.append(asyncio.create_task(st.checker.run(), name="checker"))
         log.info("started", bus=cfg.bus, hosted=hosted is not None, tokens=cfg.allow_tokens)
         try:
             yield
@@ -98,6 +110,8 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
             # In-flight requests are done by now; drain the background work.
             if st.runner is not None:
                 st.runner.stop()
+            if st.checker is not None:
+                st.checker.stop()
             st.relay.stop()
             await asyncio.gather(*st.tasks, return_exceptions=True)
             if st.nc is not None:
@@ -135,7 +149,9 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
             return await st.processor.process(subject, data, attempt=attempt)
 
         async def tick() -> dict[str, int]:
-            return {"published": await drain_outbox()}
+            # First the payments, so what they emit goes out in this same tick.
+            checked = await st.checker.run_once() if st.checker is not None else 0
+            return {"checked": checked, "published": await drain_outbox()}
 
         app.include_router(pubsub.router(process, tick=tick, after_ack=drain_outbox))
 
@@ -161,6 +177,8 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
                 problems.append("outbox relay")
             if st.runner is None or not st.runner.running:
                 problems.append("consumer")
+            if st.checker is not None and not st.checker.running:
+                problems.append("checker")
         if problems:
             return JSONResponse({"status": "unavailable", "errors": problems}, status_code=503)
         return JSONResponse({"status": "ok"})

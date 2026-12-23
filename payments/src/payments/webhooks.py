@@ -76,7 +76,7 @@ def router(
         except WebhookMismatchError as e:
             log.error("webhook not applied", event_id=event.id, err=str(e))
             return _error(500, "payment_mismatch", "no such payment here yet")
-        log.info("payment settled" if settled else "webhook had nothing left to do", event_id=event.id)
+        log.info("webhook taken", event_id=event.id, settled=settled)
         if settled and after is not None:
             try:
                 await after()

@@ -8,7 +8,7 @@ import json
 import os
 import uuid
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +17,10 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from payments import db
+from payments.checker import Checker
 from payments.models import InboxMessage, OutboxMessage, Payment, PaymentStatus
 from payments.outbox import Relay
 from payments.processor import Outcome, PaidEvent, Processor, WebhookMismatchError, payment_id_for
@@ -255,6 +257,7 @@ class FakeHosted:
         self.requests: list[SessionRequest] = []
         self.refunds: list[str] = []
         self.closed: list[str] = []
+        self.read: list[str] = []
         self.ended: dict[str, SessionView] = {}  # by session: how it ended, once it has
         self.down = False
 
@@ -271,6 +274,8 @@ class FakeHosted:
         return view.status == SessionStatus.PAID
 
     async def read_session(self, ref: str) -> SessionView:
+        self.read.append(ref)
+        await asyncio.sleep(0)
         return self.ended.get(ref, SessionView(SessionStatus.OPEN))
 
     async def close_session(self, ref: str) -> SessionView:
@@ -542,3 +547,107 @@ async def test_an_order_that_expires_while_its_page_opens(sessions: async_sessio
     assert (await p.process(PLACED, placed(order, None, checkout=CHECKOUT))).duplicate
     assert (await stored(sessions, order)).status == PaymentStatus.EXPIRED
     assert await subjects(sessions) == [], "the link reached nobody"
+
+
+def checker(
+    sessions: async_sessionmaker[AsyncSession], p: Processor, provider: FakeHosted, *, in_s: float = 61
+) -> Checker:
+    """One that runs `in_s` seconds from now: a payment is created at the database's time."""
+    now = datetime.now(UTC) + timedelta(seconds=in_s)
+    return Checker(sessions, provider, p.conclude, pause_s=0, clock=lambda: now)
+
+
+async def test_a_lost_webhook_is_found_by_asking(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider, order = FakeHosted(), uuid.uuid4()
+    p = hosted_processor(sessions, provider)
+    await p.process(PLACED, placed(order, None, checkout=CHECKOUT))
+    provider.buyer_pays(order)
+    assert await checker(sessions, p, provider, in_s=55).run_once() == 0, "its webhook may still be on its way"
+    with capture_logs() as logs:
+        assert await checker(sessions, p, provider).run_once() == 1
+    pay = await stored(sessions, order)
+    assert pay.status == PaymentStatus.SUCCEEDED and pay.provider_ref == "pi_1"
+    assert [e["by"] for e in logs if e["event"] == "payment settled"] == ["check"]
+    assert not await p.settle(paid_session(order)), "the webhook, after all"
+    assert await subjects(sessions) == ["action_required", "succeeded"]
+    assert await checker(sessions, p, provider, in_s=600).run_once() == 0, "it has ended: nobody asks again"
+
+
+async def test_every_settled_payment_says_who_found_out(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider = FakeHosted()
+    p = hosted_processor(sessions, provider)
+    first, second = uuid.uuid4(), uuid.uuid4()
+    for order in (first, second):
+        await p.process(PLACED, placed(order, None, checkout=CHECKOUT))
+        provider.buyer_pays(order)
+    with capture_logs() as logs:
+        await p.settle(paid_session(first))
+        await p.settle(paid_session(first, "evt_again"))
+        await p.process(EXPIRED, expired(second))
+    assert [e["by"] for e in logs if e["event"] == "payment settled"] == ["webhook", "close"]
+
+
+async def test_an_open_page_is_asked_about_again_later(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider, order = FakeHosted(), uuid.uuid4()
+    p = hosted_processor(sessions, provider)
+    await p.process(PLACED, placed(order, None, checkout=CHECKOUT))
+    asked = [await checker(sessions, p, provider, in_s=s).run_once() for s in (61, 80, 95)]
+    assert asked == [1, 0, 1], "every 30 s"
+    assert (await stored(sessions, order)).status == PaymentStatus.PENDING
+
+
+async def test_sessions_that_ended_unpaid_end_their_payment(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider = FakeHosted()
+    p = hosted_processor(sessions, provider)
+    closed, forgotten = uuid.uuid4(), uuid.uuid4()
+    for order, status in ((closed, SessionStatus.EXPIRED), (forgotten, SessionStatus.UNKNOWN)):
+        await p.process(PLACED, placed(order, None, checkout=CHECKOUT))
+        provider.ended[f"cs_{payment_id_for(order)}"] = SessionView(status)
+    with capture_logs() as logs:
+        assert await checker(sessions, p, provider).run_once() == 2
+    for order in (closed, forgotten):
+        assert (await stored(sessions, order)).status == PaymentStatus.EXPIRED
+    errors = [e["payment_id"] for e in logs if e["log_level"] == "error"]
+    assert errors == [str(payment_id_for(forgotten))], "a provider that forgets is worth a look"
+    assert await p.settle(paid_session(forgotten)), "if its money comes after all, it counts"
+
+
+async def test_an_expired_order_whose_session_is_unknown(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider, order = FakeHosted(), uuid.uuid4()
+    p = hosted_processor(sessions, provider)
+    await p.process(PLACED, placed(order, None, checkout=CHECKOUT))
+    provider.ended[f"cs_{payment_id_for(order)}"] = SessionView(SessionStatus.UNKNOWN)
+    assert (await p.process(EXPIRED, expired(order))).outcome == Outcome.ACK, "not a dead letter"
+    assert (await stored(sessions, order)).status == PaymentStatus.EXPIRED
+
+
+async def test_replicas_never_ask_about_the_same_payment(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider = FakeHosted()
+    p = hosted_processor(sessions, provider)
+    for _ in range(30):
+        await p.process(PLACED, placed(uuid.uuid4(), None, checkout=CHECKOUT))
+    asked = await asyncio.gather(*(checker(sessions, p, provider).run_once() for _ in range(3)))
+    assert sum(asked) == 30 and len(set(provider.read)) == 30, asked
+
+
+async def test_the_least_recently_asked_goes_first(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider = FakeHosted()
+    p = hosted_processor(sessions, provider)
+    old, new = uuid.uuid4(), uuid.uuid4()
+    await p.process(PLACED, placed(old, None, checkout=CHECKOUT))
+    await checker(sessions, p, provider).run_once()
+    await p.process(PLACED, placed(new, None, checkout=CHECKOUT))
+    provider.read.clear()
+    await checker(sessions, p, provider, in_s=120).run_once()
+    assert provider.read == [f"cs_{payment_id_for(o)}" for o in (new, old)]
+
+
+async def test_a_paid_session_that_does_not_fit_changes_nothing(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider, order = FakeHosted(), uuid.uuid4()
+    p = hosted_processor(sessions, provider)
+    await p.process(PLACED, placed(order, None, checkout=CHECKOUT))
+    wrong = PaidSession(f"cs_{payment_id_for(order)}", str(payment_id_for(order)), "pi_1", 1, "USD")
+    provider.ended[wrong.session_ref] = SessionView(SessionStatus.PAID, wrong)
+    assert await checker(sessions, p, provider).run_once() == 1
+    assert (await stored(sessions, order)).status == PaymentStatus.PENDING
+    assert await subjects(sessions) == ["action_required"]

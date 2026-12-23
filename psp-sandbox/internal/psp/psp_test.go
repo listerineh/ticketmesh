@@ -293,6 +293,34 @@ func TestWebhookIsSentAgainUntilTaken(t *testing.T) {
 	f.quiet()
 }
 
+func TestApproveSilentlyPaysAndSendsNoWebhook(t *testing.T) {
+	f := start(t)
+	id := f.create()
+	if _, body := f.call("GET", "/v1/checkout/sessions/"+id, nil, ""); body["status"] != "open" {
+		t.Fatalf("before: %v", body)
+	}
+	resp, err := http.Get(f.srv.URL + "/pay/" + id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if strings.Contains(string(shown), approveSilently) {
+		t.Fatal("the page offers it")
+	}
+	if resp, _ := f.press(id, approveSilently); resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("press: %d", resp.StatusCode)
+	}
+	if _, body := f.call("GET", "/v1/checkout/sessions/"+id, nil, ""); body["payment_status"] != "paid" {
+		t.Fatalf("after: %v", body)
+	}
+	select {
+	case d := <-f.hooked:
+		t.Fatalf("a webhook was sent: %s", d.body)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
 func TestRefuseAndBankKeepThePaymentOpen(t *testing.T) {
 	f := start(t)
 	id := f.create()

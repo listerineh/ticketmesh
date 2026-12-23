@@ -38,6 +38,8 @@ class Payment(Base):
     provider_ref: Mapped[str | None] = mapped_column(Text)
     # The provider's checkout session (C27); null for a payment by test token.
     session_ref: Mapped[str | None] = mapped_column(Text, unique=True)
+    # When the check last asked the provider about it (checker.py); null until it does.
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

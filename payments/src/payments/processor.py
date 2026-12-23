@@ -27,7 +27,8 @@ from enum import StrEnum
 from typing import Any
 from urllib.parse import urlsplit
 
-from opentelemetry import propagate
+import structlog
+from opentelemetry import metrics, propagate
 from pydantic import ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -59,7 +60,14 @@ from payments.providers import (
     ProviderRefusedError,
     ProviderUnavailableError,
     SessionRequest,
+    SessionStatus,
+    SessionView,
     TokenProvider,
+)
+
+log = structlog.get_logger("payments.processor")
+settled_by = metrics.get_meter("payments-processor").create_counter(
+    "payments.settled", description="hosted payments that got their money, by who found out"
 )
 
 # Payment ids derive from the order id: every retry computes the same one.
@@ -72,6 +80,15 @@ MIN_CHARGE_CENTS = 50
 SESSION_OUTLIVES_HOLD = timedelta(minutes=31)
 # What the page says is being bought when the message does not name the event.
 DESCRIPTION = {"en": "Tickets", "es": "Entradas"}
+
+
+class SettledBy(StrEnum):
+    """Who told us a hosted payment was paid. Nearly always its webhook: a
+    share of the others that grows means webhooks are not arriving."""
+
+    WEBHOOK = "webhook"
+    CHECK = "check"  # checker.py asked
+    CLOSE = "close"  # the order had expired, and its page would not close
 
 
 class Outcome(StrEnum):
@@ -114,6 +131,12 @@ def _must_fit(payment: Payment, paid: PaidSession) -> None:
         raise WebhookMismatchError(f"payment {payment.id} has another session")
     if (payment.amount_cents, payment.currency) != (paid.amount_cents, paid.currency):
         raise WebhookMismatchError(f"payment {payment.id} is for another amount")
+
+
+def _tell(payment_id: uuid.UUID, by: SettledBy) -> None:
+    """Only after the commit: a rolled back payment was not settled."""
+    settled_by.add(1, {"by": str(by)})
+    log.info("payment settled", payment_id=str(payment_id), by=str(by))
 
 
 def _origin(url: str) -> str:
@@ -349,6 +372,7 @@ class Processor:
                 raise PoisonMessageError("no hosted payment provider is configured")
             view = await self._hosted.close_session(payment.session_ref)
 
+        paid = False
         async with self._sessions.begin() as s:
             if not await self._record(s, ev.id, ORDER_EXPIRED_SUBJECT):
                 return Result(Outcome.ACK, msg_id, duplicate=True)
@@ -360,12 +384,36 @@ class Processor:
             if view is None and locked.session_ref is not None:
                 # Saved while we looked. Raising rolls the inbox row back too, so the next try closes it.
                 raise ProviderUnavailableError("the session was opened meanwhile")
-            if view is not None and view.paid is not None:
-                _must_fit(locked, view.paid)
-                self._pay(s, locked, view.paid)
-            else:
-                locked.status = PaymentStatus.EXPIRED
+            paid = self._end(s, locked, view)
+        if paid:
+            _tell(payment.id, SettledBy.CLOSE)
         return Result(Outcome.ACK, msg_id)
+
+    async def conclude(self, payment_id: uuid.UUID, view: SessionView) -> bool:
+        """Ends a pending payment as the provider says its session ended (see
+        checker.py). False when it had already ended."""
+        async with self._sessions.begin() as s:
+            payment = await s.get(Payment, payment_id, with_for_update=True)
+            if payment is None or payment.status != PaymentStatus.PENDING:
+                return False
+            paid = self._end(s, payment, view)
+        if paid:
+            _tell(payment_id, SettledBy.CHECK)
+        return True
+
+    def _end(self, s: AsyncSession, payment: Payment, view: SessionView | None) -> bool:
+        """Called with the pending payment's row locked, once its session can
+        no longer be paid (None: it never had one). True when it was paid."""
+        if view is not None and view.paid is not None:
+            _must_fit(payment, view.paid)
+            self._pay(s, payment, view.paid)
+            return True
+        if view is not None and view.status == SessionStatus.UNKNOWN:
+            # psp-sandbox forgets when it restarts. Anywhere else this is the wrong account's key:
+            # a webhook that still comes will settle the payment, but someone must look.
+            log.error("the provider does not know this payment's session", payment_id=str(payment.id))
+        payment.status = PaymentStatus.EXPIRED
+        return False
 
     def _pay(self, s: AsyncSession, payment: Payment, paid: PaidSession) -> None:
         """Called with the payment's row locked."""
@@ -394,6 +442,7 @@ class Processor:
             if payment.status not in (PaymentStatus.PENDING, PaymentStatus.EXPIRED):
                 return False
             self._pay(s, payment, paid)
+        _tell(payment_id, SettledBy.WEBHOOK)
         return True
 
     async def _refund(self, ev: RefundRequested) -> Result:
