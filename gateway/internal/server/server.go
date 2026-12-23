@@ -34,9 +34,7 @@ type Server struct {
 	router   *proxy.Router
 	draining atomic.Bool
 	client   *http.Client
-	writes   *ratelimit.Limiter
-	reads    *ratelimit.Limiter
-	visits   *ratelimit.Limiter
+	limits   middleware.Limits
 	limited  metric.Int64Counter
 }
 
@@ -64,10 +62,13 @@ func New(cfg config.Config, logger *slog.Logger) *Server {
 					attribute.String("ticketmesh.upstream", upstream), attribute.String("state", to.String())))
 			},
 		}),
-		client:  &http.Client{Timeout: time.Second},
-		writes:  ratelimit.New(cfg.WriteRate, cfg.WriteBurst, maxKeys, nil),
-		reads:   ratelimit.New(cfg.ReadRate, cfg.ReadBurst, maxKeys, nil),
-		visits:  ratelimit.New(cfg.VisitRate, cfg.VisitBurst, maxKeys, nil),
+		client: &http.Client{Timeout: time.Second},
+		limits: middleware.Limits{
+			Writes:   ratelimit.New(cfg.WriteRate, cfg.WriteBurst, maxKeys, nil),
+			Reads:    ratelimit.New(cfg.ReadRate, cfg.ReadBurst, maxKeys, nil),
+			Visits:   ratelimit.New(cfg.VisitRate, cfg.VisitBurst, maxKeys, nil),
+			Webhooks: ratelimit.New(cfg.WebhookRate, cfg.WebhookBurst, maxKeys, nil),
+		},
 		limited: limited,
 	}
 }
@@ -92,7 +93,7 @@ func (s *Server) Handler() http.Handler {
 		middleware.TraceID(),
 		middleware.AccessLog(s.logger, local),
 		// Cheapest refusal first: an over-budget client costs no upstream work.
-		middleware.RateLimit(s.writes, s.reads, s.visits, middleware.ClientIP(s.cfg.TrustedProxies), func(class string) {
+		middleware.RateLimit(s.limits, middleware.ClientIP(s.cfg.TrustedProxies), func(class string) {
 			s.limited.Add(context.Background(), 1, metric.WithAttributes(attribute.String("class", class)))
 		}),
 		middleware.Deadline(s.cfg.RequestTimeout, nil),

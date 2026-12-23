@@ -41,6 +41,9 @@ services:
       # C17: referral links opened, all from TicketStudio's BFF (phase 15 b).
       GATEWAY_RATELIMIT_VISIT_RPS: "200"
       GATEWAY_RATELIMIT_VISIT_BURST: "400"
+      # C28: the payment provider's webhooks (phase 17 b).
+      GATEWAY_RATELIMIT_WEBHOOK_RPS: "200"
+      GATEWAY_RATELIMIT_WEBHOOK_BURST: "400"
       # Circuit breaker per upstream: >= 50% of >= 20 calls failing in 10 s
       # opens it for 5 s (the defaults, spelled out).
       GATEWAY_BREAKER_WINDOW: 10s

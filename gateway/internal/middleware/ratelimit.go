@@ -59,9 +59,17 @@ func ClientIP(trusted []netip.Prefix) func(*http.Request) string {
 // visitRe is C17, a referral link opened: POST /v1/referrals/{code}/visits.
 var visitRe = regexp.MustCompile(`^/v1/referrals/[^/]+/visits$`)
 
+// webhookPath is C28, where the payment provider says what was paid.
+const webhookPath = "/v1/payments/webhooks/stripe"
+
 // isRead is the lenient class: safe methods that change nothing.
 func isRead(method string) bool {
 	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+}
+
+// Limits has one budget per class of request.
+type Limits struct {
+	Writes, Reads, Visits, Webhooks *ratelimit.Limiter
 }
 
 // RateLimit refuses requests over the client's budget with 429. Writes and
@@ -69,20 +77,24 @@ func isRead(method string) bool {
 // budget for placing an order, and the strict one protects the expensive
 // paths (holds, orders, logins). Referral visits (C17) have a third bucket:
 // they come from TicketStudio's BFF, so a burst of links opened must not use
-// up its budget for orders. Probes are never limited.
-func RateLimit(writes, reads, visits *ratelimit.Limiter, clientIP func(*http.Request) string, onLimited func(class string)) Middleware {
+// up its budget for orders. The payment provider's webhooks (C28) have a
+// fourth: many payments arrive from few addresses, and one refused is a buyer
+// who waits. Probes are never limited.
+func RateLimit(limits Limits, clientIP func(*http.Request) string, onLimited func(class string)) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 				next.ServeHTTP(w, r)
 				return
 			}
-			l, class := writes, "write"
+			l, class := limits.Writes, "write"
 			switch {
 			case isRead(r.Method):
-				l, class = reads, "read"
+				l, class = limits.Reads, "read"
 			case r.Method == http.MethodPost && visitRe.MatchString(r.URL.Path):
-				l, class = visits, "visit"
+				l, class = limits.Visits, "visit"
+			case r.Method == http.MethodPost && r.URL.Path == webhookPath:
+				l, class = limits.Webhooks, "webhook"
 			}
 			if !l.Enabled() {
 				next.ServeHTTP(w, r)

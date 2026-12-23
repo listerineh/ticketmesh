@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -38,14 +39,15 @@ func TestClientIP(t *testing.T) {
 	}
 }
 
-func TestRateLimitSeparatesWritesReadsAndVisits(t *testing.T) {
+func TestRateLimitSeparatesItsClasses(t *testing.T) {
 	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 	writes := ratelimit.New(1, 2, 100, clock)
 	reads := ratelimit.New(1, 5, 100, clock)
 	visits := ratelimit.New(1, 3, 100, clock)
+	webhooks := ratelimit.New(1, 4, 100, clock)
 	var limited []string
-	h := RequestID()(RateLimit(writes, reads, visits, ClientIP(nil), func(c string) { limited = append(limited, c) })(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	h := RequestID()(RateLimit(Limits{writes, reads, visits, webhooks}, ClientIP(nil), func(c string) { limited = append(limited, c) })(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})))
 	do := func(method, path string) *httptest.ResponseRecorder {
@@ -92,12 +94,24 @@ func TestRateLimitSeparatesWritesReadsAndVisits(t *testing.T) {
 	if w := do(http.MethodPost, "/v1/referrals/RADIO-K7Q/visits/x"); w.Code != http.StatusTooManyRequests {
 		t.Fatalf("not a visit path, so a write past its budget: %d", w.Code)
 	}
+	// So do the provider's webhooks (C28): four pass with the writes spent, the fifth does not.
+	for range 4 {
+		if w := do(http.MethodPost, "/v1/payments/webhooks/stripe"); w.Code != http.StatusNoContent {
+			t.Fatalf("webhook within budget: %d", w.Code)
+		}
+	}
+	if w := do(http.MethodPost, "/v1/payments/webhooks/stripe"); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("fifth webhook: %d", w.Code)
+	}
+	if w := do(http.MethodPost, "/v1/payments/webhooks/stripe/x"); w.Code != http.StatusTooManyRequests || w.Header().Get("RateLimit-Limit") != "2" {
+		t.Fatalf("not the webhook's path, so a write: %d %v", w.Code, w.Header())
+	}
 	for range 10 {
 		if w := do(http.MethodGet, "/healthz"); w.Code != http.StatusNoContent {
 			t.Fatalf("probes are never limited: %d", w.Code)
 		}
 	}
-	if len(limited) != 3 || limited[0] != "write" || limited[1] != "visit" || limited[2] != "write" {
+	if want := []string{"write", "visit", "write", "webhook", "write"}; !slices.Equal(limited, want) {
 		t.Fatalf("limited callback: %v", limited)
 	}
 }

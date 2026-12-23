@@ -36,9 +36,10 @@ type Config struct {
 	// Rate limits per client IP; a zero rate disables a class. Visits are
 	// referral links opened (C17), which reach the gateway from TicketStudio's
 	// BFF, one address for every visitor: their own class, so they never use
-	// up the BFF's budget for holds and orders (phase 15 slice b).
-	WriteRate, ReadRate, VisitRate    float64
-	WriteBurst, ReadBurst, VisitBurst int
+	// up the BFF's budget for holds and orders (phase 15 slice b). Webhooks are
+	// the payment provider's (C28), many payments from few addresses.
+	WriteRate, ReadRate, VisitRate, WebhookRate     float64
+	WriteBurst, ReadBurst, VisitBurst, WebhookBurst int
 	// TrustedProxies are the load balancers whose X-Forwarded-For we believe.
 	TrustedProxies []netip.Prefix
 
@@ -81,6 +82,10 @@ func Load(getenv func(string) string) (Config, error) {
 	cfg.VisitRate, err = float(getenv, "GATEWAY_RATELIMIT_VISIT_RPS", 50)
 	errs = append(errs, err)
 	cfg.VisitBurst, err = integer(getenv, "GATEWAY_RATELIMIT_VISIT_BURST", 100)
+	errs = append(errs, err)
+	cfg.WebhookRate, err = float(getenv, "GATEWAY_RATELIMIT_WEBHOOK_RPS", 50)
+	errs = append(errs, err)
+	cfg.WebhookBurst, err = integer(getenv, "GATEWAY_RATELIMIT_WEBHOOK_BURST", 100)
 	errs = append(errs, err)
 	for _, raw := range strings.Split(getenv("GATEWAY_TRUSTED_PROXIES"), ",") {
 		if raw = strings.TrimSpace(raw); raw == "" {

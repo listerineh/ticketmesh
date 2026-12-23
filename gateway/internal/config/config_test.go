@@ -79,7 +79,7 @@ func TestResilienceDefaultsAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.RequestTimeout != 10*time.Second || cfg.WriteRate != 10 || cfg.WriteBurst != 20 || cfg.ReadRate != 50 || cfg.ReadBurst != 100 || cfg.VisitRate != 50 || cfg.VisitBurst != 100 {
+	if cfg.RequestTimeout != 10*time.Second || cfg.WriteRate != 10 || cfg.WriteBurst != 20 || cfg.ReadRate != 50 || cfg.ReadBurst != 100 || cfg.VisitRate != 50 || cfg.VisitBurst != 100 || cfg.WebhookRate != 50 || cfg.WebhookBurst != 100 {
 		t.Fatalf("rate/deadline defaults: %+v", cfg)
 	}
 	if cfg.BreakerWindow != 10*time.Second || cfg.BreakerMinRequests != 20 || cfg.BreakerFailureRatio != 0.5 || cfg.BreakerOpenFor != 5*time.Second {

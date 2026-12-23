@@ -1,12 +1,11 @@
 package e2e
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
-	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -130,6 +129,10 @@ func TestAnOrderPaidOnTheProvidersPage(t *testing.T) {
 		if paid.PaymentID == "" {
 			t.Fatalf("a paid order must name its payment: %+v", paid)
 		}
+		// The check would also have paid it, later: a broken webhook must not hide behind it.
+		if by := settledBy(t, paid.PaymentID); !slices.Equal(by, []string{"webhook"}) {
+			t.Fatalf("settled by %v, want its webhook", by)
+		}
 		if _, b := do(t, http.MethodGet, base+"/v1/orders/"+o.OrderID, nil, bearer(ana)); strings.Contains(string(b), page) {
 			t.Fatalf("a paid order still carries its link: %s", b)
 		}
@@ -141,17 +144,12 @@ func TestAnOrderPaidOnTheProvidersPage(t *testing.T) {
 	})
 
 	t.Run("the link is in no service's log", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
 		// Every service but the stand-in, which is the provider and owns the page.
-		cmd := exec.CommandContext(ctx, "docker", "compose", "logs", "--no-color", "--since", "10m",
-			"gateway", "orders", "orders-sidecar", "payments", "payments-sidecar", "notifier", "reporting", "nats")
-		cmd.Dir = ".."
-		out, err := cmd.CombinedOutput()
-		if err != nil || !strings.Contains(string(out), o.OrderID) {
-			t.Fatalf("logs: %v, and they must name the order at least", err)
+		out := composeLogs(t, "gateway", "orders", "orders-sidecar", "payments", "payments-sidecar", "notifier", "reporting", "nats")
+		if !strings.Contains(out, o.OrderID) {
+			t.Fatal("the logs must name the order at least")
 		}
-		if session := page[strings.LastIndex(page, "/")+1:]; strings.Contains(string(out), session) {
+		if session := page[strings.LastIndex(page, "/")+1:]; strings.Contains(out, session) {
 			t.Fatal("a log carries the payment link")
 		}
 	})
