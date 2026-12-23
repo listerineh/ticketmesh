@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/http/error.order-in-progress.v1.schema.json",
+  "title": "error.order-in-progress v1",
+  "description": "The order that is already paying this hold, so checkout can send its buyer there. The hold's buyer is always the order's. Contract: C27. Sent by ticketmesh: POST /v1/orders → 409 order_in_progress, as error.details. Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "type": "object",
+  "properties": {
+    "orderId": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+    }
+  },
+  "required": [
+    "orderId"
+  ]
+}

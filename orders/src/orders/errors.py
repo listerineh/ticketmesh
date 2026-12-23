@@ -1,5 +1,7 @@
 """Domain errors. The API maps each one to a status code."""
 
+import uuid
+
 
 class OrdersError(Exception):
     pass
@@ -40,7 +42,11 @@ class HoldNotActiveError(OrdersError):
 
 
 class OrderInProgressError(OrdersError):
-    """Another order is already paying this hold."""
+    """Another order is already paying this hold: the buyer's own, so its id goes with the error (C27)."""
+
+    def __init__(self, hold_id: str, order_id: uuid.UUID) -> None:
+        super().__init__(hold_id)
+        self.order_id = order_id
 
 
 class InvalidCursorError(OrdersError):
@@ -57,4 +63,8 @@ class PriceChangedError(OrdersError):
 
 
 class PaymentRequiredError(OrdersError):
-    """An order with a total above 0 came without a payment token (C18)."""
+    """An order with a total above 0 came with neither a payment token nor a checkout (C18, C27)."""
+
+
+class AmountTooSmallError(OrdersError):
+    """The total is above 0 but under what the provider charges (C27)."""

@@ -4,7 +4,7 @@ is faked with orders filled the way the database fills them; the Go e2e checks t
 
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -15,8 +15,10 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 from orders.api import install_error_handlers, router
 from orders.errors import (
+    AmountTooSmallError,
     HoldNotFoundError,
     IdempotencyKeyReusedError,
+    OrderInProgressError,
     OrderNotFoundError,
     PaymentRequiredError,
     PriceChangedError,
@@ -64,8 +66,15 @@ def order(status: str, **kw: Any) -> Order:
     return o
 
 
+PAYABLE = order(
+    OrderStatus.AWAITING_PAYMENT,
+    payment_url="http://localhost:8090/pay/cs_test_1",
+    hold_expires_at=datetime.now(UTC) + timedelta(minutes=10),
+)
 ORDERS = [
     order(OrderStatus.AWAITING_PAYMENT),
+    # Waiting for its buyer on the provider's page (C27).
+    PAYABLE,
     order(OrderStatus.PAID, payment_id=uuid.uuid4()),
     order(OrderStatus.CANCELLED, cancellation_reason="declined"),
     order(OrderStatus.REJECTED, rejection_reason=REJECTED_SEATS, unavailable_seats=["main-A-1"]),
@@ -170,6 +179,8 @@ async def test_orders_answers_keep_the_contract() -> None:
     assert page.status_code == 200, page.text
     expect_contract("orders.order-page", page.json())
     assert page.json()["nextCursor"]
+    assert [o["payable"] for o in page.json()["items"]] == [o is PAYABLE for o in ORDERS]
+    assert "/pay/" not in page.text, "the list never carries the link"
 
 
 async def test_errors_keep_the_contract() -> None:
@@ -179,6 +190,7 @@ async def test_errors_keep_the_contract() -> None:
         (FakeService(ORDERS[0]), "POST", "/v1/orders", {"holdId": "x"}, BUYER),
         (FakeService(HoldNotFoundError("h")), "POST", "/v1/orders", hold_body, BUYER),
         (FakeService(IdempotencyKeyReusedError()), "POST", "/v1/orders", hold_body, BUYER),
+        (FakeService(AmountTooSmallError()), "POST", "/v1/orders", hold_body, BUYER),
         (FakeService(OrderNotFoundError("o")), "GET", f"/v1/orders/{uuid.uuid4()}", None, BUYER),
         (FakeService(ORDERS[0]), "GET", "/v1/orders?limit=99", None, BUYER),
     ]:
@@ -243,3 +255,16 @@ async def test_price_errors_keep_the_contract() -> None:
         r = await c.post("/v1/orders", json={"holdId": str(HOLD.hold_id)}, headers=BUYER)
     assert r.status_code == 422 and r.json()["error"]["code"] == "payment_required"
     expect_contract("error", r.json())
+
+
+async def test_an_order_paid_on_the_providers_page_keeps_the_contract() -> None:
+    checkout = {"returnUrl": "http://localhost:5173/es/orders/{orderId}", "locale": "es"}
+    body = {"holdId": str(HOLD.hold_id), "checkout": checkout}
+    expect_contract("orders.order-from-hold", body)
+    async with client(FakeService(ORDERS[0])) as c:
+        assert (await c.post("/v1/orders", json=body, headers=BUYER)).status_code == 201
+    async with client(FakeService(OrderInProgressError("h", ORDERS[0].id))) as c:
+        r = await c.post("/v1/orders", json=body, headers=BUYER)
+    assert r.status_code == 409
+    expect_contract("error", r.json())
+    expect_contract("error.order-in-progress", r.json()["error"]["details"])

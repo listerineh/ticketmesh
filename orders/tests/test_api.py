@@ -1,15 +1,16 @@
 """HTTP contract of the orders API, with the service faked (no sockets)."""
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
-from orders.api import install_error_handlers, router
+from orders.api import install_error_handlers, list_item, order_json, router
 from orders.errors import (
+    AmountTooSmallError,
     DependencyUnavailableError,
     HoldNotActiveError,
     HoldNotFoundError,
@@ -19,6 +20,7 @@ from orders.errors import (
     PaymentRequiredError,
     PriceChangedError,
 )
+from orders.events import Checkout
 from orders.inventory import HoldView
 from orders.models import Order, OrderStatus
 from orders.pricing import Price, price
@@ -29,6 +31,7 @@ EVENT = uuid.UUID("7c9e6679-7425-40de-944b-e07fc1f90ae7")
 BUYER = {"X-User-Id": "buyer-1", "Idempotency-Key": "checkout-0001"}
 BODY = {"eventId": str(EVENT), "seatIds": ["main-A-1", "main-A-2"]}
 HOLD = uuid.UUID("0b8f5c1e-2f4a-4d7e-9c3b-6a1d2e3f4a5b")
+CHECKOUT = {"returnUrl": "http://localhost:5173/es/orders/{orderId}", "locale": "es"}
 FROM_HOLD = {"holdId": str(HOLD), "paymentToken": "tok_ok"}
 
 
@@ -233,6 +236,13 @@ async def test_an_order_returns_its_places() -> None:
         {**FROM_HOLD, "seatIds": ["main-A-1"]},  # one shape or the other, never both
         {**FROM_HOLD, "eventId": str(EVENT)},
         {"paymentToken": "tok_ok"},  # neither
+        {**FROM_HOLD, "checkout": CHECKOUT},  # a token or the page, never both
+        {**BODY, "checkout": CHECKOUT},  # the page goes with a hold only
+        {"holdId": str(HOLD), "checkout": {**CHECKOUT, "locale": "fr"}},
+        {"holdId": str(HOLD), "checkout": {**CHECKOUT, "returnUrl": "http://localhost:5173/orders"}},
+        {"holdId": str(HOLD), "checkout": {**CHECKOUT, "returnUrl": "javascript:alert({orderId})"}},
+        {"holdId": str(HOLD), "checkout": {**CHECKOUT, "returnUrl": "http://a@localhost/{orderId}"}},
+        {"holdId": str(HOLD), "checkout": {**CHECKOUT, "returnUrl": "http://localhost/{orderId}?x=1"}},
         {**FROM_HOLD, "holdId": "not-a-uuid"},
     ],
 )
@@ -249,7 +259,7 @@ async def test_an_order_is_one_shape_or_the_other(body: dict[str, Any]) -> None:
         (HoldNotFoundError("x"), 404, "hold_not_found"),
         (HoldNotActiveError(expired=True), 409, "hold_expired"),
         (HoldNotActiveError(expired=False), 409, "hold_not_active"),
-        (OrderInProgressError("x"), 409, "order_in_progress"),
+        (OrderInProgressError("x", uuid.uuid4()), 409, "order_in_progress"),
         (IdempotencyKeyReusedError("x"), 422, "idempotency_key_reused"),
     ],
 )
@@ -380,3 +390,46 @@ async def test_after_write_runs_for_a_free_order_too() -> None:
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://orders") as c:
         await c.post("/v1/orders", json={"holdId": str(HOLD)}, headers=BUYER)
     assert calls == 1
+
+
+# ── C27: an order paid on the provider's page ───────────────────────────────────────────
+
+LINK = "http://localhost:8090/pay/cs_test_1"
+
+
+async def test_a_checkout_reaches_the_service() -> None:
+    svc = FakeService(Placed(order(hold_id=HOLD), created=True))
+    async with client(svc) as c:
+        r = await c.post("/v1/orders", json={"holdId": str(HOLD), "checkout": CHECKOUT}, headers=BUYER)
+    assert r.status_code == 201 and r.json()["payment"] is None, "the link comes a moment later"
+    assert svc.got_hold is not None and svc.got_hold.payment_token is None
+    assert svc.got_hold.checkout == Checkout(CHECKOUT["returnUrl"], "es")
+
+
+def test_the_link_shows_only_while_the_order_can_be_paid() -> None:
+    now = datetime.now(UTC)
+    ahead, behind = now + timedelta(minutes=5), now - timedelta(seconds=1)
+    waiting = order(payment_url=LINK, hold_expires_at=ahead)
+    assert order_json(waiting)["payment"] == {"url": LINK, "expiresAt": order_json(waiting)["holdExpiresAt"]}
+    row = list_item(waiting)
+    assert row["payable"] is True and "payment" not in row and LINK not in str(row)
+    for ended in (
+        order(hold_expires_at=ahead),  # no page yet
+        order(payment_url=LINK, hold_expires_at=behind),
+        order(OrderStatus.PAID, payment_url=LINK, hold_expires_at=ahead),
+        order(OrderStatus.CANCELLED, payment_url=LINK, hold_expires_at=ahead),
+    ):
+        assert order_json(ended)["payment"] is None and list_item(ended)["payable"] is False
+
+
+async def test_an_order_in_progress_names_the_order() -> None:
+    paying = uuid.uuid4()
+    async with client(FakeService(OrderInProgressError("x", paying))) as c:
+        r = await c.post("/v1/orders", json=FROM_HOLD, headers=BUYER)
+    assert r.json()["error"]["details"] == {"orderId": str(paying)}
+
+
+async def test_a_total_the_provider_cannot_charge_is_422() -> None:
+    async with client(FakeService(AmountTooSmallError("x"))) as c:
+        r = await c.post("/v1/orders", json={"holdId": str(HOLD), "checkout": CHECKOUT}, headers=BUYER)
+    assert r.status_code == 422 and r.json()["error"]["code"] == "amount_too_small"

@@ -87,6 +87,7 @@ var errorDetails = map[string]string{
 	"limit_exceeded":    "error.limit-exceeded",
 	"event_incomplete":  "error.event-incomplete",
 	"price_changed":     "error.price-changed",
+	"order_in_progress": "error.order-in-progress",
 }
 
 var (

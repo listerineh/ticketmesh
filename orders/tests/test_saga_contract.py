@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from orders.events import (
     EventCancelled,
+    PaymentActionRequired,
     PaymentFailed,
     PaymentRefunded,
     PaymentSucceeded,
@@ -190,3 +191,14 @@ def test_paid_still_refuses_a_bad_referral() -> None:
     for bad in ({"code": "radio", "discountCents": 0, "tickets": 1}, {"code": "RADIO-K7Q", "discountCents": 0}):
         env["data"]["referral"] = bad
         assert not validator("orders.order.paid").is_valid(env)
+
+
+def test_the_payment_page_is_read_and_never_printed() -> None:
+    ev = example("payments.payment.action_required")
+    assert list(validator("payments.payment.action_required").iter_errors(ev)) == []
+    data = PaymentActionRequired.model_validate(ev).data
+    assert data.url == ev["data"]["url"] and data.url not in repr(data)
+    ev["data"]["url"] = "ftp://pay.example/cs_secret"
+    with pytest.raises(ValidationError) as e:
+        PaymentActionRequired.model_validate(ev)
+    assert "cs_secret" not in str(e.value), "the error is logged and goes with the dead letter"

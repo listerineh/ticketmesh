@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker
 
-from orders.events import order_placed
+from orders.events import Checkout, order_placed
 from orders.models import Order, OrderStatus
 
 CONTRACTS = Path(__file__).resolve().parents[2] / "contracts" / "events"
@@ -78,3 +78,16 @@ def test_schema_rejects_drift(mutate: Any) -> None:
     env = copy.deepcopy(order_placed(awaiting_payment(), datetime.now(UTC)))
     mutate(env)
     assert not VALIDATOR.is_valid(env)
+
+
+def test_a_checkout_travels_with_the_events_name() -> None:
+    order = awaiting_payment()
+    checkout = Checkout("http://localhost:5173/es/orders/{orderId}", "es")
+    env = order_placed(order, datetime.now(UTC), checkout=checkout)
+    assert env["data"]["checkout"] == {"returnUrl": checkout.return_url, "locale": "es"}
+    assert "eventName" not in env["data"], "catalog did not answer"
+    order.event = {"name": "Noche de jazz", "startsAt": "2027-03-06T20:30:00Z"}
+    named = order_placed(order, datetime.now(UTC), checkout=checkout)
+    assert named["data"]["eventName"] == "Noche de jazz"
+    assert [e.message for e in VALIDATOR.iter_errors(env)] == [e.message for e in VALIDATOR.iter_errors(named)] == []
+    assert not {"checkout", "eventName"} & order_placed(order, datetime.now(UTC))["data"].keys()

@@ -22,6 +22,10 @@ tickets against the code's cap. The order carries the total the buyer was
 shown; another price is refused with price_changed. A total of 0 needs no
 card: the hold is confirmed at once and the order is paid, with no payment.
 
+From phase 17 (C27) an order from a hold may ask for the provider's payment page
+(`checkout`) instead of carrying a token: payments opens it, and saga.py keeps
+its link on the order for the buyer.
+
 From phase 13 task b5a an order keeps a snapshot of its event (catalog.py),
 read at placement alongside the referral code, so an event unpublished later
 is still named on its orders. A catalog that does not answer never blocks a
@@ -45,6 +49,8 @@ from ticketmesh.inventory.v1 import inventory_pb2
 
 from orders.catalog import Catalog, NoCatalog
 from orders.errors import (
+    AmountTooSmallError,
+    DependencyUnavailableError,
     EventNotFoundError,
     HoldNotActiveError,
     HoldNotFoundError,
@@ -55,7 +61,7 @@ from orders.errors import (
     PriceChangedError,
     SeatsUnavailableError,
 )
-from orders.events import ORDER_PLACED_SUBJECT, order_outcome, order_placed
+from orders.events import ORDER_PLACED_SUBJECT, Checkout, order_outcome, order_placed
 from orders.inventory import HoldView, Inventory
 from orders.models import Order, OrderStatus, OutboxMessage, RefundCause
 from orders.pricing import Price, price, tickets_in
@@ -82,18 +88,22 @@ class PlaceOrderFromHold:
     buyer_id: str
     idempotency_key: str
     hold_id: uuid.UUID
-    # None only for a free order (total 0); otherwise payment_required.
+    # None only for a free order (total 0) or with a checkout; otherwise payment_required.
     payment_token: str | None = None
     # The code remembered for the hold's event; ignored when it does not apply.
     referral_code: str | None = None
     # The total the buyer was shown; None skips the check (older clients).
     expected_total_cents: int | None = None
+    # The buyer pays on the provider's page (C27), never together with a token.
+    checkout: Checkout | None = None
 
     def request_hash(self) -> str:
         # The first form is the one before slice c, so its replays still match.
         canonical = f"hold|{self.hold_id}|{self.payment_token or ''}"
         if self.referral_code is not None or self.expected_total_cents is not None:
             canonical += f"|{self.referral_code or ''}|{self.expected_total_cents}"
+        if self.checkout is not None:
+            canonical += f"|checkout|{self.checkout.return_url}|{self.checkout.locale}"
         return hashlib.sha256(canonical.encode()).hexdigest()
 
 
@@ -103,6 +113,9 @@ class Placed:
     # False when an earlier request with the same key already produced it.
     created: bool
 
+
+# The provider's floor for a charge, in cents (C27).
+MIN_CHARGE_CENTS = 50
 
 REJECTED_SEATS = "seats_unavailable"
 REJECTED_NOT_ON_SALE = "event_not_on_sale"
@@ -273,8 +286,10 @@ class OrderService:
         if req.expected_total_cents is not None and req.expected_total_cents != p.total_cents:
             raise PriceChangedError(p)
         free = p.total_cents == 0
-        if not free and not req.payment_token:
-            raise PaymentRequiredError("an order with a total above 0 needs a paymentToken")
+        if not free and not req.payment_token and req.checkout is None:
+            raise PaymentRequiredError("an order with a total above 0 needs a checkout or a paymentToken")
+        if not free and req.checkout is not None and p.total_cents < MIN_CHARGE_CENTS:
+            raise AmountTooSmallError(f"{p.total_cents} cents is less than the provider charges")
         try:
             async with self._sessions.begin() as s:
                 inserted = (
@@ -309,7 +324,7 @@ class OrderService:
                 ).scalar_one_or_none()
                 if inserted is not None:
                     if not free:
-                        envelope = order_placed(inserted, self._clock())
+                        envelope = order_placed(inserted, self._clock(), checkout=req.checkout)
                         s.add(
                             OutboxMessage(
                                 id=uuid.UUID(envelope["id"]),
@@ -321,12 +336,25 @@ class OrderService:
                     return Placed(inserted, created=True)
         except IntegrityError as exc:
             if "orders_one_open_order_per_hold" in str(exc.orig):
-                raise OrderInProgressError(str(req.hold_id)) from exc
+                paying = await self._paying(req.hold_id, req.buyer_id)
+                if paying is None:  # it ended just now: the same request may place its order
+                    raise DependencyUnavailableError("the order paying this hold has just ended") from exc
+                raise OrderInProgressError(str(req.hold_id), paying) from exc
             raise
         # The same key raced us and won: answer with its order.
         winner = await self._by_key(req.buyer_id, req.idempotency_key)
         assert winner is not None
         return Placed(_same_request(winner, digest), created=False)
+
+    async def _paying(self, hold_id: uuid.UUID, buyer_id: str) -> uuid.UUID | None:
+        """The order already paying this hold; None if it ended in the meantime."""
+        open_order = select(Order.id).where(
+            Order.hold_id == hold_id,
+            Order.buyer_id == buyer_id,
+            Order.status.in_([OrderStatus.PENDING, OrderStatus.AWAITING_PAYMENT]),
+        )
+        async with self._sessions() as s:
+            return (await s.execute(open_order.limit(1))).scalar_one_or_none()
 
     async def _settle_free(self, order_id: uuid.UUID) -> Order:
         """A free order skips payments (decision 6): inventory sells the seats

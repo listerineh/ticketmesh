@@ -64,6 +64,10 @@ class Order(Base):
     # Client-side provider token (never a card number). Optional: without one
     # the payment is refused as invalid_token.
     payment_token: Mapped[str | None] = mapped_column(Text)
+    # The provider's page where the buyer pays (C27), from payments. Whoever holds
+    # the link can pay: only its buyer reads it, while the order waits, and it
+    # is never logged.
+    payment_url: Mapped[str | None] = mapped_column(Text)
     # Set once payments reports on this order (paid, refunding, refunded).
     payment_id: Mapped[uuid.UUID | None]
     # Why a payment failed (declined, invalid_token) for CANCELLED orders.
@@ -96,6 +100,12 @@ class Order(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+    def payment_page(self, now: datetime) -> str | None:
+        """The link, while the buyer can still use it: the order waits and its hold has not lapsed."""
+        if self.status != OrderStatus.AWAITING_PAYMENT or self.hold_expires_at is None or self.hold_expires_at <= now:
+            return None
+        return self.payment_url
 
 
 class CancelledEvent(Base):

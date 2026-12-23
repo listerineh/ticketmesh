@@ -4,8 +4,8 @@ role, then sets X-User-Id; handlers trust only that header."""
 import re
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import datetime
-from typing import Annotated, Any
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
 
 import structlog
 from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request, Response
@@ -16,6 +16,7 @@ from pydantic.alias_generators import to_camel
 
 from orders import cursor as cursors
 from orders.errors import (
+    AmountTooSmallError,
     DependencyUnavailableError,
     HoldNotActiveError,
     HoldNotFoundError,
@@ -26,6 +27,7 @@ from orders.errors import (
     PaymentRequiredError,
     PriceChangedError,
 )
+from orders.events import Checkout
 from orders.models import Order, OrderStatus
 from orders.pricing import Price
 from orders.service import REJECTED_NOT_ON_SALE, OrderService, Placed, PlaceOrder, PlaceOrderFromHold
@@ -41,10 +43,20 @@ class CamelModel(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
 
 
+# A web address with the order's id in its path, and no query or fragment. Its
+# origin is payments' to check, against its own list.
+RETURN_URL = r"^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[^\s{}?#]*\{orderId\}[^\s{}?#]*$"
+
+
+class CheckoutBody(CamelModel):
+    return_url: str = Field(max_length=300, pattern=RETURN_URL)
+    locale: Literal["en", "es"]
+
+
 class PlaceOrderBody(CamelModel):
     """One of two shapes, never both: {eventId, seatIds, paymentToken?} holds
-    the seats itself; {holdId, paymentToken?, referralCode?,
-    expectedTotalCents?} pays the buyer's own hold (C5, C18). Without a token
+    the seats itself; {holdId, checkout? or paymentToken?, referralCode?,
+    expectedTotalCents?} pays the buyer's own hold (C5, C18, C27). With neither
     the hold's order must be free (422 payment_required otherwise)."""
 
     event_id: uuid.UUID | None = None
@@ -52,6 +64,8 @@ class PlaceOrderBody(CamelModel):
     hold_id: uuid.UUID | None = None
     # A provider token from client-side tokenisation; never card data.
     payment_token: str | None = Field(default=None, pattern=r"^tok_[a-z0-9_]{1,32}$")
+    # The buyer pays on the provider's page instead (C27).
+    checkout: CheckoutBody | None = None
     referral_code: str | None = Field(default=None, pattern=REFERRAL_CODE)
     expected_total_cents: int | None = Field(default=None, ge=0, le=9007199254740991)
 
@@ -62,8 +76,10 @@ class PlaceOrderBody(CamelModel):
                 raise ValueError("send holdId, or eventId and seatIds, not both")
         elif self.event_id is None or self.seat_ids is None:
             raise ValueError("send eventId and seatIds, or holdId")
-        elif self.referral_code is not None or self.expected_total_cents is not None:
-            raise ValueError("a referral code and an expected total go with holdId only")
+        elif self.referral_code is not None or self.expected_total_cents is not None or self.checkout is not None:
+            raise ValueError("a referral code, an expected total and a checkout go with holdId only")
+        if self.checkout is not None and self.payment_token is not None:
+            raise ValueError("send checkout or paymentToken, not both")
         return self
 
     @field_validator("seat_ids")
@@ -124,6 +140,20 @@ def error(request: Request, status: int, code: str, message: str, **extra: Any) 
 
 
 def order_json(order: Order) -> dict[str, Any]:
+    """For its buyer alone: it may carry the link to pay."""
+    out = _order_json(order)
+    page = order.payment_page(datetime.now(UTC))
+    # The provider's page and until when (C27); null in the 201, as the link comes a moment later.
+    out["payment"] = {"url": page, "expiresAt": out["holdExpiresAt"]} if page else None
+    return out
+
+
+def list_item(order: Order) -> dict[str, Any]:
+    """The list says an order can still be paid, never where (C27)."""
+    return _order_json(order) | {"payable": order.payment_page(datetime.now(UTC)) is not None}
+
+
+def _order_json(order: Order) -> dict[str, Any]:
     out = OrderOut.model_validate(order).model_dump(mode="json", by_alias=True)
     # The price frozen at placement (C18), on orders from a hold since slice c.
     if order.subtotal_cents is not None:
@@ -187,6 +217,7 @@ def router(
                         idempotency_key=idempotency_key,
                         hold_id=body.hold_id,
                         payment_token=body.payment_token,
+                        checkout=Checkout(body.checkout.return_url, body.checkout.locale) if body.checkout else None,
                         referral_code=body.referral_code,
                         expected_total_cents=body.expected_total_cents,
                     )
@@ -213,13 +244,18 @@ def router(
             return error(request, 404, "hold_not_found", "hold not found")
         except HoldNotActiveError as exc:
             return error(request, 409, "hold_expired" if exc.expired else "hold_not_active", str(exc))
-        except OrderInProgressError:
-            return error(request, 409, "order_in_progress", "another order is already paying this hold")
+        except OrderInProgressError as exc:
+            # The buyer's own order: checkout can send them to it (C27).
+            message = "another order is already paying this hold"
+            return error(request, 409, "order_in_progress", message, orderId=str(exc.order_id))
         except PriceChangedError as exc:
             assert isinstance(exc.price, Price)
             return error(request, 409, "price_changed", "the price is not the one shown", **exc.price.as_json())
         except PaymentRequiredError:
-            return error(request, 422, "payment_required", "an order with a total above 0 needs a paymentToken")
+            message = "an order with a total above 0 needs a checkout or a paymentToken"
+            return error(request, 422, "payment_required", message)
+        except AmountTooSmallError:
+            return error(request, 422, "amount_too_small", "a total above 0 must be at least 50 cents")
         return await answer(placed)
 
     @r.post("/v1/orders/quote")
@@ -269,7 +305,7 @@ def router(
         page = await get_service().list_for_buyer(buyer, limit, after)
         return JSONResponse(
             {
-                "items": [order_json(o) for o in page.items],
+                "items": [list_item(o) for o in page.items],
                 "nextCursor": cursors.encode(*page.after) if page.after else None,
             }
         )

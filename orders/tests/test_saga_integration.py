@@ -21,6 +21,7 @@ pytestmark = pytest.mark.skipif(
     not os.environ.get("ORDERS_TEST_DATABASE_URL"), reason="ORDERS_TEST_DATABASE_URL not set"
 )
 
+ACTION_REQUIRED = "payments.payment.action_required"
 SUCCEEDED, FAILED, REFUNDED = "payments.payment.succeeded", "payments.payment.failed", "payments.payment.refunded"
 
 
@@ -252,3 +253,38 @@ async def test_sweeper_skips_an_order_whose_payment_is_being_applied(
     assert (await paying).outcome == Outcome.ACK
     assert (await reload(sessions, order)).status == OrderStatus.PAID
     assert inv.released == []
+
+
+LINK = "http://localhost:8090/pay/cs_test_1"
+
+
+def page(order: Order) -> bytes:
+    return event(ACTION_REQUIRED, order, url=LINK, expiresAt="2027-01-01T12:10:00Z")
+
+
+async def test_the_payment_page_waits_on_the_order(sessions: async_sessionmaker[AsyncSession]) -> None:
+    saga, order = PaymentSaga(sessions, FakeSettlement()), await awaiting(sessions)
+    msg = page(order)
+    first, again = await saga.process(ACTION_REQUIRED, msg), await saga.process(ACTION_REQUIRED, msg)
+    assert first.outcome == again.outcome == Outcome.ACK and (first.duplicate, again.duplicate) == (False, True)
+    waiting = await reload(sessions, order)
+    assert waiting.status == OrderStatus.AWAITING_PAYMENT and waiting.payment_page(datetime.now(UTC)) == LINK
+    assert await outbox(sessions) == [], "nobody else hears about the link"
+
+    await saga.process(SUCCEEDED, event(SUCCEEDED, order))
+    paid = await reload(sessions, order)
+    assert paid.status == OrderStatus.PAID and paid.payment_page(datetime.now(UTC)) is None
+
+
+async def test_a_payment_page_after_the_order_ended_is_dropped(sessions: async_sessionmaker[AsyncSession]) -> None:
+    saga = PaymentSaga(sessions, FakeSettlement())
+    paid, expired = await awaiting(sessions), await awaiting(sessions, expires_in=timedelta(minutes=-1))
+    await saga.process(SUCCEEDED, event(SUCCEEDED, paid))
+    await ExpirySweeper(sessions, FakeSettlement(), grace_s=0).run_once()
+    for order in (paid, expired):
+        late = await saga.process(ACTION_REQUIRED, page(order))
+        assert late.outcome == Outcome.ACK and late.duplicate
+        assert (await reload(sessions, order)).payment_url is None
+    ghost = Order(id=uuid.uuid4(), total_cents=5000, currency="USD")
+    lost = await saga.process(ACTION_REQUIRED, page(ghost))
+    assert lost.outcome == Outcome.POISON and LINK not in str(lost.err)

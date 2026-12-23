@@ -28,7 +28,7 @@ services:
       GATEWAY_ADDR: ":8080"
       # catalog:4000 is the catalog's sidecar; the catalog itself listens on
       # loopback only and cannot be reached from the gateway.
-      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/business=http://catalog:4000,/v1/business/events/*/referrals=http://promotions:4000,/v1/business/events/*/sales=http://reporting:4000,/v1/referrals=http://promotions:4000,/v1/inventory=http://inventory:4000,/v1/orders=http://orders:4000,/v1/notifications=http://notifier:4000,/v1/auth=http://auth:8081,/v1/admin=http://auth:8081,/v1/admin/events=http://catalog:4000,/v1/admin/events/*/refunds=http://orders:4000,/v1/admin/audit=http://catalog:4000,/v1/admin/audit/retries=http://reporting:4000,/v1/admin/audit/businesses=http://auth:8081,/v1/admin/reports=http://reporting:4000,/.well-known=http://auth:8081"
+      GATEWAY_ROUTES: "/v1/events=http://catalog:4000,/v1/business=http://catalog:4000,/v1/business/events/*/referrals=http://promotions:4000,/v1/business/events/*/sales=http://reporting:4000,/v1/referrals=http://promotions:4000,/v1/inventory=http://inventory:4000,/v1/orders=http://orders:4000,/v1/payments=http://payments:4000,/v1/notifications=http://notifier:4000,/v1/auth=http://auth:8081,/v1/admin=http://auth:8081,/v1/admin/events=http://catalog:4000,/v1/admin/events/*/refunds=http://orders:4000,/v1/admin/audit=http://catalog:4000,/v1/admin/audit/retries=http://reporting:4000,/v1/admin/audit/businesses=http://auth:8081,/v1/admin/reports=http://reporting:4000,/.well-known=http://auth:8081"
       GATEWAY_UPSTREAM_TIMEOUT: 5s
       GATEWAY_REQUEST_TIMEOUT: 10s
       GATEWAY_DRAIN_DELAY: 1s
@@ -54,6 +54,7 @@ services:
       promotions-sidecar: { condition: service_healthy }
       reporting-sidecar: { condition: service_healthy }
       orders-sidecar: { condition: service_healthy }
+      payments-sidecar: { condition: service_healthy }
       notifier-sidecar: { condition: service_healthy }
       auth: { condition: service_healthy }
       otel-collector: { condition: service_started }
@@ -203,7 +204,8 @@ services:
       retries: 20
 
   # --- payments -------------------------------------------------------------
-  # No public API, so no sidecar: it only talks to NATS and its own database.
+  # Its one public route is the provider's webhook (C28), which proves itself with a signature:
+  # the sidecar lets that route in without a token, and nothing else.
 
   payments:
     <<: *hardened
@@ -237,6 +239,33 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+    stop_grace_period: 20s
+
+  payments-sidecar:
+    <<: *hardened
+    image: ticketmesh-identity:local # built by auth
+    pull_policy: never
+    entrypoint: ["/sidecar"]
+    network_mode: "service:payments"
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: payments-sidecar
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
+      SIDECAR_ADDR: ":4000"
+      SIDECAR_UPSTREAM: "http://127.0.0.1:8084"
+      SIDECAR_JWKS_URL: "http://auth:8081/.well-known/jwks.json"
+      SIDECAR_ISSUER: "http://auth:8081"
+      SIDECAR_AUDIENCE: ticketmesh
+      SIDECAR_POLICY: "POST /v1/payments/webhooks=public"
+      SIDECAR_DRAIN_DELAY: 1s
+    depends_on:
+      payments: { condition: service_healthy, restart: true }
+      auth: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "/sidecar", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     stop_grace_period: 20s
 
   payments-db:

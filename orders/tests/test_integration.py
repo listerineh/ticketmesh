@@ -16,6 +16,7 @@ from ticketmesh.inventory.v1 import inventory_pb2
 
 from orders.catalog import EventSnapshot
 from orders.errors import (
+    AmountTooSmallError,
     DependencyUnavailableError,
     HoldNotActiveError,
     HoldNotFoundError,
@@ -25,6 +26,7 @@ from orders.errors import (
     PriceChangedError,
     SeatsUnavailableError,
 )
+from orders.events import Checkout
 from orders.inventory import HeldSeats, HeldZone, HoldView
 from orders.models import Order, OrderStatus, OutboxMessage
 from orders.outbox import Relay
@@ -572,3 +574,44 @@ async def test_only_a_free_order_is_paid_without_a_payment(sessions: async_sessi
             o = await s.get(Order, placed.order.id)
             assert o is not None
             o.status = OrderStatus.PAID  # 100.00 paid with no payment
+
+
+# ── C27: an order paid on the provider's page ───────────────────────────────────────────
+
+CHECKOUT = Checkout("http://localhost:5173/es/orders/{orderId}", "es")
+
+
+async def test_a_checkout_waits_without_a_token(sessions: async_sessionmaker[AsyncSession]) -> None:
+    inv = FakeInventory()
+    hold = inv.add_hold()
+    svc = OrderService(sessions, inv, catalog=FakeCatalog(SNAP))
+    req = PlaceOrderFromHold("buyer-1", "pay-page-01", hold.hold_id, checkout=CHECKOUT)
+    placed = await svc.place_from_hold(req)
+    assert placed.created and placed.order.status == OrderStatus.AWAITING_PAYMENT
+    assert placed.order.payment_token is None and placed.order.payment_url is None
+    async with sessions() as s:
+        data = (await s.execute(select(OutboxMessage))).scalar_one().payload["data"]
+    assert data["checkout"] == {"returnUrl": CHECKOUT.return_url, "locale": "es"}
+    assert data["eventName"] == "Sample band live" and "paymentToken" not in data
+
+    assert (await svc.place_from_hold(req)).order.id == placed.order.id, "the same key replays"
+    with pytest.raises(OrderInProgressError) as e:
+        await svc.place_from_hold(PlaceOrderFromHold("buyer-1", "pay-page-02", hold.hold_id, checkout=CHECKOUT))
+    assert e.value.order_id == placed.order.id
+    with pytest.raises(IdempotencyKeyReusedError):
+        await svc.place_from_hold(from_hold(hold, key="pay-page-01"))
+
+
+@pytest.mark.parametrize(("off", "refused"), [(9999, True), (9951, True), (9950, False), (10000, False)])
+async def test_the_providers_floor(sessions: async_sessionmaker[AsyncSession], off: int, refused: bool) -> None:
+    inv, promo = FakeInventory(), FakePromotions(Discount("fixed", amount_cents=off))
+    svc = OrderService(sessions, inv, promotions=promo)
+    req = with_code(inv.add_hold(), payment_token=None, checkout=CHECKOUT)
+    if refused:
+        with pytest.raises(AmountTooSmallError):
+            await svc.place_from_hold(req)
+        assert promo.reserved == {} and await count(sessions, Order) == 0
+    else:
+        placed = await svc.place_from_hold(req)
+        free = placed.order.total_cents == 0
+        assert placed.order.status == (OrderStatus.PAID if free else OrderStatus.AWAITING_PAYMENT)

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/listerineh/ticketmesh/contracts/http/orders.order-from-hold.v1.schema.json",
   "title": "orders.order-from-hold v1",
-  "description": "An order that pays the buyer's own hold. `paymentToken` may be left out only when the total is 0 (otherwise 422 `payment_required`). `referralCode` is the code TicketStudio remembered for the hold's event: unknown, off or another event's is ignored, never an error. `expectedTotalCents` is the total the buyer was shown: when ticketmesh's price differs, the order is refused with 409 `price_changed` and the new quote (error.price-changed). Contract: C5, C18. Sent by ticketmesh: POST /v1/orders (request body, with an Idempotency-Key header). Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
+  "description": "An order that pays the buyer's own hold. `paymentToken` may be left out only when the total is 0 (otherwise 422 `payment_required`), or with `checkout` (C27) in its place: the buyer then pays on the provider's page, the order waits with a link in `payment`, and both fields together are a 400. `checkout.returnUrl` is where that page sends the buyer back, with `{orderId}` where the id goes and an origin on `payments`' own list; a finished payment comes back with `?payment=done` added, a hint and never a proof. A total of 1 to 49 cents is 422 `amount_too_small`; a free order ignores `checkout`. `referralCode` is the code TicketStudio remembered for the hold's event: unknown, off or another event's is ignored, never an error. `expectedTotalCents` is the total the buyer was shown: when ticketmesh's price differs, the order is refused with 409 `price_changed` and the new quote (error.price-changed). Contract: C5, C18, C27. Sent by ticketmesh: POST /v1/orders (request body, with an Idempotency-Key header). Read by TicketStudio; exported from its zod schemas (src/contracts/http.ts).",
   "type": "object",
   "properties": {
     "holdId": {
@@ -13,6 +13,28 @@
     "paymentToken": {
       "type": "string",
       "pattern": "^tok_[a-z0-9_]{1,32}$"
+    },
+    "checkout": {
+      "type": "object",
+      "properties": {
+        "returnUrl": {
+          "type": "string",
+          "maxLength": 300,
+          "pattern": "^https?:\\/\\/[A-Za-z0-9.-]+(:[0-9]{1,5})?\\/[^\\s{}?#]*\\{orderId\\}[^\\s{}?#]*$"
+        },
+        "locale": {
+          "type": "string",
+          "enum": [
+            "en",
+            "es"
+          ]
+        }
+      },
+      "required": [
+        "returnUrl",
+        "locale"
+      ],
+      "additionalProperties": false
     },
     "referralCode": {
       "type": "string",

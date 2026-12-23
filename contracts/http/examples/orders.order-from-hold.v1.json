@@ -1,6 +1,9 @@
 {
   "holdId": "f0000000-0000-4000-8000-000000000001",
-  "paymentToken": "tok_ok",
+  "checkout": {
+    "returnUrl": "http://localhost:4173/es/orders/{orderId}",
+    "locale": "es"
+  },
   "referralCode": "RADIO-K7Q",
   "expectedTotalCents": 4000
 }

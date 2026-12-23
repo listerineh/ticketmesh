@@ -1,6 +1,7 @@
 """The payment saga: what an order becomes once payments reports, and what
 happens to orders nobody pays for.
 
+    awaiting_payment --action required------------> awaiting_payment, with the payment page (C27)
     awaiting_payment --succeeded, seats confirmed--> paid
     awaiting_payment --succeeded, hold lapsed-----> refunding --refunded--> refunded
     awaiting_payment --failed, hold released------> cancelled
@@ -32,10 +33,12 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from orders.events import (
+    PAYMENT_ACTION_REQUIRED_SUBJECT,
     PAYMENT_FAILED_SUBJECT,
     PAYMENT_REFUNDED_SUBJECT,
     PAYMENT_SUCCEEDED_SUBJECT,
     REFUND_REQUESTED_SUBJECT,
+    PaymentActionRequired,
     PaymentData,
     PaymentFailed,
     PaymentRefunded,
@@ -122,6 +125,8 @@ class PaymentSaga:
 
     async def process(self, subject: str, data: bytes, *, attempt: int = 1) -> Result:
         try:
+            if subject == PAYMENT_ACTION_REQUIRED_SUBJECT:
+                return await self._page_open(PaymentActionRequired.model_validate_json(data))
             if subject == PAYMENT_SUCCEEDED_SUBJECT:
                 ev: PaymentSucceeded | PaymentFailed | PaymentRefunded = PaymentSucceeded.model_validate_json(data)
             elif subject == PAYMENT_FAILED_SUBJECT:
@@ -141,13 +146,7 @@ class PaymentSaga:
     async def _apply(self, subject: str, ev: PaymentSucceeded | PaymentFailed | PaymentRefunded) -> Result:
         msg_id, d = str(ev.id), ev.data
         async with self._sessions.begin() as s:
-            recorded = await s.execute(
-                insert(InboxMessage)
-                .values(message_id=ev.id, subject=subject)
-                .on_conflict_do_nothing()
-                .returning(InboxMessage.message_id)
-            )
-            if recorded.first() is None:
+            if not await self._record(s, ev.id, subject):
                 return Result(Outcome.ACK, msg_id, duplicate=True)
             order = await s.get(Order, d.order_id, with_for_update=True)
             if order is None:
@@ -166,6 +165,30 @@ class PaymentSaga:
             if changed:
                 log.info("order settled", order_id=str(order.id), status=order.status, payment_id=str(d.payment_id))
         return Result(Outcome.ACK, msg_id, duplicate=not changed)
+
+    async def _record(self, s: AsyncSession, message_id: uuid.UUID, subject: str) -> bool:
+        recorded = await s.execute(
+            insert(InboxMessage)
+            .values(message_id=message_id, subject=subject)
+            .on_conflict_do_nothing()
+            .returning(InboxMessage.message_id)
+        )
+        return recorded.first() is not None
+
+    async def _page_open(self, ev: PaymentActionRequired) -> Result:
+        """The provider's page is ready: the buyer finds its link on the order. One
+        that comes after the order ended is dropped, as nobody should pay it."""
+        msg_id, d = str(ev.id), ev.data
+        async with self._sessions.begin() as s:
+            if not await self._record(s, ev.id, PAYMENT_ACTION_REQUIRED_SUBJECT):
+                return Result(Outcome.ACK, msg_id, duplicate=True)
+            order = await s.get(Order, d.order_id, with_for_update=True)
+            if order is None:
+                raise PoisonMessageError(f"no order {d.order_id}")
+            waiting = order.status == OrderStatus.AWAITING_PAYMENT
+            if waiting:
+                order.payment_url = d.url
+        return Result(Outcome.ACK, msg_id, duplicate=not waiting)
 
     async def _succeeded(self, s: AsyncSession, order: Order, d: PaymentData) -> bool:
         match order.status:
