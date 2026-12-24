@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 from urllib.parse import parse_qs
 
 import httpx
@@ -13,6 +14,8 @@ from payments.providers import (
     PaidSession,
     ProviderRefusedError,
     ProviderUnavailableError,
+    Refund,
+    RefundStatus,
     SessionRequest,
     SessionStatus,
 )
@@ -183,21 +186,73 @@ async def test_a_session_we_cannot_read_is_asked_for_again() -> None:
         await provider(200, {"id": "cs_1"}).read_session("cs_1")
 
 
+def refund_object(status: str, ref: str = "re_1") -> dict[str, Any]:
+    return {
+        "id": ref,
+        "object": "refund",
+        "amount": 3500,
+        "currency": "usd",
+        "payment_intent": "pi_1",
+        "status": status,
+    }
+
+
+REFUND = Refund(ref="re_1", payment_ref="pi_1", amount_cents=3500, currency="USD", status=RefundStatus.SUCCEEDED)
+
+
 async def test_refunds_the_payment_behind_the_session() -> None:
     seen: list[httpx.Request] = []
-    p = provider(200, {"id": "re_1", "status": "succeeded"}, seen)
-    assert await p.refund(idempotency_key="refund-1", charge_ref="pi_1", amount_cents=3500) == "re_1"
+    p = provider(200, refund_object("succeeded"), seen)
+    assert await p.refund(idempotency_key="refund-1", charge_ref="pi_1", amount_cents=3500) == REFUND
     assert parse_qs(seen[0].content.decode()) == {"payment_intent": ["pi_1"], "amount": ["3500"]}
     assert seen[0].headers["idempotency-key"] == "refund-1"
 
 
-async def test_a_refund_already_made_is_done_and_a_failed_one_is_not() -> None:
-    done = provider(400, {"error": {"type": "invalid_request_error", "code": "charge_already_refunded"}})
-    assert await done.refund(idempotency_key="refund-1", charge_ref="pi_1", amount_cents=3500)
+@pytest.mark.parametrize(
+    ("said", "status"),
+    [
+        ("succeeded", RefundStatus.SUCCEEDED),
+        ("pending", RefundStatus.PENDING),
+        ("requires_action", RefundStatus.PENDING),
+        ("failed", RefundStatus.FAILED),
+        ("canceled", RefundStatus.FAILED),
+    ],
+)
+async def test_a_refund_is_what_the_provider_says_it_is(said: str, status: RefundStatus) -> None:
+    seen: list[httpx.Request] = []
+    p = provider(200, refund_object(said), seen)
+    assert (await p.refund(idempotency_key="refund-1", charge_ref="pi_1", amount_cents=3500)).status == status
+    assert (await p.read_refund("re_1")).status == status
+    assert seen[1].method == "GET" and seen[1].url.path == "/v1/refunds/re_1"
+
+
+async def test_a_refund_we_cannot_read_is_asked_for_again() -> None:
+    for body in (refund_object("lost"), {"id": "re_1"}):
+        with pytest.raises(ProviderUnavailableError):
+            await provider(200, body).read_refund("re_1")
+
+
+def already_refunded(refunds: list[dict[str, Any]], seen: list[httpx.Request]) -> StripeProvider:
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"object": "list", "data": refunds})
+        return httpx.Response(400, json={"error": {"type": "invalid_request_error", "code": "charge_already_refunded"}})
+
+    return StripeProvider(
+        httpx.AsyncClient(transport=httpx.MockTransport(answer)), api_url="http://psp.test", secret_key=KEY
+    )
+
+
+async def test_a_refund_already_made_is_read_not_assumed() -> None:
+    """The provider forgets a key after a day, and that first refund may still be waiting."""
+    seen: list[httpx.Request] = []
+    p = already_refunded([refund_object("pending", "re_0")], seen)
+    made = await p.refund(idempotency_key="refund-1", charge_ref="pi_1", amount_cents=3500)
+    assert (made.ref, made.status) == ("re_0", RefundStatus.PENDING)
+    assert seen[1].url.path == "/v1/refunds" and dict(seen[1].url.params) == {"payment_intent": "pi_1", "limit": "1"}
     with pytest.raises(ProviderUnavailableError):
-        await provider(200, {"id": "re_1", "status": "failed"}).refund(
-            idempotency_key="refund-1", charge_ref="pi_1", amount_cents=3500
-        )
+        await already_refunded([], []).refund(idempotency_key="refund-1", charge_ref="pi_1", amount_cents=3500)
 
 
 def sign(body: bytes, at: int = NOW, secret: str = SECRET) -> str:

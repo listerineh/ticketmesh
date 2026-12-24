@@ -1,6 +1,6 @@
 // Package psp is a stand-in for the few Stripe calls ticketmesh's payments
 // service makes (ADR 0016): create, read and expire a Checkout Session, refund
-// its payment and read the refund. Shapes and error codes follow docs.stripe.com, read on
+// its payment, and read that refund or list the last. Shapes and error codes follow docs.stripe.com, read on
 // 2026-12-23; anything payments does not send is refused rather than ignored,
 // so a call the stand-in cannot imitate fails here and not against Stripe.
 package psp
@@ -48,6 +48,7 @@ func (sb *Sandbox) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/checkout/sessions/{id}", sb.api(sb.readSession))
 	mux.HandleFunc("POST /v1/checkout/sessions/{id}/expire", sb.api(sb.expireSession))
 	mux.HandleFunc("POST /v1/refunds", sb.api(sb.createRefund))
+	mux.HandleFunc("GET /v1/refunds", sb.api(sb.lastRefund))
 	mux.HandleFunc("GET /v1/refunds/{id}", sb.api(sb.readRefund))
 	mux.HandleFunc("GET /pay/{id}", sb.showPage)
 	mux.HandleFunc("POST /pay/{id}", sb.act)

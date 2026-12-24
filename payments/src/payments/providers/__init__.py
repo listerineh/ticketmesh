@@ -77,8 +77,23 @@ class SessionView:
     paid: PaidSession | None = None  # set when, and only when, the status is PAID
 
 
+class RefundStatus(StrEnum):
+    PENDING = "pending"  # the provider has it; it can take days
+    SUCCEEDED = "succeeded"  # the money went back, though it may still fail later
+    FAILED = "failed"  # the money came back to us; the same refund never moves again
+
+
+@dataclass(frozen=True)
+class Refund:
+    ref: str
+    payment_ref: str  # the charge it gives back
+    amount_cents: int
+    currency: str
+    status: RefundStatus
+
+
 class Refunds(Protocol):
-    async def refund(self, *, idempotency_key: str, charge_ref: str, amount_cents: int) -> str: ...
+    async def refund(self, *, idempotency_key: str, charge_ref: str, amount_cents: int) -> Refund: ...
 
 
 class TokenProvider(Refunds, Protocol):
@@ -98,3 +113,5 @@ class HostedProvider(Refunds, Protocol):
         """No one can pay it from here on: EXPIRED or UNKNOWN, or PAID when the
         buyer got there first. Never OPEN: that raises. Closing it again answers the same."""
         ...
+
+    async def read_refund(self, ref: str) -> Refund: ...

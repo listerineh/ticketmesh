@@ -1,11 +1,11 @@
 """Stripe's Checkout over its REST API: the calls we use and the webhook's
 signature (docs.stripe.com, read 2026-12-23). No SDK: httpx is already here,
-and this is four calls and one HMAC. psp-sandbox answers the same calls
+and this is six calls and one HMAC. psp-sandbox answers the same calls
 locally and in CI (ADR 0016); only the address and the keys differ."""
 
 import hashlib
 import hmac
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 import httpx
@@ -15,6 +15,8 @@ from payments.providers import (
     PaidSession,
     ProviderRefusedError,
     ProviderUnavailableError,
+    Refund,
+    RefundStatus,
     Session,
     SessionRequest,
     SessionStatus,
@@ -28,6 +30,7 @@ TOLERANCE_S = 300
 # Another request with the same idempotency key is still running, or we are asked to slow down.
 TRANSIENT = {409, 429}
 SESSIONS = "/v1/checkout/sessions"
+REFUNDS = "/v1/refunds"
 
 
 class CheckoutSession(BaseModel):
@@ -55,6 +58,28 @@ class CheckoutSession(BaseModel):
             )
             return SessionView(SessionStatus.PAID, paid)
         return SessionView(SessionStatus.EXPIRED if self.status == "expired" else SessionStatus.OPEN)
+
+
+class RefundObject(BaseModel):
+    """A Refund: the same object in an answer and in a webhook."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True, hide_input_in_errors=True)
+
+    id: str
+    payment_intent: str | None  # null for a charge made without one, which we never make
+    amount: Annotated[int, Field(strict=True)]
+    currency: str
+    status: Literal["pending", "requires_action", "succeeded", "failed", "canceled"]
+
+    def view(self) -> Refund:
+        match self.status:
+            case "succeeded":
+                status = RefundStatus.SUCCEEDED
+            case "failed" | "canceled":
+                status = RefundStatus.FAILED
+            case _:
+                status = RefundStatus.PENDING
+        return Refund(self.id, self.payment_intent or "", self.amount, self.currency.upper(), status)
 
 
 class StripeProvider:
@@ -105,19 +130,25 @@ class StripeProvider:
                 raise
             return view
 
-    async def refund(self, *, idempotency_key: str, charge_ref: str, amount_cents: int) -> str:
+    async def refund(self, *, idempotency_key: str, charge_ref: str, amount_cents: int) -> Refund:
         try:
             body = await self._post(
-                "/v1/refunds",
+                REFUNDS,
                 {"payment_intent": charge_ref, "amount": str(amount_cents)},
                 idempotency_key=idempotency_key,
             )
         except AlreadyRefundedError:
-            # The provider forgets a key after a day; the money went back the first time.
-            return charge_ref
-        if body.get("status") not in ("succeeded", "pending"):
-            raise ProviderUnavailableError(f"refund {body.get('status')}")
-        return str(body.get("id"))
+            # The provider forgets a key after a day. That first refund may still wait, or have
+            # failed since, so it is read and not assumed. The most recent comes first.
+            last = {"payment_intent": charge_ref, "limit": "1"}
+            data = (await self._call("GET", REFUNDS, name="list refunds", params=last)).get("data")
+            if not isinstance(data, list) or not data:
+                raise ProviderUnavailableError("a refund already made is not in the list") from None
+            body = data[0]
+        return _refund(body)
+
+    async def read_refund(self, ref: str) -> Refund:
+        return _refund(await self._call("GET", f"{REFUNDS}/{quote(ref, safe='')}", name="read refund"))
 
     async def _post(self, path: str, form: dict[str, str], *, idempotency_key: str) -> dict[str, Any]:
         return await self._call("POST", path, name=path, form=form, idempotency_key=idempotency_key)
@@ -129,6 +160,7 @@ class StripeProvider:
         *,
         name: str,
         form: dict[str, str] | None = None,
+        params: dict[str, str] | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """`name` is what an error says: a path may hold a session's id, and
@@ -137,7 +169,9 @@ class StripeProvider:
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
         try:
-            resp = await self._http.request(method, self._url + path, data=form, headers=headers, timeout=TIMEOUT_S)
+            resp = await self._http.request(
+                method, self._url + path, data=form, params=params, headers=headers, timeout=TIMEOUT_S
+            )
         except httpx.HTTPError as e:
             raise ProviderUnavailableError(f"{name}: {type(e).__name__}") from e
         try:
@@ -174,6 +208,13 @@ def _view(body: dict[str, Any]) -> SessionView:
         return CheckoutSession.model_validate(body).view()
     except ValidationError as e:
         raise ProviderUnavailableError("the provider's session is not one we can read") from e
+
+
+def _refund(body: Any) -> Refund:
+    try:
+        return RefundObject.model_validate(body).view()
+    except ValidationError as e:
+        raise ProviderUnavailableError("the provider's refund is not one we can read") from e
 
 
 def signed_by_stripe(header: str, body: bytes, *, secret: str, now: float) -> bool:

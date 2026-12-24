@@ -18,13 +18,14 @@ from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from payments.processor import PaidEvent, WebhookMismatchError
-from payments.providers.stripe import CheckoutSession, signed_by_stripe
+from payments.processor import PaidEvent, RefundEvent, WebhookMismatchError
+from payments.providers.stripe import CheckoutSession, RefundObject, signed_by_stripe
 
 log = structlog.get_logger("payments.webhooks")
 
 MAX_BODY = 256 * 1024
 COMPLETED = "checkout.session.completed"
+REFUND_EVENTS = {"refund.created", "refund.updated", "refund.failed"}
 
 
 class Event(BaseModel):
@@ -38,12 +39,27 @@ class Event(BaseModel):
     data: dict[str, Any]
 
 
+def _told(event: Event) -> PaidEvent | RefundEvent | None:
+    """None for an event we do not use."""
+    body = event.data.get("object")
+    if event.type == COMPLETED:
+        paid = CheckoutSession.model_validate(body).view().paid
+        # Finished without the money: nothing to settle.
+        return None if paid is None else PaidEvent(**asdict(paid), event_id=event.id, event_type=event.type)
+    if event.type in REFUND_EVENTS:
+        refund = RefundObject.model_validate(body).view()
+        if refund.payment_ref:
+            return RefundEvent(**asdict(refund), event_id=event.id, event_type=event.type)
+    return None
+
+
 def _error(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
 
 
 def router(
     settle: Callable[[PaidEvent], Awaitable[bool]],
+    follow: Callable[[RefundEvent], Awaitable[bool]],
     *,
     secret: str,
     after: Callable[[], Awaitable[Any]] | None = None,
@@ -63,21 +79,19 @@ def router(
             return _error(400, "invalid_signature", "bad or old signature")
         try:
             event = Event.model_validate_json(body)
-            if event.type != COMPLETED:
-                return JSONResponse({"received": True})
-            paid = CheckoutSession.model_validate(event.data.get("object")).view().paid
+            told = _told(event)
         except ValidationError as e:
             log.error("webhook refused: not an event we can read", err=str(e))
             return _error(400, "invalid_event", "not a test-mode event we can read")
-        if paid is None:
-            return JSONResponse({"received": True})  # finished without the money: nothing to settle
+        if told is None:
+            return JSONResponse({"received": True})
         try:
-            settled = await settle(PaidEvent(**asdict(paid), event_id=event.id, event_type=event.type))
+            changed = await (settle(told) if isinstance(told, PaidEvent) else follow(told))
         except WebhookMismatchError as e:
             log.error("webhook not applied", event_id=event.id, err=str(e))
             return _error(500, "payment_mismatch", "no such payment here yet")
-        log.info("webhook taken", event_id=event.id, settled=settled)
-        if settled and after is not None:
+        log.info("webhook taken", event_id=event.id, type=event.type, changed=changed)
+        if changed and after is not None:
             try:
                 await after()
             except Exception:

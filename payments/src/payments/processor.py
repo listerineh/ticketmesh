@@ -15,7 +15,8 @@ An expired order (orders.order.expired) closes its page: see _expire. The buyer
 may have paid first, so the provider's answer decides, never our clock.
 
 A refund (orders.refund.requested) follows the same shape, keyed by the
-payment id, and only moves a payment from succeeded to refunded.
+payment id. The payment is refunding until the provider says the money went
+back, which can take days: a webhook (follow_event) or the check (follow) tells.
 """
 
 import json
@@ -59,6 +60,8 @@ from payments.providers import (
     PaidSession,
     ProviderRefusedError,
     ProviderUnavailableError,
+    Refund,
+    RefundStatus,
     SessionRequest,
     SessionStatus,
     SessionView,
@@ -78,6 +81,13 @@ MIN_CHARGE_CENTS = 50
 # A session cannot be asked to end in under 30 minutes, longer than a hold lasts. The spare
 # minute covers our clocks. _expire closes it long before that, when the order expires.
 SESSION_OUTLIVES_HOLD = timedelta(minutes=31)
+# The only way a refund goes, and what the provider's word makes of the payment.
+REFUND_STEPS = (PaymentStatus.REFUNDING, PaymentStatus.REFUNDED, PaymentStatus.REFUND_FAILED)
+REFUNDED_AS = {
+    RefundStatus.PENDING: PaymentStatus.REFUNDING,
+    RefundStatus.SUCCEEDED: PaymentStatus.REFUNDED,
+    RefundStatus.FAILED: PaymentStatus.REFUND_FAILED,
+}
 # What the page says is being bought when the message does not name the event.
 DESCRIPTION = {"en": "Tickets", "es": "Entradas"}
 
@@ -110,12 +120,20 @@ class PoisonMessageError(Exception):
 
 
 class WebhookMismatchError(Exception):
-    """A paid session that fits no payment here (yet)."""
+    """A paid session, or a refund, that fits no payment here (yet)."""
 
 
 @dataclass(frozen=True)
 class PaidEvent(PaidSession):
     """What a verified webhook says: this session was paid."""
+
+    event_id: str
+    event_type: str
+
+
+@dataclass(frozen=True)
+class RefundEvent(Refund):
+    """What a verified webhook says about a refund."""
 
     event_id: str
     event_type: str
@@ -446,38 +464,89 @@ class Processor:
         return True
 
     async def _refund(self, ev: RefundRequested) -> Result:
+        """Written as refunding before the provider is called, so a webhook
+        about the refund always finds a payment that expects it. Only what the
+        provider answers moves it on: see _move_refund."""
         msg_id, d = str(ev.id), ev.data
-        async with self._sessions() as s:
+        async with self._sessions.begin() as s:
             if await self._seen(s, ev.id):
                 return Result(Outcome.ACK, msg_id, duplicate=True)
-            payment = await s.get(Payment, d.payment_id)
-        if payment is None or payment.order_id != d.order_id:
-            raise PoisonMessageError(f"no payment {d.payment_id} for order {d.order_id}")
-        if (payment.amount_cents, payment.currency) != (d.amount_cents, d.currency):
-            raise PoisonMessageError("refund amount does not match the payment")
-        if payment.status in (PaymentStatus.FAILED, PaymentStatus.PENDING, PaymentStatus.EXPIRED):
-            raise PoisonMessageError(f"a {payment.status} payment has nothing to refund")
-
-        if payment.status == PaymentStatus.SUCCEEDED:
-            assert payment.provider_ref
+            payment = await s.get(Payment, d.payment_id, with_for_update=True)
+            if payment is None or payment.order_id != d.order_id:
+                raise PoisonMessageError(f"no payment {d.payment_id} for order {d.order_id}")
+            if (payment.amount_cents, payment.currency) != (d.amount_cents, d.currency):
+                raise PoisonMessageError("refund amount does not match the payment")
+            if payment.status in (PaymentStatus.FAILED, PaymentStatus.PENDING, PaymentStatus.EXPIRED):
+                raise PoisonMessageError(f"a {payment.status} payment has nothing to refund")
             provider = self._tokens if payment.session_ref is None else self._hosted
             if provider is None:
                 raise PoisonMessageError("the provider that took this payment is not configured")
-            await provider.refund(
-                idempotency_key=f"refund-{payment.id}", charge_ref=payment.provider_ref, amount_cents=d.amount_cents
-            )
+            asked = payment.status == PaymentStatus.REFUNDING and payment.refund_ref is None
+            if payment.status != PaymentStatus.SUCCEEDED and not asked:
+                # Another message got the provider's answer. A refund that failed is not made
+                # again here either: a person does it, at the provider.
+                await self._record(s, ev.id, REFUND_REQUESTED_SUBJECT)
+                return Result(Outcome.ACK, msg_id, duplicate=True)
+            payment.status = PaymentStatus.REFUNDING
+            assert payment.provider_ref
+            charge_ref = payment.provider_ref
+
+        refund = await provider.refund(
+            idempotency_key=f"refund-{d.payment_id}", charge_ref=charge_ref, amount_cents=d.amount_cents
+        )
 
         async with self._sessions.begin() as s:
             if not await self._record(s, ev.id, REFUND_REQUESTED_SUBJECT):
                 return Result(Outcome.ACK, msg_id, duplicate=True)
-            moved = await s.execute(
-                update(Payment)
-                .where(Payment.id == payment.id, Payment.status == PaymentStatus.SUCCEEDED)
-                .values(status=PaymentStatus.REFUNDED)
-                .returning(Payment.id)
-            )
-            if moved.first() is None:
-                return Result(Outcome.ACK, msg_id, duplicate=True)  # already refunded
-            payment.status = PaymentStatus.REFUNDED
+            payment = await s.get_one(Payment, d.payment_id, with_for_update=True)
+            moved = self._move_refund(s, payment, refund)
+        return Result(Outcome.ACK, msg_id, duplicate=not moved)
+
+    async def follow_event(self, refund: RefundEvent) -> bool:
+        """What a verified webhook says about a refund. It names the provider's
+        payment and not ours; a refund made from its dashboard has an id we
+        have never seen. False when there was nothing left to do."""
+        async with self._sessions.begin() as s:
+            if not await self._record(s, uuid.uuid5(PAYMENT_NAMESPACE, refund.event_id), f"stripe.{refund.event_type}"):
+                return False
+            # Raising from here on rolls the inbox row back too, so the provider's next try is read again.
+            payment = (
+                await s.execute(
+                    select(Payment)
+                    .where(Payment.provider_ref == refund.payment_ref, Payment.session_ref.is_not(None))
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if payment is None:
+                raise WebhookMismatchError("a refund of no payment here")
+            if (payment.amount_cents, payment.currency) != (refund.amount_cents, refund.currency):
+                raise WebhookMismatchError(f"payment {payment.id} was refunded for another amount")
+            return self._move_refund(s, payment, refund)
+
+    async def follow(self, payment_id: uuid.UUID, refund: Refund) -> bool:
+        """What the provider answers when the check asks about a refund."""
+        async with self._sessions.begin() as s:
+            return self._move_refund(s, await s.get_one(Payment, payment_id, with_for_update=True), refund)
+
+    def _move_refund(self, s: AsyncSession, payment: Payment, refund: Refund) -> bool:
+        """Called with the payment's row locked. A refund only moves forward,
+        waiting to done to failed, so news in any order, or twice, ends the same."""
+        if payment.status not in REFUND_STEPS:
+            log.error("a refund nobody here asked for", payment_id=str(payment.id), status=payment.status)
+            return False
+        status = REFUNDED_AS[refund.status]
+        if payment.refund_ref == refund.ref:
+            if REFUND_STEPS.index(status) <= REFUND_STEPS.index(PaymentStatus(payment.status)):
+                return False
+        elif payment.refund_ref is not None:
+            # Another refund of the same payment: the provider takes one only after the last one failed.
+            if status == PaymentStatus.REFUND_FAILED or payment.status == PaymentStatus.REFUNDED:
+                return False
+            if payment.status == PaymentStatus.REFUNDING:
+                raise WebhookMismatchError(f"payment {payment.id} still waits for another refund")
+        payment.refund_ref, payment.status, payment.checked_at = refund.ref, status, None
+        if status == PaymentStatus.REFUNDED:
             self._emit(s, REFUNDED_SUBJECT, payment_refunded(payment, self._clock()))
-        return Result(Outcome.ACK, msg_id)
+        elif status == PaymentStatus.REFUND_FAILED:
+            log.error("refund failed: a person must make it again", payment_id=str(payment.id))
+        return True

@@ -165,3 +165,30 @@ func TestThePageOffersNoTestAction(t *testing.T) {
 		t.Fatal("the page offers an action only for tests")
 	}
 }
+
+func TestThePaymentsLastRefundIsListed(t *testing.T) {
+	f := start(t)
+	f.sb.settle = 50 * time.Millisecond
+	intent := f.paid("approve_refund_fails")
+	list := func(query string) (int, []any) {
+		status, body := f.call("GET", "/v1/refunds?"+query, nil, "")
+		data, _ := body["data"].([]any)
+		return status, data
+	}
+	if status, data := list("limit=1&payment_intent=" + intent); status != http.StatusOK || len(data) != 0 {
+		t.Fatalf("%d %v", status, data)
+	}
+	f.refund(intent, "refund-1")
+	f.event("refund.created")
+	f.event("refund.failed")
+	_, second := f.refund(intent, "refund-2")
+	status, data := list("limit=1&payment_intent=" + intent)
+	if status != http.StatusOK || len(data) != 1 || data[0].(map[string]any)["id"] != second["id"] {
+		t.Fatalf("%d %v, want %v", status, data, second["id"])
+	}
+	for _, query := range []string{"limit=1", "limit=5&payment_intent=" + intent, "limit=1&charge=ch_1&payment_intent=" + intent} {
+		if status, _ := list(query); status != http.StatusBadRequest {
+			t.Errorf("%s: %d", query, status)
+		}
+	}
+}

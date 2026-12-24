@@ -127,6 +127,26 @@ func (sb *Sandbox) moveRefund(r *refund, status string) {
 	sb.hooks.send(kind, r.view(status), sb.now())
 }
 
+// lastRefund lists a payment's most recent refund, the only list payments asks for.
+func (sb *Sandbox) lastRefund(r *http.Request) (any, *apiError) {
+	query := r.URL.Query()
+	intent := query.Get("payment_intent")
+	if len(query) != 2 || query.Get("limit") != "1" || intent == "" {
+		return nil, invalid("", "The sandbox only lists the last refund of one payment_intent.")
+	}
+	sb.store.mu.Lock()
+	defer sb.store.mu.Unlock()
+	s, ok := sb.store.byIntent[intent]
+	if !ok {
+		return nil, missing("payment_intent", intent)
+	}
+	data := []refundJSON{}
+	if s.Refund != nil {
+		data = append(data, s.Refund.view(s.Refund.Status))
+	}
+	return map[string]any{"object": "list", "url": "/v1/refunds", "has_more": false, "data": data}, nil
+}
+
 func (sb *Sandbox) readRefund(r *http.Request) (any, *apiError) {
 	sb.store.mu.Lock()
 	defer sb.store.mu.Unlock()

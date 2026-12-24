@@ -23,10 +23,12 @@ from payments import db
 from payments.checker import Checker
 from payments.models import InboxMessage, OutboxMessage, Payment, PaymentStatus
 from payments.outbox import Relay
-from payments.processor import Outcome, PaidEvent, Processor, WebhookMismatchError, payment_id_for
+from payments.processor import Outcome, PaidEvent, Processor, RefundEvent, WebhookMismatchError, payment_id_for
 from payments.providers import (
     PaidSession,
     ProviderUnavailableError,
+    Refund,
+    RefundStatus,
     Session,
     SessionRequest,
     SessionStatus,
@@ -260,6 +262,7 @@ class FakeHosted:
         self.read: list[str] = []
         self.ended: dict[str, SessionView] = {}  # by session: how it ended, once it has
         self.down = False
+        self.refund_status = RefundStatus.SUCCEEDED
 
     async def open_session(self, request: SessionRequest) -> Session:
         self.requests.append(request)
@@ -285,9 +288,25 @@ class FakeHosted:
             raise ProviderUnavailableError("timeout")
         return self.ended.setdefault(ref, SessionView(SessionStatus.EXPIRED))
 
-    async def refund(self, *, idempotency_key: str, charge_ref: str, amount_cents: int) -> str:
+    async def refund(self, *, idempotency_key: str, charge_ref: str, amount_cents: int) -> Refund:
         self.refunds.append(charge_ref)
-        return "re_1"
+        await asyncio.sleep(0)
+        if self.down:
+            raise ProviderUnavailableError("timeout")
+        return a_refund(self.refund_status)
+
+    async def read_refund(self, ref: str) -> Refund:
+        self.read.append(ref)
+        return a_refund(self.refund_status, ref)
+
+
+def a_refund(status: RefundStatus, ref: str = "re_1") -> Refund:
+    return Refund(ref=ref, payment_ref="pi_1", amount_cents=5000, currency="USD", status=status)
+
+
+def refund_said(status: RefundStatus, event_id: str, ref: str = "re_1", **change: Any) -> RefundEvent:
+    fields = {"ref": ref, "payment_ref": "pi_1", "amount_cents": 5000, "currency": "USD", "status": status}
+    return RefundEvent(event_id=event_id, event_type="refund.updated", **{**fields, **change})
 
 
 def hosted_processor(
@@ -554,7 +573,7 @@ def checker(
 ) -> Checker:
     """One that runs `in_s` seconds from now: a payment is created at the database's time."""
     now = datetime.now(UTC) + timedelta(seconds=in_s)
-    return Checker(sessions, provider, p.conclude, pause_s=0, clock=lambda: now)
+    return Checker(sessions, provider, p.conclude, p.follow, pause_s=0, clock=lambda: now)
 
 
 async def test_a_lost_webhook_is_found_by_asking(sessions: async_sessionmaker[AsyncSession]) -> None:
@@ -651,3 +670,125 @@ async def test_a_paid_session_that_does_not_fit_changes_nothing(sessions: async_
     assert await checker(sessions, p, provider).run_once() == 1
     assert (await stored(sessions, order)).status == PaymentStatus.PENDING
     assert await subjects(sessions) == ["action_required"]
+
+
+# --- Refunded means the provider gave the money back (F7 slice c) ---
+
+
+async def paid_order(sessions: async_sessionmaker[AsyncSession], provider: FakeHosted) -> tuple[Processor, uuid.UUID]:
+    order = uuid.uuid4()
+    p = hosted_processor(sessions, provider)
+    await p.process(PLACED, placed(order, None, checkout=CHECKOUT))
+    await p.settle(paid_session(order))
+    return p, order
+
+
+async def test_a_refund_that_waits_is_not_refunded_yet(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider = FakeHosted()
+    provider.refund_status = RefundStatus.PENDING
+    p, order = await paid_order(sessions, provider)
+    msg = refund(order)
+    first = await p.process(REFUND, msg)
+    assert first.outcome == Outcome.ACK and not first.duplicate
+    pay = await stored(sessions, order)
+    assert pay.status == PaymentStatus.REFUNDING and pay.refund_ref == "re_1"
+    assert await subjects(sessions) == ["action_required", "succeeded"]
+    assert (await p.process(REFUND, msg)).duplicate and (await p.process(REFUND, refund(order))).duplicate
+    assert provider.refunds == ["pi_1"], "one refund, whoever asks again"
+
+    # Its webhook twenty times, as one event and as others about the same refund.
+    ids = ["evt_a"] * 10 + [f"evt_b{i}" for i in range(10)]
+    moved = await asyncio.gather(*(p.follow_event(refund_said(RefundStatus.SUCCEEDED, i)) for i in ids))
+    assert moved.count(True) == 1
+    assert (await stored(sessions, order)).status == PaymentStatus.REFUNDED
+    assert await subjects(sessions) == ["action_required", "succeeded", "refunded"]
+    assert not await p.follow_event(refund_said(RefundStatus.PENDING, "evt_late")), "an old webhook moves nothing back"
+    assert (await stored(sessions, order)).status == PaymentStatus.REFUNDED
+
+
+async def test_a_webhook_that_beats_our_own_write(sessions: async_sessionmaker[AsyncSession]) -> None:
+    class Fast(FakeHosted):
+        async def refund(self, *, idempotency_key: str, charge_ref: str, amount_cents: int) -> Refund:
+            made = await super().refund(
+                idempotency_key=idempotency_key, charge_ref=charge_ref, amount_cents=amount_cents
+            )
+            assert await p.follow_event(refund_said(RefundStatus.SUCCEEDED, "evt_fast"))
+            return made
+
+    provider = Fast()
+    provider.refund_status = RefundStatus.PENDING  # what the provider said first arrives last
+    p, order = await paid_order(sessions, provider)
+    assert (await p.process(REFUND, refund(order))).outcome == Outcome.ACK
+    assert (await stored(sessions, order)).status == PaymentStatus.REFUNDED
+    assert (await subjects(sessions)).count("refunded") == 1
+
+
+async def test_a_refund_the_provider_could_not_take_is_sent_again(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider = FakeHosted()
+    p, order = await paid_order(sessions, provider)
+    msg = refund(order)
+    provider.down = True
+    assert (await p.process(REFUND, msg)).outcome == Outcome.RETRY
+    pay = await stored(sessions, order)
+    assert pay.status == PaymentStatus.REFUNDING and pay.refund_ref is None
+    provider.down = False
+    again = await p.process(REFUND, msg, attempt=2)
+    assert again.outcome == Outcome.ACK and not again.duplicate
+    assert (await stored(sessions, order)).status == PaymentStatus.REFUNDED and len(provider.refunds) == 2
+
+
+@pytest.mark.parametrize("first", [RefundStatus.SUCCEEDED, RefundStatus.PENDING, RefundStatus.FAILED])
+async def test_a_refund_that_fails_is_made_again_by_a_person(
+    sessions: async_sessionmaker[AsyncSession], first: RefundStatus
+) -> None:
+    provider = FakeHosted()
+    provider.refund_status = first
+    p, order = await paid_order(sessions, provider)
+    with capture_logs() as logs:
+        await p.process(REFUND, refund(order))
+        await p.follow_event(refund_said(RefundStatus.FAILED, "evt_failed"))
+    assert (await stored(sessions, order)).status == PaymentStatus.REFUND_FAILED
+    assert [e["event"] for e in logs if e["log_level"] == "error"] == ["refund failed: a person must make it again"]
+    assert (await p.process(REFUND, refund(order))).duplicate and len(provider.refunds) == 1, "we do not try again"
+    assert not await p.follow_event(refund_said(RefundStatus.SUCCEEDED, "evt_old")), "the failed one stays failed"
+
+    # From the provider's dashboard: another refund of the same payment, which waits first.
+    assert await p.follow_event(refund_said(RefundStatus.PENDING, "evt_2a", "re_2"))
+    assert (await stored(sessions, order)).status == PaymentStatus.REFUNDING
+    assert not await p.follow_event(refund_said(RefundStatus.FAILED, "evt_again")), "the first one's, once more"
+    assert await p.follow_event(refund_said(RefundStatus.SUCCEEDED, "evt_2b", "re_2"))
+    pay = await stored(sessions, order)
+    assert pay.status == PaymentStatus.REFUNDED and pay.refund_ref == "re_2"
+    assert (await subjects(sessions)).count("refunded") == (2 if first == RefundStatus.SUCCEEDED else 1)
+
+
+async def test_a_refund_webhook_that_does_not_fit_changes_nothing(sessions: async_sessionmaker[AsyncSession]) -> None:
+    provider = FakeHosted()
+    p, order = await paid_order(sessions, provider)
+    assert not await p.follow_event(refund_said(RefundStatus.SUCCEEDED, "evt_0")), "no order asked for it"
+    assert (await stored(sessions, order)).status == PaymentStatus.SUCCEEDED
+    provider.refund_status = RefundStatus.PENDING
+    await p.process(REFUND, refund(order))
+    before = await count(sessions, InboxMessage)
+    for wrong in ({"payment_ref": "pi_other"}, {"amount_cents": 1}, {"currency": "EUR"}, {"ref": "re_other"}):
+        with pytest.raises(WebhookMismatchError):
+            await p.follow_event(refund_said(RefundStatus.SUCCEEDED, "evt_1", **wrong))
+    assert await count(sessions, InboxMessage) == before, "it must be read again when it comes back"
+    assert (await stored(sessions, order)).status == PaymentStatus.REFUNDING
+    assert await p.follow_event(refund_said(RefundStatus.SUCCEEDED, "evt_1")), "the same event id, now right"
+
+
+async def test_a_waiting_refund_is_asked_about_after_a_minute_then_hourly(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    provider = FakeHosted()
+    provider.refund_status = RefundStatus.PENDING
+    p, order = await paid_order(sessions, provider)
+    await p.process(REFUND, refund(order))
+    asked = [await checker(sessions, p, provider, in_s=s).run_once() for s in (55, 61, 600, 3600, 3662)]
+    assert asked == [0, 1, 0, 0, 1] and provider.read == ["re_1", "re_1"]
+    provider.refund_status = RefundStatus.SUCCEEDED
+    assert await checker(sessions, p, provider, in_s=8000).run_once() == 1
+    assert (await stored(sessions, order)).status == PaymentStatus.REFUNDED
+    assert (await subjects(sessions)).count("refunded") == 1
+    assert await checker(sessions, p, provider, in_s=90_000).run_once() == 0, "it has ended: nobody asks again"

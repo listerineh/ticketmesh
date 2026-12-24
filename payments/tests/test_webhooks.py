@@ -10,7 +10,8 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from payments.processor import PaidEvent, WebhookMismatchError
+from payments.processor import PaidEvent, RefundEvent, WebhookMismatchError
+from payments.providers import RefundStatus
 from payments.webhooks import MAX_BODY, router
 
 SECRET = "whsec_unit"
@@ -22,9 +23,16 @@ FIXTURE = Path(__file__).parent / "fixtures" / "checkout.session.completed.json"
 class Store:
     def __init__(self, answer: bool | Exception = True) -> None:
         self.answer, self.seen, self.drained = answer, list[PaidEvent](), 0
+        self.refunds: list[RefundEvent] = []
 
     async def settle(self, paid: PaidEvent) -> bool:
         self.seen.append(paid)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+    async def follow(self, refund: RefundEvent) -> bool:
+        self.refunds.append(refund)
         if isinstance(self.answer, Exception):
             raise self.answer
         return self.answer
@@ -43,7 +51,7 @@ async def post(store: Store, ev: Any, *, secret: str = SECRET, at: int = NOW, ta
     body = ev if isinstance(ev, bytes) else json.dumps(ev).encode()
     signature = hmac.new(secret.encode(), f"{at}.".encode() + body, hashlib.sha256).hexdigest()
     app = FastAPI()
-    app.include_router(router(store.settle, secret=SECRET, after=store.drain, clock=lambda: NOW))
+    app.include_router(router(store.settle, store.follow, secret=SECRET, after=store.drain, clock=lambda: NOW))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://payments") as http:
         resp = await http.post(PATH, content=body + tail, headers={"Stripe-Signature": f"t={at},v1={signature}"})
     return resp.status_code
@@ -89,7 +97,7 @@ async def test_an_altered_body_a_wrong_secret_and_an_old_time_go_nowhere() -> No
 
 def _app(store: Store) -> FastAPI:
     app = FastAPI()
-    app.include_router(router(store.settle, secret=SECRET))
+    app.include_router(router(store.settle, store.follow, secret=SECRET))
     return app
 
 
@@ -110,3 +118,52 @@ async def test_a_signed_body_we_cannot_use_is_a_400(ev: Any) -> None:
 async def test_events_we_do_not_use_are_a_200(ev: Any) -> None:
     store = Store()
     assert await post(store, ev) == 200 and store.seen == []
+
+
+def refund_event(kind: str, **change: Any) -> dict[str, Any]:
+    refund = {
+        "id": "re_1",
+        "object": "refund",
+        "amount": 3500,
+        "currency": "usd",
+        "payment_intent": "pi_1",
+        "status": "succeeded",
+    }
+    return {"id": "evt_re", "type": kind, "livemode": False, "data": {"object": {**refund, **change}}}
+
+
+@pytest.mark.parametrize(
+    ("kind", "said", "status"),
+    [
+        ("refund.created", "pending", RefundStatus.PENDING),
+        ("refund.updated", "succeeded", RefundStatus.SUCCEEDED),
+        ("refund.failed", "failed", RefundStatus.FAILED),
+    ],
+)
+async def test_a_refund_is_followed(kind: str, said: str, status: RefundStatus) -> None:
+    store = Store()
+    assert await post(store, refund_event(kind, status=said)) == 200
+    assert store.refunds == [
+        RefundEvent(
+            event_id="evt_re",
+            event_type=kind,
+            ref="re_1",
+            payment_ref="pi_1",
+            amount_cents=3500,
+            currency="USD",
+            status=status,
+        )
+    ]
+    assert store.seen == [] and store.drained == 1
+
+
+async def test_a_refund_that_fits_no_payment_is_sent_again() -> None:
+    assert await post(Store(WebhookMismatchError("no payment")), refund_event("refund.created")) == 500
+
+
+async def test_a_refund_we_cannot_use() -> None:
+    store = Store()
+    assert await post(store, refund_event("refund.updated", status="lost")) == 400
+    assert await post(store, refund_event("refund.updated", amount="3500")) == 400
+    assert await post(store, refund_event("refund.updated", payment_intent=None)) == 200, "of a charge we never make"
+    assert store.refunds == []

@@ -20,7 +20,9 @@ class PaymentStatus(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"  # terminal: declined or no usable token
     EXPIRED = "expired"  # nobody paid and the page is closed; if money still arrives, the money wins
-    REFUNDED = "refunded"  # was succeeded; money returned
+    REFUNDING = "refunding"  # asked for; the provider may hold it for days
+    REFUNDED = "refunded"  # the provider says the money went back
+    REFUND_FAILED = "refund_failed"  # the money came back to us: a person refunds it at the provider
 
 
 class Payment(Base):
@@ -38,7 +40,10 @@ class Payment(Base):
     provider_ref: Mapped[str | None] = mapped_column(Text)
     # The provider's checkout session (C27); null for a payment by test token.
     session_ref: Mapped[str | None] = mapped_column(Text, unique=True)
-    # When the check last asked the provider about it (checker.py); null until it does.
+    # The provider's refund, once it answered; a new one takes its place if it fails.
+    refund_ref: Mapped[str | None] = mapped_column(Text)
+    # When the check last asked the provider about it (checker.py); null until it does,
+    # and again when there is a refund to ask about.
     checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(

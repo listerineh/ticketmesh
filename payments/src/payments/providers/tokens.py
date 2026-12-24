@@ -14,7 +14,7 @@ and moves money once.
 
 import uuid
 
-from payments.providers import Charge, Decision, ProviderUnavailableError
+from payments.providers import Charge, Decision, ProviderUnavailableError, Refund, RefundStatus
 
 FLAKY_SUCCEEDS_ON_ATTEMPT = 3
 
@@ -22,7 +22,7 @@ FLAKY_SUCCEEDS_ON_ATTEMPT = 3
 class SimulatedProvider:
     def __init__(self) -> None:
         self._charges: dict[str, Charge] = {}
-        self._refunds: dict[str, str] = {}
+        self._refunds: dict[str, Refund] = {}
         self.charge_calls = 0
         self.refund_calls = 0
 
@@ -47,6 +47,7 @@ class SimulatedProvider:
         self._charges[idempotency_key] = charge
         return charge
 
-    async def refund(self, *, idempotency_key: str, charge_ref: str, amount_cents: int) -> str:
+    async def refund(self, *, idempotency_key: str, charge_ref: str, amount_cents: int) -> Refund:
         self.refund_calls += 1
-        return self._refunds.setdefault(idempotency_key, f"re_{uuid.uuid4().hex[:24]}")
+        made = Refund(f"re_{uuid.uuid4().hex[:24]}", charge_ref, amount_cents, "", RefundStatus.SUCCEEDED)
+        return self._refunds.setdefault(idempotency_key, made)

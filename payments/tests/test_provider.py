@@ -2,7 +2,7 @@
 
 import pytest
 
-from payments.providers import Decision, ProviderUnavailableError
+from payments.providers import Decision, ProviderUnavailableError, RefundStatus
 from payments.providers.tokens import FLAKY_SUCCEEDS_ON_ATTEMPT, SimulatedProvider
 
 
@@ -40,4 +40,4 @@ async def test_same_key_returns_the_first_answer() -> None:
     assert again == first and first.ref.startswith("ch_")
     r1 = await p.refund(idempotency_key="refund-1", charge_ref=first.ref, amount_cents=100)
     r2 = await p.refund(idempotency_key="refund-1", charge_ref=first.ref, amount_cents=100)
-    assert r1 == r2 and r1.startswith("re_")
+    assert r1 == r2 and r1.ref.startswith("re_") and r1.status == RefundStatus.SUCCEEDED

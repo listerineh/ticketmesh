@@ -6,10 +6,12 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from payments.checker import Checker
+from payments.checker import Checker, Waiting
 from payments.providers import (
     ProviderRefusedError,
     ProviderUnavailableError,
+    Refund,
+    RefundStatus,
     SessionStatus,
     SessionView,
 )
@@ -29,23 +31,35 @@ class Provider:
         assert isinstance(answer, SessionView)
         return answer
 
+    async def read_refund(self, ref: str) -> Refund:
+        self.asked.append(ref)
+        return Refund(ref, "pi_1", 100, "USD", self.answers[ref])
+
 
 class Pass(Checker):
     """Claims from a list instead of the database."""
 
     def __init__(self, provider: Provider, refs: list[str], **kw: Any) -> None:
         self.ended: list[SessionStatus] = []
+        self.moved: list[Refund] = []
 
         async def conclude(_: uuid.UUID, view: SessionView) -> bool:
             self.ended.append(view.status)
             return True
 
-        super().__init__(None, provider, conclude, clock=lambda: NOW, **{"pause_s": 0, **kw})  # type: ignore[arg-type]
+        async def follow(_: uuid.UUID, refund: Refund) -> bool:
+            self.moved.append(refund)
+            return True
+
+        super().__init__(None, provider, conclude, follow, clock=lambda: NOW, **{"pause_s": 0, **kw})  # type: ignore[arg-type]
         self._refs = refs
 
-    async def _claim(self, started: datetime) -> tuple[uuid.UUID, str] | None:
+    async def _claim(self, started: datetime) -> Waiting | None:
         assert started == NOW
-        return (uuid.uuid4(), self._refs.pop(0)) if self._refs else None
+        if not self._refs:
+            return None
+        ref = self._refs.pop(0)
+        return Waiting(uuid.uuid4(), ref, is_refund=ref.startswith("re_"))
 
 
 async def test_asks_about_each_and_ends_only_what_ended() -> None:
@@ -53,6 +67,13 @@ async def test_asks_about_each_and_ends_only_what_ended() -> None:
     check = Pass(provider, ["a", "b", "c"])
     assert await check.run_once() == 3
     assert provider.asked == ["a", "b", "c"] and check.ended == [SessionStatus.EXPIRED, SessionStatus.UNKNOWN]
+
+
+async def test_a_refund_is_followed_only_when_it_moved() -> None:
+    provider = Provider({"re_1": RefundStatus.PENDING, "re_2": RefundStatus.SUCCEEDED, "re_3": RefundStatus.FAILED})
+    check = Pass(provider, ["re_1", "a", "re_2", "re_3"])
+    assert await check.run_once() == 4 and provider.asked == ["re_1", "a", "re_2", "re_3"]
+    assert [r.ref for r in check.moved] == ["re_2", "re_3"] and check.ended == []
 
 
 async def test_a_provider_that_is_down_stops_the_pass() -> None:
