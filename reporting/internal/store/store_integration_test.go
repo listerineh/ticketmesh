@@ -29,9 +29,9 @@ const (
 	// unfinished asked for a refund that has not come.
 	unfinished = "a0000000-0000-4000-8000-000000000004"
 	// tookBack was refunded, and then its refund failed.
-	tookBack = "a0000000-0000-4000-8000-000000000005"
+	tookBack = "a0000000-0000-4000-8000-000000000007"
 	// madeAgain is the same, and a person made another refund.
-	madeAgain = "a0000000-0000-4000-8000-000000000006"
+	madeAgain = "a0000000-0000-4000-8000-000000000008"
 )
 
 var t0 = time.Date(2026, 12, 22, 15, 0, 0, 0, time.UTC)
