@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -200,24 +201,47 @@ func post(url string, body any, headers map[string]string, out any) error {
 }
 
 // TestAHundredOrdersAreRefundedInTime is decision 11 of F6 slice (c): 100 paid
-// orders refunded within 30 s of the cancel, each told once.
+// orders refunded within 30 s of the cancel, each told once. Phase 17 slice (c)
+// asks the same of orders paid on the provider's page, whose refunds are calls to
+// it, and times how long the cancel leaves an open payment page taking money.
 func TestAHundredOrdersAreRefundedInTime(t *testing.T) {
+	t.Run("paid with tokens", func(t *testing.T) {
+		hundredRefunds(t, map[string]any{"paymentToken": "tok_ok"})
+	})
+	t.Run("paid on the provider's page", func(t *testing.T) {
+		hundredRefunds(t, map[string]any{"checkout": map[string]any{"returnUrl": returnTo, "locale": "en"}})
+	})
+}
+
+func hundredRefunds(t *testing.T, payment map[string]any) {
+	t.Helper()
 	const orders, budget = 100, 30 * time.Second
+	onPage := payment["checkout"] != nil
+	placed := orders
+	if onPage {
+		placed++ // the last one is never paid: its page is open when the event is cancelled
+	}
 	base := gatewayURL(t)
 	admin := bearer(login(t, base, adminCreds()))
 	ev := mixedEvent(t, base, 200, nil)
 	buyer := newBuyer(t, base)
 
 	// Four at a time stays under the gateway's write limit (100 a second, burst 200).
+	ids := make([]string, placed)
 	place := func(i int) error {
 		body := map[string]any{"eventId": ev, "zones": []any{map[string]any{"zoneId": "pista", "quantity": 1}}}
 		var hold struct{ HoldID string }
 		if err := post(base+"/v1/inventory/holds", body, holdHeaders(buyer, fmt.Sprintf("hundred-hold-%03d", i)), &hold); err != nil {
 			return err
 		}
-		return post(base+"/v1/orders", map[string]any{"holdId": hold.HoldID, "paymentToken": "tok_ok"}, holdHeaders(buyer, fmt.Sprintf("hundred-pay-%03d", i)), nil)
+		body = map[string]any{"holdId": hold.HoldID}
+		maps.Copy(body, payment)
+		var o orderOut
+		err := post(base+"/v1/orders", body, holdHeaders(buyer, fmt.Sprintf("hundred-pay-%03d", i)), &o)
+		ids[i] = o.OrderID
+		return err
 	}
-	jobs, errs := make(chan int), make(chan error, orders)
+	jobs, errs := make(chan int), make(chan error, placed)
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Add(1)
@@ -230,7 +254,7 @@ func TestAHundredOrdersAreRefundedInTime(t *testing.T) {
 			}
 		}()
 	}
-	for i := range orders {
+	for i := range placed {
 		jobs <- i
 	}
 	close(jobs)
@@ -238,6 +262,15 @@ func TestAHundredOrdersAreRefundedInTime(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
+	}
+	var unpaid string
+	if onPage {
+		for _, id := range ids[:orders] {
+			if status, _ := press(t, paymentPage(t, base, buyer, id), "approve"); status != http.StatusSeeOther {
+				t.Fatalf("approve: %d", status)
+			}
+		}
+		unpaid = paymentPage(t, base, buyer, ids[orders])
 	}
 	eventually(t, 60*time.Second, func() string {
 		if c := eventRefunds(t, base, ev, admin); c.Orders != orders {
@@ -250,6 +283,17 @@ func TestAHundredOrdersAreRefundedInTime(t *testing.T) {
 	reason := "The venue flooded (e2e)."
 	start := time.Now()
 	cancelEvent(t, base, ev, reason, admin)
+	for unpaid != "" {
+		// "bank" takes no money if the page is still open.
+		if status, _ := press(t, unpaid, "bank"); status == http.StatusGone {
+			t.Logf("open payment page closed %v after the cancel was asked for", time.Since(start).Round(time.Millisecond))
+			break
+		}
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("the payment page is still open 10 s after the cancel")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	for c := (refundCounts{}); c != (refundCounts{Orders: orders, Refunded: orders}); time.Sleep(50 * time.Millisecond) {
 		if time.Since(start) > budget {
 			t.Fatalf("not refunded within %v: %+v", budget, c)
