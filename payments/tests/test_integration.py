@@ -772,10 +772,10 @@ async def test_a_refund_webhook_that_does_not_fit_changes_nothing(sessions: asyn
     before = await count(sessions, InboxMessage)
     for wrong in ({"payment_ref": "pi_other"}, {"amount_cents": 1}, {"currency": "EUR"}, {"ref": "re_other"}):
         with pytest.raises(WebhookMismatchError):
-            await p.follow_event(refund_said(RefundStatus.SUCCEEDED, "evt_1", **wrong))
+            await p.follow_event(refund_said(RefundStatus.SUCCEEDED, "evt_refund", **wrong))
     assert await count(sessions, InboxMessage) == before, "it must be read again when it comes back"
     assert (await stored(sessions, order)).status == PaymentStatus.REFUNDING
-    assert await p.follow_event(refund_said(RefundStatus.SUCCEEDED, "evt_1")), "the same event id, now right"
+    assert await p.follow_event(refund_said(RefundStatus.SUCCEEDED, "evt_refund")), "the same event id, now right"
 
 
 async def test_a_waiting_refund_is_asked_about_after_a_minute_then_hourly(
