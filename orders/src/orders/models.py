@@ -29,8 +29,8 @@ class OrderStatus(StrEnum):
     # Payment failed. Terminal. The hold was released, unless the order came
     # from the buyer's own hold: that one stays theirs to pay with another card.
     CANCELLED = "cancelled"
-    # Nobody paid before the hold lapsed; the hold was released. Terminal,
-    # unless a late payment succeeds: then the order goes to REFUNDING.
+    # Nobody paid before the hold lapsed or the event was cancelled; the hold
+    # was released. Terminal, unless a late payment succeeds: then the order goes to REFUNDING.
     EXPIRED = "expired"
     # Money was taken, but the seats are gone or the event was cancelled:
     # waiting for payments' refund.
@@ -109,7 +109,7 @@ class Order(Base):
 
 
 class CancelledEvent(Base):
-    """An event an admin cancelled (catalog.event.cancelled): its paid orders are refunded."""
+    """An event an admin cancelled (catalog.event.cancelled): paid orders are refunded, waiting ones expire."""
 
     __tablename__ = "cancelled_events"
 

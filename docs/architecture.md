@@ -171,7 +171,7 @@ flowchart LR
         service["<b>service</b><br/><sub>[Component]<br/>placement: claim the Idempotency-Key,<br/>hold over gRPC, write order and outbox;<br/>price with a referral code, free orders</sub>"]
         promoc["<b>promotions client</b><br/><sub>[Component]<br/>quote, redeem, release;<br/>one call with a deadline</sub>"]
         saga["<b>saga</b><br/><sub>[Component]<br/>paid, cancelled, refunding, refunded;<br/>the expiry sweeper</sub>"]
-        refunds["<b>refunds</b><br/><sub>[Component]<br/>cancelled events; a worker refunds<br/>their paid orders in batches</sub>"]
+        refunds["<b>refunds</b><br/><sub>[Component]<br/>cancelled events; a worker refunds<br/>their paid orders in batches<br/>and expires the waiting ones</sub>"]
         invc["<b>inventory client</b><br/><sub>[Component]<br/>Hold, Confirm, Release, Get;<br/>deadline-sized timeouts</sub>"]
         tokens["<b>tokens</b><br/><sub>[Component]<br/>client_credentials, refreshed early</sub>"]
         consumer["<b>consumer</b><br/><sub>[Component]<br/>JetStream payments.payment.*,<br/>catalog.event.cancelled;<br/>inbox, DLQ</sub>"]
@@ -408,7 +408,7 @@ sequenceDiagram
 
 The public reads answer 404 for the event from catalog's commit on (a copy cached at the edge can live for its `s-maxage`, 60 s). A paid order still names it, from its own snapshot. Publishing it again reopens the same seats.
 
-Cancelling (C23) takes the same path with `catalog.event.cancelled`, and differs in two ways: the public read keeps answering, `cancelled` with the reason, and nothing publishes the event again. Orders hears it too, and refunds every paid order of the event:
+Cancelling (C23) takes the same path with `catalog.event.cancelled`, and differs in two ways: the public read keeps answering, `cancelled` with the reason, and nothing publishes the event again. Orders hears it too, refunds every paid order of the event, and ends the ones still waiting for payment:
 
 ```mermaid
 sequenceDiagram
@@ -426,9 +426,14 @@ sequenceDiagram
         P-)O: payments.payment.refunded, once per payment
         O-)B: orders.order.refunded, with the admin's reason
     end
+    loop batches of 50 waiting orders, SKIP LOCKED
+        Note over O: one transaction: expired, outbox row
+        O-)P: orders.order.expired: close the payment page
+        O-)B: orders.order.expired
+    end
 ```
 
-The worker also runs every 5 s (on GCP, with each tick), which finds an order whose payment landed after the cancel. `GET /v1/admin/events/{id}/refunds` counts them: paid orders, refunded, in progress. The gateway sends that one path to orders and the rest of `/v1/admin/events` to catalog.
+The worker also runs every 5 s (on GCP, with each tick), which finds an order whose payment landed after the cancel. Whoever paid just before the page closed is refunded by the saga, with the cancel as the cause. `GET /v1/admin/events/{id}/refunds` counts them: paid orders, refunded, in progress. The gateway sends that one path to orders and the rest of `/v1/admin/events` to catalog.
 
 ### How a payment on the provider's page ends
 
@@ -457,6 +462,7 @@ stateDiagram-v2
 | A flood of them | Their own budget at the gateway, so buyers' writes keep theirs | Nothing changes |
 | It never comes | The check asks the provider about payments that waited over 60 s: every 30 s, or with the 5-minute tick on GCP (20 s and 5 s in Compose) | Their tickets if the hold still lasts, else a refund |
 | The buyer pays as the hold runs out | `payments` closes the page when the order expires. If they were first, the provider says so, the payment is settled and the saga refunds it | A refund that says why |
+| The event is cancelled with buyers on the page | `orders` ends the waiting orders as `expired`, which closes their pages; who paid just before is refunded | Nothing to pay, or a refund that says why |
 | The seats were given back before the money came | `ConfirmHold` says no | A refund that says why |
 | The provider holds a refund for days | The payment stays `refunding` until a webhook says it is done; the check asks after 60 s and then hourly | "Refunding", and "Refunded" only when the money went back |
 | A refund fails, even after it succeeded | The payment becomes `refund_failed`, logged as an error; the owner refunds it from the provider's dashboard and its webhook closes it. Problems lists it at once | Nothing new until it is refunded again |
@@ -464,7 +470,7 @@ stateDiagram-v2
 
 `payments_settled_total` counts each payment by who found it: `webhook`, `check` or `close`. Nearly all should be `webhook`; a share of the others that grows means webhooks are not arriving.
 
-One gap is slice (c)'s work: a cancelled event's payment pages stay open until their holds run out, so a buyer can still pay for it and is then refunded (task c4). Another stays: a refund that fails after it succeeded is only known by its webhook, since the check does not ask about finished refunds.
+One gap stays: a refund that fails after it succeeded is only known by its webhook, since the check does not ask about finished refunds.
 
 ### The payment saga (choreography, ADR 0007)
 
@@ -477,7 +483,7 @@ stateDiagram-v2
     pending --> expired: the hold had lapsed
     awaiting_payment --> paid: payments.payment.succeeded<br/>ConfirmHold
     awaiting_payment --> cancelled: payments.payment.failed<br/>ReleaseHold (kept if from the buyer's hold)
-    awaiting_payment --> expired: hold lapsed (sweeper)
+    awaiting_payment --> expired: hold lapsed (sweeper),<br/>or event cancelled
     awaiting_payment --> refunding: succeeded, but the hold was lost
     paid --> refunding: event cancelled (C23)
     paid --> refunded: event cancelled, total 0

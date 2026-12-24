@@ -371,7 +371,7 @@ stateDiagram-v2
     awaiting_payment --> paid: pago exitoso + ConfirmHold
     [*] --> awaiting_payment: POST /v1/orders con holdId (C5)
     awaiting_payment --> cancelled: pago fallido + ReleaseHold (se conserva si viene del hold del comprador)
-    awaiting_payment --> expired: el hold venció (barrido, SKIP LOCKED)
+    awaiting_payment --> expired: el hold venció (barrido, SKIP LOCKED) o evento cancelado
     awaiting_payment --> refunding: pago exitoso, hold ya perdido
     expired --> refunding: pago tardío exitoso
     paid --> refunding: evento cancelado (C23)

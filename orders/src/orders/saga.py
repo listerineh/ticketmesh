@@ -6,6 +6,7 @@ happens to orders nobody pays for.
     awaiting_payment --succeeded, hold lapsed-----> refunding --refunded--> refunded
     awaiting_payment --failed, hold released------> cancelled
     awaiting_payment --sweeper, hold released-----> expired --succeeded (late)--> refunding
+    awaiting_payment --event cancelled------------> expired (refunds.py)
     paid             --event cancelled------------> refunding (refunds.py, C23)
 
 Each payment event is handled in ONE transaction that holds the order row

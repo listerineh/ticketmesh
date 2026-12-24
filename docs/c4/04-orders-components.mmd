@@ -6,7 +6,7 @@ flowchart LR
         promoc["<b>promotions client</b><br/><sub>[Component]<br/>quote, redeem, release;<br/>one call with a deadline</sub>"]
         catc["<b>catalog client</b><br/><sub>[Component]<br/>the event an order names (b5a);<br/>one public read with a deadline</sub>"]
         saga["<b>saga</b><br/><sub>[Component]<br/>paid, cancelled, refunding, refunded;<br/>the expiry sweeper</sub>"]
-        refunds["<b>refunds</b><br/><sub>[Component]<br/>cancelled events; a worker refunds<br/>their paid orders in batches</sub>"]
+        refunds["<b>refunds</b><br/><sub>[Component]<br/>cancelled events; a worker refunds<br/>their paid orders in batches<br/>and expires the waiting ones</sub>"]
         invc["<b>inventory client</b><br/><sub>[Component]<br/>Hold, Confirm, Release, Get;<br/>deadline-sized timeouts</sub>"]
         tokens["<b>tokens</b><br/><sub>[Component]<br/>client_credentials, refreshed early</sub>"]
         consumer["<b>consumer</b><br/><sub>[Component]<br/>JetStream payments.payment.*,<br/>catalog.event.cancelled;<br/>inbox, DLQ</sub>"]

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/listerineh/ticketmesh/contracts/events/orders.order.expired.v1.schema.json",
   "title": "orders.order.expired v1",
-  "description": "Nobody paid before the hold lapsed; the hold was released. A late successful payment is refunded (orders.order.refunded follows). Consumer: notifier. CloudEvents 1.0, structured JSON mode; trace context travels in transport headers.",
+  "description": "Nobody paid before the hold lapsed, or the event was cancelled first (phase 17); the hold was released. A late successful payment is refunded (orders.order.refunded follows). Consumer: notifier. CloudEvents 1.0, structured JSON mode; trace context travels in transport headers.",
   "type": "object",
   "additionalProperties": false,
   "required": [

@@ -1,14 +1,17 @@
-"""Refunds for a cancelled event (C23, phase 13 task c4).
+"""What a cancelled event does to its orders (C23, phase 13 task c4; phase 17 task c4).
 
-    paid --event cancelled, total > 0--> refunding --refunded--> refunded
-    paid --event cancelled, total 0----------------------------> refunded
+    paid             --event cancelled, total > 0--> refunding --refunded--> refunded
+    paid             --event cancelled, total 0----------------------------> refunded
+    awaiting_payment --event cancelled-------------> expired --succeeded (late)--> refunding
 
-catalog's message only records the event in cancelled_events. The refunds are
-a worker's: pass after pass it takes the paid orders of cancelled events, a
-batch per transaction, with SKIP LOCKED so two workers share them. An order
-whose payment lands after the cancel is simply found on a later pass, so that
-race needs no lock between the two consumers. From refunding on, it is the
-payment saga (saga.py): payments refunds once per payment and reports back.
+catalog's message only records the event in cancelled_events. The rest is a
+worker's: pass after pass it takes the paid and the waiting orders of
+cancelled events, a batch of each per transaction, with SKIP LOCKED so two
+workers share them. An order whose payment lands after the cancel is simply
+found on a later pass, so that race needs no lock between the two consumers.
+From refunding on, it is the payment saga (saga.py): payments refunds once per
+payment and reports back. An expired order makes payments close its page, and
+one paid just before that is refunded by the saga.
 """
 
 from collections.abc import Callable
@@ -87,6 +90,7 @@ class RefundWorker(PeriodicWorker):
     async def run_once(self) -> int:
         async with self._sessions.begin() as s:
             await self._relabel(s)
+            waiting = await self._expire_waiting(s)
             rows = (
                 await s.execute(
                     select(Order, CancelledEvent.reason)
@@ -104,9 +108,28 @@ class RefundWorker(PeriodicWorker):
                     order.refund_cause, order.refund_message = RefundCause.EVENT_CANCELLED, reason
                     order.refund_requested_at = self._clock()
                     emit_outcome(s, order, self._clock())
+        if waiting:
+            log.info("waiting orders of cancelled events expired", orders=waiting)
         if rows:
             log.info("refunds requested", orders=len(rows))
-        return len(rows)
+        return waiting + len(rows)
+
+    async def _expire_waiting(self, s: AsyncSession) -> int:
+        """Nobody should pay for these any more. Their holds are not released
+        from here: inventory hears of the cancel itself and frees them."""
+        orders = (
+            await s.scalars(
+                select(Order)
+                .join(CancelledEvent, CancelledEvent.event_id == Order.event_id)
+                .where(Order.status == OrderStatus.AWAITING_PAYMENT)
+                .limit(self._batch)
+                .with_for_update(of=Order, skip_locked=True)
+            )
+        ).all()
+        for order in orders:
+            order.status = OrderStatus.EXPIRED
+            emit_outcome(s, order, self._clock())
+        return len(orders)
 
     async def _relabel(self, s: AsyncSession) -> None:
         """inventory may hear of the cancel first: it releases the hold, and a
