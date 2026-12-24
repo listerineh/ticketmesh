@@ -5,6 +5,7 @@ locally and in CI (ADR 0016); only the address and the keys differ."""
 
 import hashlib
 import hmac
+import uuid
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
@@ -82,6 +83,22 @@ class RefundObject(BaseModel):
         return Refund(self.id, self.payment_intent or "", self.amount, self.currency.upper(), status)
 
 
+class PaymentIntent(BaseModel):
+    """What we read of the payment behind a session: which of ours it is. Why a
+    card was refused stays unread (some codes are not to be told)."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True, hide_input_in_errors=True)
+
+    metadata: dict[str, str] | None = None
+
+    def payment_id(self) -> uuid.UUID | None:
+        """None when it is not one of ours."""
+        try:
+            return uuid.UUID((self.metadata or {}).get("payment_id", ""))
+        except ValueError:
+            return None
+
+
 class StripeProvider:
     def __init__(self, http: httpx.AsyncClient, *, api_url: str, secret_key: str) -> None:
         self._http, self._url, self._key = http, api_url.rstrip("/"), secret_key
@@ -100,6 +117,8 @@ class StripeProvider:
                 "success_url": request.success_url,
                 "cancel_url": request.cancel_url,
                 "client_reference_id": str(request.payment_id),
+                # A refused card's webhook is about the payment intent, which does not name the session.
+                "payment_intent_data[metadata][payment_id]": str(request.payment_id),
                 "locale": request.locale,
                 "expires_at": str(int(request.expires_at.timestamp())),
             },

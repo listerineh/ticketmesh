@@ -23,7 +23,15 @@ from payments import db
 from payments.checker import Checker
 from payments.models import InboxMessage, OutboxMessage, Payment, PaymentStatus
 from payments.outbox import Relay
-from payments.processor import Outcome, PaidEvent, Processor, RefundEvent, WebhookMismatchError, payment_id_for
+from payments.processor import (
+    Outcome,
+    PaidEvent,
+    Processor,
+    RefundEvent,
+    RefusedEvent,
+    WebhookMismatchError,
+    payment_id_for,
+)
 from payments.providers import (
     PaidSession,
     ProviderUnavailableError,
@@ -759,7 +767,9 @@ async def test_a_refund_that_fails_is_made_again_by_a_person(
     assert await p.follow_event(refund_said(RefundStatus.SUCCEEDED, "evt_2b", "re_2"))
     pay = await stored(sessions, order)
     assert pay.status == PaymentStatus.REFUNDED and pay.refund_ref == "re_2"
-    assert (await subjects(sessions)).count("refunded") == (2 if first == RefundStatus.SUCCEEDED else 1)
+    told = await subjects(sessions)
+    assert told.count("refunded") == (2 if first == RefundStatus.SUCCEEDED else 1)
+    assert told.count("refund_failed") == 1
 
 
 async def test_a_refund_webhook_that_does_not_fit_changes_nothing(sessions: async_sessionmaker[AsyncSession]) -> None:
@@ -792,3 +802,29 @@ async def test_a_waiting_refund_is_asked_about_after_a_minute_then_hourly(
     assert (await stored(sessions, order)).status == PaymentStatus.REFUNDED
     assert (await subjects(sessions)).count("refunded") == 1
     assert await checker(sessions, p, provider, in_s=90_000).run_once() == 0, "it has ended: nobody asks again"
+
+
+async def test_each_refused_card_is_told_once_and_the_payment_goes_on(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    provider, order = FakeHosted(), uuid.uuid4()
+    p = hosted_processor(sessions, provider)
+    await p.process(PLACED, placed(order, None, checkout=CHECKOUT))
+
+    def refused(event_id: str) -> RefusedEvent:
+        return RefusedEvent(event_id, "payment_intent.payment_failed", payment_id_for(order))
+
+    # Three cards, the first one's webhook twenty times.
+    ids = ["evt_no1"] * 20 + ["evt_no2", "evt_no3"]
+    told = await asyncio.gather(*(p.refuse(refused(i)) for i in ids))
+    assert told.count(True) == 3
+    assert (await stored(sessions, order)).status == PaymentStatus.PENDING
+    assert await p.settle(paid_session(order))
+    assert await p.refuse(refused("evt_no4")), "one that arrives after the money still counts"
+    assert (await stored(sessions, order)).status == PaymentStatus.SUCCEEDED
+    assert sorted(await subjects(sessions)) == ["action_required", *["attempt_refused"] * 4, "succeeded"]
+
+    before = await count(sessions, InboxMessage)
+    with pytest.raises(WebhookMismatchError):
+        await p.refuse(RefusedEvent("evt_no5", "payment_intent.payment_failed", uuid.uuid4()))
+    assert await count(sessions, InboxMessage) == before, "it must be read again when it comes back"

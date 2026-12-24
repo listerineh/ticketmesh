@@ -67,6 +67,7 @@ async def test_opens_one_session_per_payment() -> None:
         "success_url": REQUEST.success_url,
         "cancel_url": REQUEST.cancel_url,
         "client_reference_id": str(PAYMENT),
+        "payment_intent_data[metadata][payment_id]": str(PAYMENT),
         "locale": "es",
         "expires_at": "1798807260",
     }

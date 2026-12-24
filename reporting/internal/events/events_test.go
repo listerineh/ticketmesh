@@ -71,6 +71,15 @@ func TestDecodesTheSharedExamples(t *testing.T) {
 	if got := decode(t, "payments.payment.failed.v1", nil); got != (FailedPayment{"6e3b2a1c-9d8f-5a4b-8c7d-1e2f3a4b5c6d", "declined"}) {
 		t.Errorf("failed payment = %+v", got)
 	}
+	if got := decode(t, "payments.payment.refund_failed.v1", nil); got != (RefundNews{10000, "USD", true}) {
+		t.Errorf("failed refund = %+v", got)
+	}
+	if got := decode(t, "payments.payment.refunded.v1", nil); got != (RefundNews{10000, "USD", false}) {
+		t.Errorf("refund made = %+v", got)
+	}
+	if got := decode(t, "payments.payment.attempt_refused.v1", nil); got != (RefusedAttempt{"declined"}) {
+		t.Errorf("refused attempt = %+v", got)
+	}
 }
 
 func TestPlacesAndFreeOrdersCount(t *testing.T) {
@@ -130,6 +139,10 @@ func TestRefusesWhatItCannotCount(t *testing.T) {
 		"a block of no seats": {"catalog.event.published.v2", func(_, d map[string]any) { block(d, 0)["rows"] = []any{} }},
 		"an unknown cause":    {"orders.refund.requested.v1", func(_, d map[string]any) { d["reason"] = "whim" }},
 		"an unknown reason":   {"payments.payment.failed.v1", func(_, d map[string]any) { d["reason"] = "whim" }},
+		"a detailed refusal":  {"payments.payment.attempt_refused.v1", func(_, d map[string]any) { d["reason"] = "stolen_card" }},
+		"another refusal":     {"payments.payment.attempt_refused.v1", func(e, _ map[string]any) { e["subject"] = other }},
+		"another refund":      {"payments.payment.refund_failed.v1", func(e, _ map[string]any) { e["subject"] = other }},
+		"a refund of nothing": {"payments.payment.refund_failed.v1", func(_, d map[string]any) { delete(d, "amountCents") }},
 	} {
 		if _, err := Decode(example(t, c.example, c.edit)); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: err = %v", name, err)

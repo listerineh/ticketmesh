@@ -156,6 +156,25 @@ func apply(ctx context.Context, tx pgx.Tx, m events.Message) error {
 				refund_asked_at = LEAST(orders.refund_asked_at, EXCLUDED.refund_asked_at)`,
 			m.Subject, p.Currency, p.AmountCents, m.At, p.Cause)
 		return err
+	case events.RefundNews:
+		var failedAt, madeAt *time.Time
+		if p.Failed {
+			failedAt = &m.At
+		} else {
+			madeAt = &m.At
+		}
+		// GREATEST ignores NULL. The last of each is what counts: see Problems.
+		_, err := tx.Exec(ctx, `
+			INSERT INTO orders (order_id, currency, total_cents, refund_failed_at, refund_made_at) VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (order_id) DO UPDATE SET
+				refund_failed_at = GREATEST(orders.refund_failed_at, EXCLUDED.refund_failed_at),
+				refund_made_at = GREATEST(orders.refund_made_at, EXCLUDED.refund_made_at)`,
+			m.Subject, p.Currency, p.AmountCents, failedAt, madeAt)
+		return err
+	case events.RefusedAttempt:
+		_, err := tx.Exec(ctx, `INSERT INTO refused_attempts (message_id, at, reason) VALUES ($1, $2, $3) ON CONFLICT (message_id) DO NOTHING`,
+			m.ID, m.At, p.Reason)
+		return err
 	case events.FailedPayment:
 		_, err := tx.Exec(ctx, `
 			INSERT INTO failed_payments (payment_id, at, reason) VALUES ($1, $2, $3)
@@ -230,7 +249,7 @@ func (s *Store) Rebuild(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	// DELETE and not TRUNCATE, which would lock readers out.
-	for _, table := range []string{"events", "event_blocks", "orders", "failed_payments"} {
+	for _, table := range []string{"events", "event_blocks", "orders", "failed_payments", "refused_attempts"} {
 		if _, err := tx.Exec(ctx, "DELETE FROM "+table); err != nil {
 			return 0, err
 		}

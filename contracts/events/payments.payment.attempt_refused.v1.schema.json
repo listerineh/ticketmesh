@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/listerineh/ticketmesh/contracts/events/payments.payment.attempt_refused.v1.schema.json",
+  "title": "payments.payment.attempt_refused v1",
+  "description": "Emitted for each card the provider's page refused. The payment goes on: the buyer may try another card there. Not payments.payment.failed, which ends the payment. Consumer: reporting. CloudEvents 1.0, structured JSON mode; trace context travels in transport headers.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "specversion",
+    "id",
+    "type",
+    "source",
+    "time",
+    "subject",
+    "datacontenttype",
+    "data"
+  ],
+  "properties": {
+    "specversion": {
+      "const": "1.0"
+    },
+    "id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "type": {
+      "const": "ticketmesh.payments.payment.attempt_refused.v1"
+    },
+    "source": {
+      "const": "/payments"
+    },
+    "time": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "subject": {
+      "type": "string",
+      "format": "uuid",
+      "description": "The order id."
+    },
+    "datacontenttype": {
+      "const": "application/json"
+    },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "paymentId",
+        "orderId",
+        "reason"
+      ],
+      "properties": {
+        "paymentId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "orderId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "reason": {
+          "const": "declined",
+          "description": "The provider's own code stays out: some, such as a stolen card's, are not to be told."
+        }
+      }
+    }
+  }
+}

@@ -155,7 +155,7 @@ flowchart LR
     cat ==>|relay del outbox| nats
     nats ==>|catalog.event.published| inv & promo & rep
     nats ==>|orders.order.paid · cancelled · expired| promo
-    nats ==>|orders.order.paid · refunded<br/>orders.refund.requested<br/>payments.payment.failed| rep
+    nats ==>|orders.order.paid · refunded<br/>orders.refund.requested<br/>payments.payment.failed · refunded<br/>refund_failed · attempt_refused| rep
     inv -.->|inventory.availability.changed · core NATS| nats
     nats -.->|inventory.availability.changed| notif
     ord ==>|relay del outbox| nats

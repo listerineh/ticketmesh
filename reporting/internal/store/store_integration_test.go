@@ -28,6 +28,10 @@ const (
 	neverPaid = "a0000000-0000-4000-8000-000000000003"
 	// unfinished asked for a refund that has not come.
 	unfinished = "a0000000-0000-4000-8000-000000000004"
+	// tookBack was refunded, and then its refund failed.
+	tookBack = "a0000000-0000-4000-8000-000000000005"
+	// madeAgain is the same, and a person made another refund.
+	madeAgain = "a0000000-0000-4000-8000-000000000006"
 )
 
 var t0 = time.Date(2026, 12, 22, 15, 0, 0, 0, time.UTC)
@@ -72,7 +76,15 @@ func refundAsked(t *testing.T, n int, id string, cents int) events.Message {
 	})
 }
 
-// history is a published and republished event, four orders and a declined card.
+// payment is what payments says of an order's payment.
+func payment(t *testing.T, n int, typ, id string) events.Message {
+	return message(t, n, typ, "/payments", id, map[string]any{
+		"orderId": id, "paymentId": id, "amountCents": 6500, "currency": "USD", "reason": "declined",
+	})
+}
+
+// history is a published and republished event, six orders, a declined token and two cards refused
+// on the provider's page.
 func history(t *testing.T) []events.Message {
 	return []events.Message{
 		published(t, 1, 10, 3500),
@@ -88,6 +100,17 @@ func history(t *testing.T) []events.Message {
 		message(t, 11, events.PaymentFailed, "/payments", paidOnly, map[string]any{
 			"orderId": paidOnly, "paymentId": "f0000000-0000-4000-8000-000000000001", "amountCents": 6500, "currency": "USD", "reason": "declined",
 		}),
+		refundAsked(t, 12, tookBack, 6500),
+		payment(t, 13, events.PaymentRefunded, tookBack),
+		order(t, 13+20, events.Refunded, tookBack, 6500, "platea-A-6"),
+		payment(t, 14, events.RefundFailed, tookBack),
+		refundAsked(t, 15, madeAgain, 6500),
+		payment(t, 16, events.PaymentRefunded, madeAgain),
+		order(t, 17, events.Refunded, madeAgain, 6500, "platea-A-7"),
+		payment(t, 18, events.RefundFailed, madeAgain),
+		payment(t, 19, events.PaymentRefunded, madeAgain),
+		payment(t, 20, events.AttemptRefused, paidOnly),
+		payment(t, 21, events.AttemptRefused, paidOnly), // the same page, another card
 	}
 }
 
@@ -109,7 +132,7 @@ func record(t *testing.T, s *store.Store, messages []events.Message) (duplicates
 func numbers(t *testing.T, pool *pgxpool.Pool) string {
 	t.Helper()
 	var all []string
-	for table, key := range map[string]string{"events": "event_id", "event_blocks": "event_id, block_id", "orders": "order_id", "failed_payments": "payment_id"} {
+	for table, key := range map[string]string{"events": "event_id", "event_blocks": "event_id, block_id", "orders": "order_id", "failed_payments": "payment_id", "refused_attempts": "message_id"} {
 		var rows string
 		if err := pool.QueryRow(context.Background(), "SELECT coalesce(string_agg(to_jsonb(x)::text, E'\\n' ORDER BY "+key+"), '') FROM "+table+" x").Scan(&rows); err != nil {
 			t.Fatal(err)
@@ -223,7 +246,7 @@ func TestARebuildEqualsTheCount(t *testing.T) {
 
 	// Damage of each kind: a wrong amount, a lost row, a row from nowhere.
 	for _, q := range []string{
-		`UPDATE orders SET total_cents = 1`, `DELETE FROM event_blocks`, `DELETE FROM failed_payments`,
+		`UPDATE orders SET total_cents = 1`, `DELETE FROM event_blocks`, `DELETE FROM failed_payments`, `UPDATE orders SET refund_failed_at = NULL`, `INSERT INTO refused_attempts VALUES (gen_random_uuid(), now(), 'declined')`,
 		`INSERT INTO events VALUES ('e0000000-0000-4000-8000-000000000009', NULL, 'USD', now())`,
 	} {
 		if _, err := pool.Exec(ctx, q); err != nil {

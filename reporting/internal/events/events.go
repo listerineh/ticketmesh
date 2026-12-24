@@ -21,6 +21,9 @@ const (
 	RefundedSubject        = "orders.order.refunded"
 	RefundRequestedSubject = "orders.refund.requested"
 	PaymentFailedSubject   = "payments.payment.failed"
+	PaymentRefundedSubject = "payments.payment.refunded"
+	RefundFailedSubject    = "payments.payment.refund_failed"
+	AttemptRefusedSubject  = "payments.payment.attempt_refused"
 )
 
 // The types reporting reads, as the envelopes write them.
@@ -31,13 +34,16 @@ const (
 	Refunded        = "ticketmesh." + RefundedSubject + ".v1"
 	RefundRequested = "ticketmesh." + RefundRequestedSubject + ".v1"
 	PaymentFailed   = "ticketmesh." + PaymentFailedSubject + ".v1"
+	PaymentRefunded = "ticketmesh." + PaymentRefundedSubject + ".v1"
+	RefundFailed    = "ticketmesh." + RefundFailedSubject + ".v1"
+	AttemptRefused  = "ticketmesh." + AttemptRefusedSubject + ".v1"
 )
 
 // sources names who may send each type.
 var sources = map[string]string{
 	PublishedV1: "/catalog", PublishedV2: "/catalog",
 	Paid: "/orders", Refunded: "/orders", RefundRequested: "/orders",
-	PaymentFailed: "/payments",
+	PaymentFailed: "/payments", PaymentRefunded: "/payments", RefundFailed: "/payments", AttemptRefused: "/payments",
 }
 
 // ErrInvalid marks a message that can never be processed: retrying will not help.
@@ -100,8 +106,8 @@ func invalid(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrInvalid}, args...)...)
 }
 
-// Payload reads the message's data: an Event, Order, RefundRequest or FailedPayment. The live
-// consumer and the rebuild both read a message through it, so they cannot disagree.
+// Payload reads the message's data: an Event, Order, RefundRequest, RefundNews, FailedPayment or
+// RefusedAttempt. The live consumer and the rebuild both read a message through it, so they cannot disagree.
 func (m Message) Payload() (any, error) {
 	switch m.Type {
 	case PublishedV1, PublishedV2:
@@ -112,6 +118,10 @@ func (m Message) Payload() (any, error) {
 		return m.refundRequest()
 	case PaymentFailed:
 		return m.failedPayment()
+	case PaymentRefunded, RefundFailed:
+		return m.refundNews()
+	case AttemptRefused:
+		return m.refusedAttempt()
 	}
 	return nil, invalid("unknown type %s", m.Type)
 }
@@ -305,7 +315,50 @@ func (m Message) refundRequest() (RefundRequest, error) {
 	return RefundRequest{AmountCents: d.AmountCents, Currency: d.Currency, Cause: d.Reason}, nil
 }
 
-// FailedPayment is a card the provider refused.
+// RefundNews is how a refund went at the provider: the money went back, or it did not, even after
+// it had.
+type RefundNews struct {
+	AmountCents int64
+	Currency    string
+	Failed      bool
+}
+
+func (m Message) refundNews() (RefundNews, error) {
+	var d struct {
+		OrderID     string `json:"orderId"`
+		AmountCents *int64 `json:"amountCents"`
+		Currency    string `json:"currency"`
+	}
+	if err := json.Unmarshal(m.Data, &d); err != nil {
+		return RefundNews{}, invalid("%v", err)
+	}
+	if d.OrderID != m.Subject || d.AmountCents == nil || *d.AmountCents < 0 || !currencyRe.MatchString(d.Currency) {
+		return RefundNews{}, invalid("bad refund news")
+	}
+	return RefundNews{AmountCents: *d.AmountCents, Currency: d.Currency, Failed: m.Type == RefundFailed}, nil
+}
+
+// RefusedAttempt is one card refused on the provider's page, where the buyer may try another.
+type RefusedAttempt struct {
+	// Reason is "declined".
+	Reason string
+}
+
+func (m Message) refusedAttempt() (RefusedAttempt, error) {
+	var d struct {
+		OrderID string `json:"orderId"`
+		Reason  string `json:"reason"`
+	}
+	if err := json.Unmarshal(m.Data, &d); err != nil {
+		return RefusedAttempt{}, invalid("%v", err)
+	}
+	if d.OrderID != m.Subject || d.Reason != "declined" {
+		return RefusedAttempt{}, invalid("bad refused attempt")
+	}
+	return RefusedAttempt{Reason: d.Reason}, nil
+}
+
+// FailedPayment is a payment that ended refused.
 type FailedPayment struct {
 	PaymentID string
 	// Reason is "declined" or "invalid_token".

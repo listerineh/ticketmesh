@@ -29,7 +29,7 @@ from payments.checker import Checker
 from payments.config import Settings, settings
 from payments.consumer import Runner
 from payments.outbox import JetStreamPublisher, Relay, ensure_stream
-from payments.processor import PaidEvent, Processor, RefundEvent
+from payments.processor import PaidEvent, Processor, RefundEvent, RefusedEvent
 from payments.providers.stripe import StripeProvider
 from payments.providers.tokens import SimulatedProvider
 from payments.telemetry import setup_logging, setup_tracing
@@ -138,10 +138,15 @@ def create_app(cfg: Settings, state: State | None = None) -> FastAPI:
             assert st.processor is not None
             return await st.processor.follow_event(refund)
 
+        async def refuse(refused: RefusedEvent) -> bool:
+            assert st.processor is not None
+            return await st.processor.refuse(refused)
+
         app.include_router(
             webhooks.router(
                 settle,
                 follow,
+                refuse,
                 secret=cfg.stripe_webhook_secret.get_secret_value(),
                 # NATS has a relay running; scaled to zero, nothing else would publish it.
                 after=drain_outbox if cfg.bus == "pubsub" else None,

@@ -41,7 +41,7 @@ type Source struct {
 var Sources = []Source{
 	{CatalogStream, "reporting-catalog", []string{events.PublishedSubject}},
 	{OrdersStream, "reporting-orders", []string{events.PaidSubject, events.RefundedSubject, events.RefundRequestedSubject}},
-	{PaymentsStream, "reporting-payments", []string{events.PaymentFailedSubject}},
+	{PaymentsStream, "reporting-payments", []string{events.PaymentFailedSubject, events.PaymentRefundedSubject, events.RefundFailedSubject, events.AttemptRefusedSubject}},
 }
 
 // Handler processes one message's bytes.

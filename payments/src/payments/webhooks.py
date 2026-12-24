@@ -18,14 +18,15 @@ from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from payments.processor import PaidEvent, RefundEvent, WebhookMismatchError
-from payments.providers.stripe import CheckoutSession, RefundObject, signed_by_stripe
+from payments.processor import PaidEvent, RefundEvent, RefusedEvent, WebhookMismatchError
+from payments.providers.stripe import CheckoutSession, PaymentIntent, RefundObject, signed_by_stripe
 
 log = structlog.get_logger("payments.webhooks")
 
 MAX_BODY = 256 * 1024
 COMPLETED = "checkout.session.completed"
 REFUND_EVENTS = {"refund.created", "refund.updated", "refund.failed"}
+REFUSED = "payment_intent.payment_failed"
 
 
 class Event(BaseModel):
@@ -39,7 +40,7 @@ class Event(BaseModel):
     data: dict[str, Any]
 
 
-def _told(event: Event) -> PaidEvent | RefundEvent | None:
+def _told(event: Event) -> PaidEvent | RefundEvent | RefusedEvent | None:
     """None for an event we do not use."""
     body = event.data.get("object")
     if event.type == COMPLETED:
@@ -50,6 +51,8 @@ def _told(event: Event) -> PaidEvent | RefundEvent | None:
         refund = RefundObject.model_validate(body).view()
         if refund.payment_ref:
             return RefundEvent(**asdict(refund), event_id=event.id, event_type=event.type)
+    if event.type == REFUSED and (payment_id := PaymentIntent.model_validate(body).payment_id()):
+        return RefusedEvent(event.id, event.type, payment_id)
     return None
 
 
@@ -60,6 +63,7 @@ def _error(status: int, code: str, message: str) -> JSONResponse:
 def router(
     settle: Callable[[PaidEvent], Awaitable[bool]],
     follow: Callable[[RefundEvent], Awaitable[bool]],
+    refuse: Callable[[RefusedEvent], Awaitable[bool]],
     *,
     secret: str,
     after: Callable[[], Awaitable[Any]] | None = None,
@@ -86,7 +90,13 @@ def router(
         if told is None:
             return JSONResponse({"received": True})
         try:
-            changed = await (settle(told) if isinstance(told, PaidEvent) else follow(told))
+            match told:
+                case PaidEvent():
+                    changed = await settle(told)
+                case RefundEvent():
+                    changed = await follow(told)
+                case RefusedEvent():
+                    changed = await refuse(told)
         except WebhookMismatchError as e:
             log.error("webhook not applied", event_id=event.id, err=str(e))
             return _error(500, "payment_mismatch", "no such payment here yet")

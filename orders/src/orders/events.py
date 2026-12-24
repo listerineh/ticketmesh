@@ -69,6 +69,8 @@ PAYMENT_ACTION_REQUIRED_SUBJECT = "payments.payment.action_required"
 PAYMENT_SUCCEEDED_SUBJECT = "payments.payment.succeeded"
 PAYMENT_FAILED_SUBJECT = "payments.payment.failed"
 PAYMENT_REFUNDED_SUBJECT = "payments.payment.refunded"
+# For reporting. orders-payments listens to payments.payment.> and lets them pass.
+NOT_FOR_ORDERS = {"payments.payment.refund_failed", "payments.payment.attempt_refused"}
 REFUND_REQUESTED_SUBJECT = "orders.refund.requested"
 REFUND_REQUESTED_TYPE = "ticketmesh.orders.refund.requested.v1"
 

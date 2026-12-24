@@ -59,7 +59,7 @@ func listed(t *testing.T, s *store.Store, now time.Time, limit int) (ids []strin
 func TestProblemsNewestFirstWithBothKinds(t *testing.T) {
 	ctx := context.Background()
 	s := store.New(storetest.Pool(t, "reporting_problems"))
-	record(t, s, history(t)) // the unfinished refund was asked for at minute 7
+	record(t, s, history(t)[:11]) // the unfinished refund was asked for at minute 7
 	named := letter(9, "", "notifier")
 	named.OrderID = unfinished
 	save(t, s, letter(8, "", "notifier"), named, named, letter(7, "", "notifier")) // one read twice, one the same minute as the refund
@@ -126,10 +126,68 @@ func TestFailedPaymentsOfTheLastSevenDaysInEcuador(t *testing.T) {
 	}
 }
 
+// A refund that failed is a problem at once, even after it was made, until another one is made.
+func TestAFailedRefundIsAProblemUntilAnotherIsMade(t *testing.T) {
+	const id = tookBack
+	asked, made := refundAsked(t, 1, id, 6500), payment(t, 2, events.PaymentRefunded, id)
+	told := order(t, 3, events.Refunded, id, 6500, "platea-A-6")
+	failed, again := payment(t, 4, events.RefundFailed, id), payment(t, 5, events.PaymentRefunded, id)
+	early, late := t0.Add(6*time.Minute), t0.Add(time.Hour)
+	for name, c := range map[string]struct {
+		messages    []events.Message
+		early, late bool
+	}{
+		"made":                              {[]events.Message{asked, made, told}, false, false},
+		"failed before it was made":         {[]events.Message{asked, failed}, true, true},
+		"made, then failed":                 {[]events.Message{asked, made, told, failed}, true, true},
+		"failed, then made again":           {[]events.Message{asked, failed, again, told}, false, false},
+		"made, failed, then made again":     {[]events.Message{asked, made, told, failed, again}, false, false},
+		"made again, but orders is silent":  {[]events.Message{asked, failed, again}, false, true},
+		"failed, and its request is unread": {[]events.Message{failed}, false, false},
+	} {
+		backwards := slices.Clone(c.messages)
+		slices.Reverse(backwards)
+		for _, messages := range [][]events.Message{c.messages, backwards, slices.Concat(backwards, c.messages)} {
+			s := store.New(storetest.Pool(t, "reporting_problems"))
+			record(t, s, messages)
+			for range 2 { // as counted, and as rebuilt
+				if got := len(listed(t, s, early, 10)) == 1; got != c.early {
+					t.Errorf("%s: a problem at minute 6: %v", name, got)
+				}
+				if got := len(listed(t, s, late, 10)) == 1; got != c.late {
+					t.Errorf("%s: a problem an hour later: %v", name, got)
+				}
+				if _, err := s.Rebuild(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+}
+
+func TestEachRefusedCardCountsWithTheRefusedTokens(t *testing.T) {
+	s := store.New(storetest.Pool(t, "reporting_problems"))
+	all := history(t)
+	record(t, s, slices.Concat(all, all))
+	for range 2 {
+		p, err := s.Problems(context.Background(), t0.Add(time.Hour), 10, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// One token and two cards on one page, each message twice.
+		if want := []store.FailedPayments{{Day: "2026-12-22", Reason: "declined", Count: 3}}; !slices.Equal(p.Failed, want) {
+			t.Errorf("%+v, want %+v", p.Failed, want)
+		}
+		if _, err := s.Rebuild(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestARetryIsSentOnceWithItsAuditRow(t *testing.T) {
 	ctx := context.Background()
 	s := store.New(storetest.Pool(t, "reporting_problems"))
-	record(t, s, history(t))
+	record(t, s, history(t)[:11])
 	const lost = "d1000000-0000-4000-8000-000000000001"
 	l := letter(1, lost, "payments-refunds")
 	l.OrderID = unfinished

@@ -9,7 +9,8 @@ import (
 )
 
 const (
-	// RefundLate is how long a refund may take before it is a problem (C26).
+	// RefundLate is how long a refund may take before it is a problem (C26). One that failed is a
+	// problem at once: nobody tries it again but a person.
 	RefundLate = 10 * time.Minute
 	// LetterAge is how long the DLQ stream keeps a message. A letter goes with it, as nothing is
 	// left to send again.
@@ -120,8 +121,8 @@ func (s *Store) Problems(ctx context.Context, now time.Time, limit int, after *C
 			return err
 		}
 		rows, err := tx.Query(ctx, `
-			SELECT to_char(failed_payments.at AT TIME ZONE '`+TimeZone+`', 'YYYY-MM-DD') AS day, reason, count(*)
-			FROM failed_payments
+			SELECT to_char(refused.at AT TIME ZONE '`+TimeZone+`', 'YYYY-MM-DD') AS day, reason, count(*)
+			FROM (SELECT at, reason FROM failed_payments UNION ALL SELECT at, reason FROM refused_attempts) refused
 			WHERE at >= $1::date::timestamp AT TIME ZONE '`+TimeZone+`'
 			  AND at < ($2::date + 1)::timestamp AT TIME ZONE '`+TimeZone+`'
 			GROUP BY 1, 2 ORDER BY 1 DESC, 2`, day(out.From), day(out.To))
@@ -143,7 +144,8 @@ func (s *Store) Problems(ctx context.Context, now time.Time, limit int, after *C
 			FROM (
 				SELECT '`+RefundUnfinished+`' AS kind, order_id AS id, refund_asked_at AS at, order_id, event_id, total_cents AS amount, currency,
 				       refund_cause AS cause, '' AS subject, '' AS consumer, '' AS error, 0 AS retries
-				FROM orders WHERE refunded_at IS NULL AND refund_asked_at <= $1
+				FROM orders WHERE (refunded_at IS NULL AND refund_asked_at <= $1)
+				   OR (refund_asked_at IS NOT NULL AND refund_failed_at > coalesce(refund_made_at, '-infinity'))
 				UNION ALL
 				SELECT '`+DeadLetterKind+`', d.id, d.at, d.order_id, coalesce(d.event_id, o.event_id), 0, '', '', d.subject, d.consumer, d.error, d.retries
 				FROM dead_letters d LEFT JOIN orders o ON o.order_id = d.order_id

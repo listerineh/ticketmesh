@@ -20,6 +20,8 @@ REFUND_REQUESTED_SUBJECT = "orders.refund.requested"
 SUCCEEDED_SUBJECT = "payments.payment.succeeded"
 FAILED_SUBJECT = "payments.payment.failed"
 REFUNDED_SUBJECT = "payments.payment.refunded"
+REFUND_FAILED_SUBJECT = "payments.payment.refund_failed"
+ATTEMPT_REFUSED_SUBJECT = "payments.payment.attempt_refused"
 ACTION_REQUIRED_SUBJECT = "payments.payment.action_required"
 
 Currency = Annotated[str, Field(pattern=r"^[A-Z]{3}$")]
@@ -121,6 +123,16 @@ def payment_failed(payment: Payment, now: datetime) -> dict[str, Any]:
 
 def payment_refunded(payment: Payment, now: datetime) -> dict[str, Any]:
     return _envelope(REFUNDED_SUBJECT, payment, now, _money(payment))
+
+
+def payment_refund_failed(payment: Payment, now: datetime) -> dict[str, Any]:
+    return _envelope(REFUND_FAILED_SUBJECT, payment, now, _money(payment))
+
+
+def payment_attempt_refused(payment: Payment, now: datetime) -> dict[str, Any]:
+    """One card refused on the provider's page. The payment goes on."""
+    ids = {"paymentId": str(payment.id), "orderId": str(payment.order_id)}
+    return _envelope(ATTEMPT_REFUSED_SUBJECT, payment, now, {**ids, "reason": "declined"})
 
 
 def payment_action_required(payment: Payment, url: str, expires_at: datetime, now: datetime) -> dict[str, Any]:

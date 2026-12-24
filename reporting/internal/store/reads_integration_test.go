@@ -27,7 +27,7 @@ func sold(t *testing.T) []events.Message {
 	return append(history(t),
 		order(t, lastMinute, events.Paid, discounted, 5000, "platea-A-6"),
 		order(t, firstMinute, events.Refunded, paidOnly, 6500, "platea-A-1"),
-		message(t, 20, events.Paid, "/orders", elsewhere, map[string]any{
+		message(t, 40, events.Paid, "/orders", elsewhere, map[string]any{
 			"orderId": elsewhere, "eventId": "e0000000-0000-4000-8000-000000000008", "seatIds": []string{"vip-A-1"}, "totalCents": 900, "currency": "EUR",
 		}))
 }

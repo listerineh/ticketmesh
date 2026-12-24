@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +11,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from payments.processor import PaidEvent, RefundEvent, WebhookMismatchError
+from payments.processor import PaidEvent, RefundEvent, RefusedEvent, WebhookMismatchError
 from payments.providers import RefundStatus
 from payments.webhooks import MAX_BODY, router
 
@@ -24,6 +25,7 @@ class Store:
     def __init__(self, answer: bool | Exception = True) -> None:
         self.answer, self.seen, self.drained = answer, list[PaidEvent](), 0
         self.refunds: list[RefundEvent] = []
+        self.refusals: list[RefusedEvent] = []
 
     async def settle(self, paid: PaidEvent) -> bool:
         self.seen.append(paid)
@@ -33,6 +35,12 @@ class Store:
 
     async def follow(self, refund: RefundEvent) -> bool:
         self.refunds.append(refund)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+    async def refuse(self, refused: RefusedEvent) -> bool:
+        self.refusals.append(refused)
         if isinstance(self.answer, Exception):
             raise self.answer
         return self.answer
@@ -51,7 +59,9 @@ async def post(store: Store, ev: Any, *, secret: str = SECRET, at: int = NOW, ta
     body = ev if isinstance(ev, bytes) else json.dumps(ev).encode()
     signature = hmac.new(secret.encode(), f"{at}.".encode() + body, hashlib.sha256).hexdigest()
     app = FastAPI()
-    app.include_router(router(store.settle, store.follow, secret=SECRET, after=store.drain, clock=lambda: NOW))
+    app.include_router(
+        router(store.settle, store.follow, store.refuse, secret=SECRET, after=store.drain, clock=lambda: NOW)
+    )
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://payments") as http:
         resp = await http.post(PATH, content=body + tail, headers={"Stripe-Signature": f"t={at},v1={signature}"})
     return resp.status_code
@@ -97,7 +107,7 @@ async def test_an_altered_body_a_wrong_secret_and_an_old_time_go_nowhere() -> No
 
 def _app(store: Store) -> FastAPI:
     app = FastAPI()
-    app.include_router(router(store.settle, store.follow, secret=SECRET))
+    app.include_router(router(store.settle, store.follow, store.refuse, secret=SECRET))
     return app
 
 
@@ -167,3 +177,32 @@ async def test_a_refund_we_cannot_use() -> None:
     assert await post(store, refund_event("refund.updated", amount="3500")) == 400
     assert await post(store, refund_event("refund.updated", payment_intent=None)) == 200, "of a charge we never make"
     assert store.refunds == []
+
+
+PAYMENT = uuid.UUID("2b6a1f8e-6a55-5b5e-8a55-111111111111")
+
+
+def refusal(metadata: Any) -> dict[str, Any]:
+    intent = {
+        "id": "pi_1",
+        "object": "payment_intent",
+        "metadata": metadata,
+        "last_payment_error": {"code": "card_declined", "decline_code": "stolen_card"},
+    }
+    return {"id": "evt_no", "type": "payment_intent.payment_failed", "livemode": False, "data": {"object": intent}}
+
+
+async def test_a_refused_card_is_told_by_payment_and_nothing_more() -> None:
+    store = Store()
+    assert await post(store, refusal({"payment_id": str(PAYMENT)})) == 200
+    assert store.refusals == [
+        RefusedEvent(event_id="evt_no", event_type="payment_intent.payment_failed", payment_id=PAYMENT)
+    ]
+    assert store.drained == 1 and "stolen" not in repr(store.refusals)
+    assert await post(Store(WebhookMismatchError("no payment")), refusal({"payment_id": str(PAYMENT)})) == 500
+
+
+@pytest.mark.parametrize("metadata", [{}, None, {"payment_id": "x"}, {"order": "1"}])
+async def test_a_refusal_that_is_not_ours_is_a_200(metadata: Any) -> None:
+    store = Store()
+    assert await post(store, refusal(metadata)) == 200 and store.refusals == []

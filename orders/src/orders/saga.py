@@ -33,6 +33,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from orders.events import (
+    NOT_FOR_ORDERS,
     PAYMENT_ACTION_REQUIRED_SUBJECT,
     PAYMENT_FAILED_SUBJECT,
     PAYMENT_REFUNDED_SUBJECT,
@@ -124,6 +125,8 @@ class PaymentSaga:
         self._clock = clock
 
     async def process(self, subject: str, data: bytes, *, attempt: int = 1) -> Result:
+        if subject in NOT_FOR_ORDERS:
+            return Result(Outcome.ACK, peek_id(data))
         try:
             if subject == PAYMENT_ACTION_REQUIRED_SUBJECT:
                 return await self._page_open(PaymentActionRequired.model_validate_json(data))

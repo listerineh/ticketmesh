@@ -47,6 +47,7 @@ def test_a_refund_ends_the_same_whatever_order_its_news_comes_in(order: tuple[Re
         p._move_refund(Rows(), pay, Refund("re_1", "pi_1", 100, "USD", status))  # type: ignore[arg-type]
     furthest = max(order, key=NEWS.index)
     assert pay.status == REFUNDED_AS[furthest] and pay.refund_ref == "re_1"
-    # Told once, and not at all once we know it failed.
+    # Each end is told once, and a success not at all once we know it failed.
     until_failed = order[: order.index(RefundStatus.FAILED)] if RefundStatus.FAILED in order else order
-    assert len(sent) == int(RefundStatus.SUCCEEDED in until_failed)
+    told = ["refunded"] * (RefundStatus.SUCCEEDED in until_failed) + ["refund_failed"] * (RefundStatus.FAILED in order)
+    assert [m.subject.removeprefix("payments.payment.") for m in sent] == told

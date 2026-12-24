@@ -37,9 +37,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from payments.events import (
     ACTION_REQUIRED_SUBJECT,
+    ATTEMPT_REFUSED_SUBJECT,
     FAILED_SUBJECT,
     ORDER_EXPIRED_SUBJECT,
     ORDER_PLACED_SUBJECT,
+    REFUND_FAILED_SUBJECT,
     REFUND_REQUESTED_SUBJECT,
     REFUNDED_SUBJECT,
     SUCCEEDED_SUBJECT,
@@ -48,7 +50,9 @@ from payments.events import (
     OrderPlaced,
     RefundRequested,
     payment_action_required,
+    payment_attempt_refused,
     payment_failed,
+    payment_refund_failed,
     payment_refunded,
     payment_succeeded,
 )
@@ -137,6 +141,15 @@ class RefundEvent(Refund):
 
     event_id: str
     event_type: str
+
+
+@dataclass(frozen=True)
+class RefusedEvent:
+    """What a verified webhook says: a card was refused on this payment's page."""
+
+    event_id: str
+    event_type: str
+    payment_id: uuid.UUID
 
 
 def payment_id_for(order_id: uuid.UUID) -> uuid.UUID:
@@ -463,6 +476,21 @@ class Processor:
         _tell(payment_id, SettledBy.WEBHOOK)
         return True
 
+    async def refuse(self, refused: RefusedEvent) -> bool:
+        """A refused card is told to whoever counts them, once, and changes
+        nothing here: the buyer may try another on the same page. False when it
+        had been told."""
+        async with self._sessions.begin() as s:
+            if not await self._record(
+                s, uuid.uuid5(PAYMENT_NAMESPACE, refused.event_id), f"stripe.{refused.event_type}"
+            ):
+                return False
+            payment = await s.get(Payment, refused.payment_id)
+            if payment is None:
+                raise WebhookMismatchError(f"no payment {refused.payment_id}")
+            self._emit(s, ATTEMPT_REFUSED_SUBJECT, payment_attempt_refused(payment, self._clock()))
+            return True
+
     async def _refund(self, ev: RefundRequested) -> Result:
         """Written as refunding before the provider is called, so a webhook
         about the refund always finds a payment that expects it. Only what the
@@ -548,5 +576,6 @@ class Processor:
         if status == PaymentStatus.REFUNDED:
             self._emit(s, REFUNDED_SUBJECT, payment_refunded(payment, self._clock()))
         elif status == PaymentStatus.REFUND_FAILED:
+            self._emit(s, REFUND_FAILED_SUBJECT, payment_refund_failed(payment, self._clock()))
             log.error("refund failed: a person must make it again", payment_id=str(payment.id))
         return True

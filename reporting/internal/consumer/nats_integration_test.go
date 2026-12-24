@@ -62,7 +62,9 @@ func TestEveryStreamReachesTheLog(t *testing.T) {
 	publish("orders.order.paid", []byte(strings.Replace(string(paid), `"/orders"`, `"/elsewhere"`, 1)))
 	publish("orders.refund.requested", example(t, "orders.refund.requested.v1.json"))
 	publish("orders.order.refunded", example(t, "orders.order.refunded.v1.json"))
-	publish("payments.payment.failed", example(t, "payments.payment.failed.v1.json"))
+	for _, s := range []string{"failed", "attempt_refused", "refund_failed", "refunded"} {
+		publish("payments.payment."+s, example(t, "payments.payment."+s+".v1.json"))
+	}
 
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -85,14 +87,14 @@ func TestEveryStreamReachesTheLog(t *testing.T) {
 		if dlq, err := js.Stream(ctx, DLQStream); err == nil {
 			parked, _ = dlq.GetLastMsgForSubject(ctx, parkedSubject)
 		}
-		if logged == 5 && parked != nil {
+		if logged == 8 && parked != nil {
 			if !strings.Contains(parked.Header.Get("Ticketmesh-Error"), "/elsewhere") {
 				t.Errorf("the dead letter lacks its reason: %v", parked.Header)
 			}
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("logged %d messages, want 5; dead letter: %v", logged, parked != nil)
+			t.Fatalf("logged %d messages, want 8; dead letter: %v", logged, parked != nil)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}

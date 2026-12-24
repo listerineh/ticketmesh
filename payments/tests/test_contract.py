@@ -19,7 +19,9 @@ from payments.events import (
     OrderPlaced,
     RefundRequested,
     payment_action_required,
+    payment_attempt_refused,
     payment_failed,
+    payment_refund_failed,
     payment_refunded,
     payment_succeeded,
 )
@@ -116,6 +118,8 @@ def test_what_we_read_is_strict(mutate: Any) -> None:
         ("payments.payment.failed", payment_failed, payment(PaymentStatus.FAILED, "declined")),
         ("payments.payment.failed", payment_failed, payment(PaymentStatus.FAILED, "invalid_token")),
         ("payments.payment.refunded", payment_refunded, payment(PaymentStatus.REFUNDED)),
+        ("payments.payment.refund_failed", payment_refund_failed, payment(PaymentStatus.REFUND_FAILED)),
+        ("payments.payment.attempt_refused", payment_attempt_refused, payment(PaymentStatus.PENDING)),
     ],
 )
 def test_events_we_emit_validate(name: str, build: Any, p: Payment) -> None:

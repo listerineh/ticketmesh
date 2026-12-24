@@ -18,7 +18,9 @@ The source of truth for messages between services. Producers and consumers each 
 | `payments.payment.action_required` | [`events/payments.payment.action_required.v1.schema.json`](events/payments.payment.action_required.v1.schema.json) | payments (phase 17, C27) | orders alone: whoever holds its link can pay |
 | `payments.payment.succeeded` | [`events/payments.payment.succeeded.v1.schema.json`](events/payments.payment.succeeded.v1.schema.json) | payments | orders |
 | `payments.payment.failed` | [`events/payments.payment.failed.v1.schema.json`](events/payments.payment.failed.v1.schema.json) | payments | orders, reporting (phase 16) |
-| `payments.payment.refunded` | [`events/payments.payment.refunded.v1.schema.json`](events/payments.payment.refunded.v1.schema.json) | payments | orders |
+| `payments.payment.refunded` | [`events/payments.payment.refunded.v1.schema.json`](events/payments.payment.refunded.v1.schema.json) | payments | orders; reporting (phase 17: a failed refund that was made again) |
+| `payments.payment.refund_failed` | [`events/payments.payment.refund_failed.v1.schema.json`](events/payments.payment.refund_failed.v1.schema.json) | payments (phase 17, slice (c) task c3) | reporting: a person must make the refund again |
+| `payments.payment.attempt_refused` | [`events/payments.payment.attempt_refused.v1.schema.json`](events/payments.payment.attempt_refused.v1.schema.json) | payments (phase 17, slice (c) task c3) | reporting: one card refused on the provider's page, where the buyer may try another |
 | `inventory.availability.changed` | [`events/inventory.availability.changed.v1.schema.json`](events/inventory.availability.changed.v1.schema.json) | inventory | notifier (public channel per event, C3) |
 
 ## HTTP and WebSocket: what TicketStudio reads

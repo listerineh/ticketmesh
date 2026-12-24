@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -58,13 +59,13 @@ func TestTheSourcesAreTheTypesItReads(t *testing.T) {
 	for _, s := range Sources {
 		subjects = append(subjects, s.Subjects...)
 	}
-	for _, typ := range []string{events.PublishedV1, events.PublishedV2, events.Paid, events.Refunded, events.RefundRequested, events.PaymentFailed} {
+	for _, typ := range []string{events.PublishedV1, events.PublishedV2, events.Paid, events.Refunded, events.RefundRequested, events.PaymentFailed, events.PaymentRefunded, events.RefundFailed, events.AttemptRefused} {
 		subject := strings.TrimPrefix(typ[:strings.LastIndex(typ, ".")], "ticketmesh.")
-		if !strings.Contains(strings.Join(subjects, " "), subject) {
+		if !slices.Contains(subjects, subject) {
 			t.Errorf("%s is read by no source", typ)
 		}
 	}
-	if len(subjects) != 5 {
+	if len(subjects) != 8 {
 		t.Errorf("subjects = %v", subjects)
 	}
 }
